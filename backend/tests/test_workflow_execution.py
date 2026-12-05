@@ -23,6 +23,22 @@ from app.workflow_execution import (
 
 
 class WorkflowExecutionTests(unittest.TestCase):
+    def test_internal_analytics_preparation_fits_workflow_input_references(self):
+        task = {
+            "task_id": "analytics",
+            "agent": "analytics_modelling",
+            "operation": "specialist_analytics_modelling",
+            "depends_on": [],
+            "input_references": [
+                {"type": "tool_arguments", "arguments": {"preparation": "x" * (12 * 1024)}},
+            ],
+        }
+        self.assertEqual(validate_task_plan([task]), ["analytics"])
+        with self.assertRaises(WorkflowPlanError):
+            validate_task_plan([{**task, "operation": "run_eda_analysis"}])
+        with self.assertRaises(WorkflowPlanError):
+            validate_task_plan([{**task, "output_references": task["input_references"]}])
+
     def setUp(self):
         self.engine = create_engine(
             "sqlite://",

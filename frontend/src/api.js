@@ -1,5 +1,9 @@
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
+export function cleanedDatasetDownloadUrl({ dataset_id, file_id, execution_id }, format) {
+  return `${apiBaseUrl}/api/v1/datasets/${dataset_id}/files/${file_id}/preprocess/${execution_id}/artifact?format=${format}`
+}
+
 async function request(path, { signal, method = 'GET', body } = {}) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     method,
@@ -96,6 +100,11 @@ export function createDataset(projectId, payload, signal) {
 export function getDatasetFiles(datasetId, signal) {
   return get(`/api/v1/datasets/${datasetId}/files`, signal)
     .then((value) => expectArray(value, 'dataset files'))
+}
+
+export function getDatasetFile(datasetId, fileId, signal) {
+  return get(`/api/v1/datasets/${datasetId}/files/${fileId}`, signal)
+    .then((value) => expectObject(value, 'dataset file'))
 }
 
 export async function uploadDatasetFile(datasetId, file, signal) {
@@ -285,6 +294,14 @@ export function sendConversationMessage(conversationId, content, signal) {
   }).then((value) => expectObject(value, 'chat response'))
 }
 
+export function sendDashboardMessage(conversationId, content, dashboardContext, signal) {
+  return request(`/api/v1/chat/conversations/${conversationId}/messages`, {
+    signal,
+    method: 'POST',
+    body: { content, dashboard_context: dashboardContext },
+  }).then((value) => expectObject(value, 'chat response'))
+}
+
 export function getDashboards(signal) {
   return get('/api/v1/dashboards', signal)
     .then((value) => expectArray(value, 'dashboards'))
@@ -315,6 +332,14 @@ export function updateDashboard(dashboardId, payload, signal) {
   return request(`/api/v1/dashboards/${dashboardId}`, {
     signal,
     method: 'PUT',
+    body: payload,
+  }).then((value) => expectObject(value, 'dashboard'))
+}
+
+export function updateDashboardPresentation(dashboardId, payload, signal) {
+  return request(`/api/v1/dashboards/${dashboardId}/presentation`, {
+    signal,
+    method: 'PATCH',
     body: payload,
   }).then((value) => expectObject(value, 'dashboard'))
 }

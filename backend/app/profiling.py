@@ -4,6 +4,8 @@ import math
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation, localcontext
 
+import pyarrow as pa
+import pyarrow.compute as pc
 
 _MISSING = object()
 _MAX_SUMMARY_VALUES = 10
@@ -463,6 +465,32 @@ class TableProfiler:
             raise ValueError("Profile descriptors do not match the table width.")
         for profiler, descriptor in zip(self.columns, columns):
             profiler.descriptor = descriptor
+
+    def observe_large_integer_batch(self, batch: pa.RecordBatch) -> None:
+        """Profile exact basic statistics without retaining per-row values."""
+        if not self.row_count:
+            self.row_fingerprints = None
+            for column in self.columns:
+                column.value_counts = None
+                column.numeric_values = None
+            self.budget.warning(
+                "Large-table profiling skips distinct values, medians, and duplicate-row counts.",
+                "Use EDA to calculate the distribution of an individual numeric column.",
+            )
+        self.row_count += batch.num_rows
+        for column, array in zip(self.columns, batch.columns, strict=True):
+            column.missing += array.null_count
+            count = len(array) - array.null_count
+            if not count:
+                continue
+            # The parser only uses this path for integers up to 32 bits, so a
+            # batch sum fits in Arrow's 64-bit accumulator.
+            column.numeric_count += count
+            column.numeric_sum += Decimal(pc.sum(array).as_py())
+            limits = pc.min_max(array).as_py()
+            minimum, maximum = Decimal(limits["min"]), Decimal(limits["max"])
+            column.numeric_min = minimum if column.numeric_min is None else min(minimum, column.numeric_min)
+            column.numeric_max = maximum if column.numeric_max is None else max(maximum, column.numeric_max)
 
     def observe(self, values: Sequence) -> None:
         if len(values) != len(self.columns):

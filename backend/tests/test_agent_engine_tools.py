@@ -79,28 +79,21 @@ class EngineRequestProvider:
             response = {
                 "contract_version": 1,
                 "status": "completed",
-                "summary": "The selected file has a stored numeric sales field.",
                 "observed_fields": fields,
-                "recommended_operation": context["operation"],
-                "evidence_references": context["evidence_references"],
             }
         elif "Agent 2, Analytics and Modelling" in system:
             response = {
                 "contract_version": 1,
                 "status": "approved",
-                "tool_name": context["requested_tool"],
-                "arguments": context["requested_arguments"],
                 "summary": "The requested deterministic engine is appropriate.",
-                "evidence_references": context["data_intelligence"]["evidence_references"],
             }
         elif "Agent 3, Insights and Visualization" in system:
             response = {
                 "contract_version": 1,
                 "status": "completed",
-                "summary": "The requested analysis is complete; see the validated engine evidence.",
-                "evidence_references": context["allowed_evidence_references"],
-                "visualization_specification": None,
             }
+            if context["engine_result"].get("data", {}).get("analysis_type") != "univariate":
+                response["summary"] = "The requested analysis is complete; see the validated engine evidence."
         else:
             self.fail("Unexpected provider request in specialist workflow.")
         return ModelResponse(
@@ -172,6 +165,24 @@ class PreparationOverlapRegistry(ToolRegistry):
 
 
 class DatasetEngineToolTests(unittest.TestCase):
+    def test_eda_preflight_blocks_an_unnormalized_file_without_running_engines(self):
+        self.main.get_dataset_file.return_value["normalization_status"] = "NotStarted"
+        registry = ToolRegistry()
+        with patch("app.agent.tools._main", return_value=self.main):
+            inspection = registry.prepare_engine_inspection(
+                "run_eda_analysis",
+                {
+                    "dataset_id": 42,
+                    "file_id": 7,
+                    "analysis_type": "univariate",
+                    "selected_columns": ["sales"],
+                },
+                context={"dataset_id": 42, "user_message": "Run univariate EDA on sales"},
+            )
+        self.assertEqual(inspection.error_code, "normalization_required")
+        self.main.normalize_dataset_file.assert_not_called()
+        self.main.analyze_dataset_file_eda.assert_not_called()
+
     def setUp(self):
         self.main = SimpleNamespace(
             get_dataset_file=Mock(

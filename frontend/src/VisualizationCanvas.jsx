@@ -15,7 +15,7 @@ export default function VisualizationCanvas({
     ?? artifacts[artifacts.length - 1]
 
   return (
-    <section className="adaptive-visualization-canvas" aria-label="Visualization Canvas">
+    <section className="adaptive-visualization-canvas visualization-surface" aria-label="Visualization Canvas">
       <header className="adaptive-canvas-heading">
         <div>
           <p className="eyebrow">Analytical workspace</p>
@@ -66,10 +66,6 @@ export default function VisualizationCanvas({
         <div className="adaptive-canvas-empty">
           <span aria-hidden="true">◫</span>
           <h3>No visualization results yet</h3>
-          <p>
-            This workspace opens when the assistant returns supported charts or reports.
-            No charts or sample data are fabricated.
-          </p>
         </div>
       ) : (
         <div className="adaptive-artifact-content">
@@ -99,6 +95,16 @@ export default function VisualizationCanvas({
                 </button>
               )}
               {activeArtifact.summary && <p className="adaptive-artifact-summary">{activeArtifact.summary}</p>}
+              {Boolean(activeArtifact.metrics?.length) && (
+                <dl className="canvas-metrics" aria-label="Analysis measurements">
+                  {activeArtifact.metrics.map(({ label, value }, index) => (
+                    <div key={`${label}-${index}`}>
+                      <dt>{label}</dt>
+                      <dd>{value.toLocaleString(undefined, { maximumFractionDigits: 6 })}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
               {activeArtifact.charts.map((chart) => (
                 <ChartCard
                   chart={chart}

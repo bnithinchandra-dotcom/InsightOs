@@ -1,6 +1,20 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv } from 'vite'
 
+const UPLOAD_TIMEOUT_MS = 900_000
+const API_PROXY_TIMEOUT_MS = UPLOAD_TIMEOUT_MS + 60_000
+
+function apiTimeouts() {
+  function configure(server) {
+    if (server.httpServer) server.httpServer.requestTimeout = UPLOAD_TIMEOUT_MS
+  }
+  return {
+    name: 'insightos-api-timeouts',
+    configureServer: configure,
+    configurePreviewServer: configure,
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const apiBaseUrl = (
@@ -10,7 +24,7 @@ export default defineConfig(({ mode }) => {
   )
 
   return {
-    plugins: [react()],
+    plugins: [react(), apiTimeouts()],
     server: {
       host: '0.0.0.0',
       port: 5173,
@@ -22,6 +36,7 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: apiBaseUrl,
           changeOrigin: true,
+          proxyTimeout: API_PROXY_TIMEOUT_MS,
         },
       },
     },
@@ -39,6 +54,7 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: apiBaseUrl,
           changeOrigin: true,
+          proxyTimeout: API_PROXY_TIMEOUT_MS,
         },
       },
     },

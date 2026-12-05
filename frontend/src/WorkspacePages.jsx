@@ -9,7 +9,12 @@ function PageState({ loading, error, children }) {
   return children
 }
 
-export function HistoryPage({ onSelectConversation }) {
+export function HistoryPage({
+  onSelectConversation,
+  compact = false,
+  selectedConversationId = null,
+  showHeading = true,
+}) {
   const [conversations, setConversations] = useState([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -60,12 +65,18 @@ export function HistoryPage({ onSelectConversation }) {
   }
 
   return (
-    <section className="workspace-page history-page" aria-labelledby="history-heading">
-      <div className="workspace-page-heading">
-        <p className="eyebrow">Your workspace</p>
-        <h2 id="history-heading">Conversation history</h2>
-        <p className="muted">Pick up where you left off.</p>
-      </div>
+    <section
+      className={`workspace-page history-page${compact ? ' history-page-compact' : ''}`}
+      aria-labelledby={showHeading ? 'history-heading' : undefined}
+      aria-label={showHeading ? undefined : 'Conversation history'}
+    >
+      {showHeading && (
+        <div className="workspace-page-heading">
+          {!compact && <p className="eyebrow">Your workspace</p>}
+          <h2 id="history-heading">{compact ? 'History' : 'Conversation history'}</h2>
+          {!compact && <p className="muted">Pick up where you left off.</p>}
+        </div>
+      )}
       <PageState loading={loading} error={error}>
         {conversations.length === 0 ? (
           <p className="workspace-page-state">Your conversations will appear here.</p>
@@ -76,6 +87,7 @@ export function HistoryPage({ onSelectConversation }) {
                 <button
                   type="button"
                   className="history-item"
+                  aria-current={String(selectedConversationId) === String(conversation.id) ? 'true' : undefined}
                   onClick={() => onSelectConversation(conversation.id)}
                 >
                   <span>{conversation.title}</span>

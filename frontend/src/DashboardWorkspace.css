@@ -1,0 +1,245 @@
+.main-content:has(.dashboard-studio.is-editing) {
+  width: min(100%, 1680px);
+}
+
+.dashboard-studio-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.dashboard-studio-panel-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-inline-end: auto;
+}
+
+.dashboard-studio-data-toggle {
+  gap: 7px;
+}
+
+.dashboard-studio-data-toggle span {
+  font-size: 1rem;
+}
+
+.dashboard-studio-panel-controls .dashboard-studio-mobile-tab {
+  display: none;
+}
+
+.dashboard-studio.is-editing .dashboard-studio-layout {
+  --dashboard-chat-width: clamp(265px, 26%, 400px);
+  display: grid;
+  grid-template-columns: clamp(150px, 16%, 250px) minmax(0, 1fr) var(--dashboard-chat-width);
+  align-items: start;
+  gap: 12px;
+}
+
+.dashboard-studio.is-editing .dashboard-studio-layout[data-data-open="false"] {
+  grid-template-columns: minmax(0, 1fr) var(--dashboard-chat-width);
+}
+
+.dashboard-studio-side,
+.dashboard-studio-chat,
+.dashboard-studio.is-editing .dashboard-studio-canvas {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+}
+
+.dashboard-studio-side,
+.dashboard-studio-chat {
+  padding: 14px;
+  background: var(--bg-surface);
+}
+
+.dashboard-studio-side {
+  max-height: min(760px, 74vh);
+  position: sticky;
+  top: 12px;
+}
+
+.dashboard-studio-side,
+.dashboard-studio.is-editing .dashboard-studio-canvas {
+  overflow: auto;
+}
+
+.dashboard-studio.is-editing .dashboard-studio-canvas {
+  padding: 14px;
+  container-type: inline-size;
+}
+
+.dashboard-studio-canvas.has-custom-palette,
+.dashboard-studio-canvas.has-custom-palette .sales-dashboard {
+  --bg-canvas: var(--dashboard-background, #ffffff);
+  --bg-surface: var(--bg-canvas);
+  --bg-sidebar: color-mix(in srgb, var(--bg-canvas) 94%, var(--text-primary));
+  --bg-elevated: var(--bg-sidebar);
+  --text-primary: var(--dashboard-label, var(--dashboard-default-label, #171614));
+  --text-secondary: var(--dashboard-muted-label, var(--dashboard-default-muted, #536176));
+  --text-muted: var(--text-secondary);
+  --border-subtle: color-mix(in srgb, var(--bg-canvas) 75%, var(--text-primary));
+  --border-strong: color-mix(in srgb, var(--bg-canvas) 55%, var(--text-primary));
+  --dashboard-card-bg: var(--bg-sidebar);
+  --dashboard-track-bg: color-mix(in srgb, var(--bg-canvas) 88%, var(--text-primary));
+}
+
+.dashboard-studio-canvas[data-dark-surface="true"],
+.dashboard-studio-canvas[data-dark-surface="true"] .sales-dashboard {
+  color-scheme: dark;
+  --dashboard-default-label: #ffffff;
+  --dashboard-default-muted: #a3a3a3;
+  --accent-text: #ffaa70;
+}
+
+.dashboard-studio.is-editing .sales-dashboard {
+  padding: clamp(8px, 2cqi, 20px);
+  border: 0;
+}
+
+.dashboard-studio-canvas .dashboard-chart-grid:has(> .dashboard-chart-card) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  grid-auto-rows: auto;
+}
+
+@container (max-width: 730px) {
+  .dashboard-studio.is-editing .sales-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dashboard-studio.is-editing .sales-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dashboard-studio-side h3,
+.dashboard-studio-chat h3 {
+  margin: 0 0 10px;
+  font-size: 1rem;
+}
+
+.dashboard-studio-table {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.dashboard-studio-table summary {
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.dashboard-studio-table p {
+  margin: 6px 0;
+}
+
+.dashboard-studio-table ul {
+  display: grid;
+  gap: 6px;
+  margin: 9px 0 0;
+  padding: 0 0 0 14px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+.dashboard-studio-chat {
+  display: grid;
+  grid-template-rows: auto minmax(130px, 1fr) auto;
+  gap: 10px;
+  height: min(760px, max(520px, 74vh));
+  position: sticky;
+  top: 12px;
+}
+
+.dashboard-studio-chat h3 + p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.dashboard-studio-transcript {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.dashboard-studio-message {
+  margin: 0 0 10px;
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.dashboard-studio-message.is-user {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.dashboard-studio-message strong {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 0.75rem;
+}
+
+.dashboard-studio-composer {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+}
+
+.dashboard-studio-composer textarea {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  resize: vertical;
+}
+
+@media (max-width: 1020px) {
+  .dashboard-studio-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .dashboard-studio-panel-controls {
+    order: 1;
+    width: 100%;
+  }
+
+  .dashboard-studio-panel-controls .dashboard-studio-mobile-tab {
+    display: inline-flex;
+    text-transform: capitalize;
+  }
+
+  .dashboard-studio-panel-controls button[aria-pressed="true"],
+  .dashboard-studio-panel-controls button[aria-expanded="true"] {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+  }
+
+  .dashboard-studio.is-editing .dashboard-studio-layout {
+    display: block;
+  }
+
+  .dashboard-studio-layout:not([data-panel="data"]) > .dashboard-studio-side,
+  .dashboard-studio.is-editing .dashboard-studio-layout:not([data-panel="dashboard"]) > .dashboard-studio-canvas,
+  .dashboard-studio-layout:not([data-panel="chat"]) > .dashboard-studio-chat {
+    display: none;
+  }
+
+  .dashboard-studio-chat {
+    position: static;
+    height: 530px;
+  }
+
+  .dashboard-studio-side {
+    position: static;
+  }
+}

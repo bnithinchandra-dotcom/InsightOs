@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from fastapi import Body, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from minio import Minio
 from minio.deleteobjects import DeleteObject
 from minio.error import MinioException, S3Error
@@ -32,11 +32,13 @@ from pydantic import (
     model_validator,
 )
 import pyarrow as pa
+import pyarrow.csv as arrow_csv
 import pyarrow.parquet as pq
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.background import BackgroundTask
 from starlette.middleware.cors import CORSMiddleware
 from urllib3.exceptions import HTTPError
 
@@ -311,6 +313,16 @@ class DashboardLayoutItem(BaseModel):
 
 class MultiDatasetReportRequest(MultiDatasetAnalysisRequest):
     charts: list[ChartSpecificationRequest] = Field(default_factory=list, max_length=MAX_CHARTS)
+
+
+class DashboardPresentationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    title: StrictStr | None = Field(default=None, min_length=1, max_length=120)
+    chart_color: StrictStr | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    background_color: StrictStr | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    label_color: StrictStr | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    muted_label_color: StrictStr | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
 
 
 class DashboardDefinitionRequest(BaseModel):
@@ -2800,12 +2812,14 @@ def _require_dashboard_access(
     session: Session,
     dashboard_id: str,
     owner: User,
+    *,
+    for_update: bool = False,
 ) -> Dashboard:
     if len(dashboard_id) != 32 or any(
         character not in "0123456789abcdef" for character in dashboard_id
     ):
         raise HTTPException(status_code=404, detail="Dashboard not found.")
-    dashboard = session.get(Dashboard, dashboard_id)
+    dashboard = session.get(Dashboard, dashboard_id, with_for_update=for_update)
     if dashboard is None or dashboard.owner_user_id != owner.id:
         raise HTTPException(status_code=404, detail="Dashboard not found.")
     return dashboard
@@ -4636,12 +4650,32 @@ def get_dashboard(dashboard_id: str):
         return _serialize_dashboard(dashboard)
 
 
+@app.patch("/api/v1/dashboards/{dashboard_id}/presentation")
+def update_dashboard_presentation(dashboard_id: str, request: DashboardPresentationRequest):
+    with SessionLocal() as session:
+        owner = _require_workspace_user(session)
+        dashboard = _require_dashboard_access(session, dashboard_id, owner, for_update=True)
+        if request.title is not None:
+            dashboard.title = request.title
+        colors = {
+            key: value.lower()
+            for key, value in request.model_dump(exclude={"title"}, exclude_none=True).items()
+        }
+        if colors:
+            definition = dict(dashboard.definition)
+            definition["presentation"] = {**(definition.get("presentation") or {}), **colors}
+            dashboard.definition = definition
+        session.commit()
+        session.refresh(dashboard)
+        return _serialize_dashboard(dashboard)
+
+
 @app.put("/api/v1/dashboards/{dashboard_id}")
 def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest):
     with SessionLocal() as session:
         try:
             owner = _require_workspace_user(session)
-            dashboard = _require_dashboard_access(session, dashboard_id, owner)
+            dashboard = _require_dashboard_access(session, dashboard_id, owner, for_update=True)
             if request.analysis_request is not None:
                 _analytics_result_for_report(
                     session,
@@ -4680,11 +4714,14 @@ def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest):
                 )
             dashboard.title = title
             dashboard.description = request.description
-            dashboard.definition = _dashboard_definition(
+            definition = _dashboard_definition(
                 request,
                 forecast_components,
                 analytics_components,
             )
+            if "presentation" in dashboard.definition:
+                definition["presentation"] = dashboard.definition["presentation"]
+            dashboard.definition = definition
             session.commit()
             session.refresh(dashboard)
             return _serialize_dashboard(dashboard)
@@ -9078,8 +9115,11 @@ def download_preprocessed_artifact(
     dataset_id: int,
     file_id: int,
     execution_id: int,
+    format: Literal["parquet", "csv"] = "parquet",
 ):
     with _pinned_upload_session() as (session, connection):
+        owner = _require_workspace_user(session)
+        _require_dataset_access(session, dataset_id, owner)
         record = (
             session.query(PreprocessingExecution)
             .filter(
@@ -9101,6 +9141,8 @@ def download_preprocessed_artifact(
             )
         storage = get_storage_client()
         processed_bucket = getenv("MINIO_PROCESSED_BUCKET", "insightos-processed")
+        if format == "csv":
+            return _download_preprocessed_csv(storage, processed_bucket, record)
         try:
             stored = storage.get_object(processed_bucket, record.artifact_storage_key)
         except (MinioException, HTTPError, OSError):
@@ -9127,6 +9169,38 @@ def download_preprocessed_artifact(
                 "Content-Length": str(record.artifact_size_bytes or ""),
             },
         )
+
+
+def _download_preprocessed_csv(storage, bucket: str, record: PreprocessingExecution):
+    directory = tempfile.TemporaryDirectory(prefix="insightos-csv-")
+    folder = Path(directory.name)
+    parquet_path = folder / "source.parquet"
+    csv_path = folder / "cleaned.csv"
+    try:
+        storage.fget_object(bucket, record.artifact_storage_key, str(parquet_path))
+        with pq.ParquetFile(parquet_path) as parquet_file:
+            with arrow_csv.CSVWriter(str(csv_path), parquet_file.schema_arrow) as writer:
+                for batch in parquet_file.iter_batches(batch_size=8192):
+                    writer.write_batch(batch)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        directory.cleanup()
+        raise HTTPException(
+            status_code=422,
+            detail="This table cannot be represented as CSV. Download the Parquet version.",
+        ) from None
+    except (MinioException, HTTPError, OSError):
+        directory.cleanup()
+        raise HTTPException(status_code=502, detail="Could not export this table as CSV.") from None
+    except Exception:
+        directory.cleanup()
+        raise
+
+    return FileResponse(
+        csv_path,
+        media_type="text/csv",
+        filename=f"cleaned-table-{record.table_index + 1}.csv",
+        background=BackgroundTask(directory.cleanup),
+    )
 
 
 

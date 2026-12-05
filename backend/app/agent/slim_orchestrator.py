@@ -300,6 +300,13 @@ class SlimOrchestratorTurn(_StrictOrchestratorModel):
     response: StrictStr = Field(max_length=8_000)
     clarification_questions: list[StrictStr] = Field(max_length=8)
 
+    def with_pending_tool_response(self) -> SlimOrchestratorTurn:
+        if not self.tool_calls:
+            return self
+        # Tool proposals carry no execution evidence. Pending prose is generated
+        # by the runtime instead of relying on the model to describe the proposal.
+        return self.model_copy(update={"response": "I’ll check the requested data."})
+
     @model_validator(mode="after")
     def validate_decision(self) -> SlimOrchestratorTurn:
         if self.tool_calls and self.handoff_request is not None:
@@ -590,6 +597,13 @@ def validate_runtime_turn(
     proposals_by_name = {proposal.name for proposal in turn.tool_calls}
     if "get_profile" in proposals_by_name and "run_quality_analysis" in proposals_by_name:
         raise ValueError("Quality analysis depends on a profile result from an earlier turn.")
+    if re.search(r"\b(?:saved|stored)\s+profile\b", user_message, re.IGNORECASE):
+        for proposal in turn.tool_calls:
+            if proposal.name == "run_quality_analysis" and (
+                proposal.arguments.get("dataset_id"),
+                proposal.arguments.get("file_id"),
+            ) not in prior_verified_profiles:
+                raise ValueError("Retrieve the saved profile for the selected file before quality analysis.")
 
     retry_states = tool_retry_state or {}
     completed_identities = prior_completed_operation_identities or set()

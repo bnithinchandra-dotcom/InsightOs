@@ -93,7 +93,6 @@ export default function DataJourney({ journey }) {
           </>
         )}
       </div>
-      <a className="text-link journey-builder-link" href="#dashboards">Open dashboard builder</a>
     </section>
   )
 }

@@ -132,7 +132,11 @@ def validate_dataset(
         temporary_path.unlink(missing_ok=True)
 
     tool_names = {definition.name for definition in TOOL_DEFINITIONS}
-    expected_tool_result_fields = set(ToolResult.__dataclass_fields__)
+    current_tool_result_fields = set(ToolResult.__dataclass_fields__)
+    # Published releases predate the runtime retry and scheduler fields.
+    legacy_tool_result_fields = {
+        "status", "summary", "data", "warnings", "references", "limitations", "error_code",
+    }
     for example in examples:
         messages = example["messages"]
         for index, message in enumerate(messages):
@@ -171,7 +175,7 @@ def validate_dataset(
                     ) from error
                 if (
                     not isinstance(result, dict)
-                    or set(result) != expected_tool_result_fields
+                    or set(result) not in (legacy_tool_result_fields, current_tool_result_fields)
                 ):
                     raise ValueError(
                         f"{example['id']} tool result does not match ToolResult"

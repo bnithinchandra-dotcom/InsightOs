@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -69,6 +70,7 @@ MAX_EDA_CONTINGENCY_CELLS = 50_000
 MAX_EDA_PAIRWISE_VALUES = 4_000_000
 MAX_EDA_DECODED_VALUE_BYTES = 128 * 1024 * 1024
 MAX_EDA_ROWS = 1_000_000
+MAX_EDA_COMPACT_NUMERIC_ROWS = 5_000_000
 MAX_EDA_SCAN_BYTES = DEFAULT_MAX_OUTPUT_BYTES
 EDA_BATCH_SIZE = 4096
 _COLUMN_NAME_LIMIT = 256
@@ -687,21 +689,21 @@ def _category_key(value: str | bool) -> str:
     )
 
 
-def _quantile(values: list[float], percentile: float) -> float:
+def _quantile(values: list[float] | np.ndarray, percentile: float) -> float:
     position = (len(values) - 1) * percentile / 100
     lower = math.floor(position)
     upper = math.ceil(position)
     if lower == upper:
-        return values[lower]
+        return float(values[lower])
     fraction = position - lower
-    return values[lower] * (1 - fraction) + values[upper] * fraction
+    return float(values[lower]) * (1 - fraction) + float(values[upper]) * fraction
 
 
 def _numeric_statistics(
-    values: list[float],
+    values: list[float] | np.ndarray,
     configuration: EDAConfiguration,
 ) -> tuple[dict[str, Any], list[str]]:
-    if not values:
+    if len(values) == 0:
         return {
             "count": 0,
             "finite_count": 0,
@@ -718,12 +720,32 @@ def _numeric_statistics(
             "precision": "IEEE-754 binary64",
         }, ["No finite numeric values are available for statistics."]
 
-    ordered = sorted(values)
+    compact = isinstance(values, np.ndarray)
+    if compact:
+        values.sort()
+        ordered = values
+    else:
+        ordered = sorted(values)
     count = len(ordered)
-    mean = _safe_mean(ordered)
-    minimum, maximum = ordered[0], ordered[-1]
+    minimum, maximum = float(ordered[0]), float(ordered[-1])
     data_range = maximum - minimum
-    variance = _sample_variance(ordered)
+    if compact:
+        scale = max(abs(minimum), abs(maximum))
+        normalized_mean = float(np.mean(ordered / scale)) if scale else 0.0
+        mean = max(-1.0, min(1.0, normalized_mean)) * scale
+        if count < 2:
+            variance = None
+        elif scale:
+            # Center before scaling when the subtraction is representable so
+            # nearby large values retain their binary64 differences.
+            centered = (ordered - minimum) / scale if math.isfinite(data_range) else ordered / scale
+            variance = _scaled_product(float(np.var(centered, ddof=1)), scale, scale)
+            del centered
+        else:
+            variance = 0.0
+    else:
+        mean = _safe_mean(ordered)
+        variance = _sample_variance(ordered)
     variance_overflow = count > 1 and variance is None
     percentiles = {
         str(value): _json_number(_quantile(ordered, value))
@@ -737,7 +759,12 @@ def _numeric_statistics(
     iqr = q3 - q1
     lower_fence = q1 - 1.5 * iqr
     upper_fence = q3 + 1.5 * iqr
-    inside_whiskers = [value for value in ordered if lower_fence <= value <= upper_fence]
+    if compact:
+        low = ordered.searchsorted(lower_fence, side="left")
+        high = ordered.searchsorted(upper_fence, side="right")
+        inside_whiskers = ordered[low:high]
+    else:
+        inside_whiskers = [value for value in ordered if lower_fence <= value <= upper_fence]
     histogram_counts = [0] * configuration.histogram_bins
     edges = []
     if data_range == 0:
@@ -749,12 +776,16 @@ def _numeric_statistics(
             for index in range(configuration.histogram_bins + 1)
         ]
         edges[-1] = maximum
-        for value in ordered:
-            bin_index = min(
-                configuration.histogram_bins - 1,
-                int(((value - minimum) / data_range) * configuration.histogram_bins),
-            )
-            histogram_counts[bin_index] += 1
+        if compact:
+            boundaries = ordered.searchsorted(edges[1:-1], side="left")
+            histogram_counts = np.diff(np.concatenate(([0], boundaries, [count]))).tolist()
+        else:
+            for value in ordered:
+                bin_index = min(
+                    configuration.histogram_bins - 1,
+                    int(((value - minimum) / data_range) * configuration.histogram_bins),
+                )
+                histogram_counts[bin_index] += 1
 
     warnings = []
     if variance_overflow:
@@ -775,8 +806,8 @@ def _numeric_statistics(
         "q3_linear": _json_number(q3),
         "iqr_linear": _json_number(iqr),
         "whisker_method": "observed_extremes_within_1.5_iqr_fences",
-        "lower_whisker": _json_number(inside_whiskers[0]) if inside_whiskers else None,
-        "upper_whisker": _json_number(inside_whiskers[-1]) if inside_whiskers else None,
+        "lower_whisker": _json_number(float(inside_whiskers[0])) if len(inside_whiskers) else None,
+        "upper_whisker": _json_number(float(inside_whiskers[-1])) if len(inside_whiskers) else None,
     }
     return {
         "count": count,
@@ -1948,10 +1979,15 @@ def analyze_normalized_file(
         raise EDAError("artifact_unavailable", "Selected normalized table has no Parquet artifact.")
     if table.get("file_size_bytes", 0) > DEFAULT_MAX_OUTPUT_BYTES:
         raise EDAError("artifact_size_limit", "Selected Parquet artifact exceeds the EDA size limit.")
-    if table.get("row_count", 0) > MAX_EDA_ROWS:
+    row_limit = (
+        MAX_EDA_COMPACT_NUMERIC_ROWS
+        if configuration.analysis_type == "univariate" and len(configuration.selected_columns) == 1
+        else MAX_EDA_ROWS
+    )
+    if table.get("row_count", 0) > row_limit:
         raise EDAError(
             "row_limit",
-            f"Exact EDA is limited to {MAX_EDA_ROWS} rows per table.",
+            f"Exact EDA for this request is limited to {row_limit} rows per table.",
         )
     object_key = table["object_key"]
     expected_prefix = (
@@ -2278,6 +2314,20 @@ def _analyze_local_parquet(
 
         selected_fields = [schema.field(index) for index in column_indices]
         kinds = [_arrow_kind(field_value.type) for field_value in selected_fields]
+        compact_numeric = (
+            len(selected_fields) == 1
+            and table["row_count"] > MAX_EDA_NUMERIC_VALUES
+            and table["row_count"] <= MAX_EDA_COMPACT_NUMERIC_ROWS
+            and (
+                pa.types.is_integer(selected_fields[0].type)
+                or pa.types.is_floating(selected_fields[0].type)
+            )
+        )
+        if table["row_count"] > MAX_EDA_ROWS and not compact_numeric:
+            raise EDAError(
+                "row_limit",
+                "Large-table EDA requires one integer or floating-point column.",
+            )
         accumulators = [
             _make_accumulator(field_value)
             for field_value, kind in zip(selected_fields, kinds)
@@ -2293,7 +2343,26 @@ def _analyze_local_parquet(
             {"decoded_value_bytes": MAX_EDA_DECODED_VALUE_BYTES}
         )
         scanned_rows = 0
-        if supported_positions:
+        compact_values = None
+        if compact_numeric:
+            name = configuration.selected_columns[0]
+            _validate_scan_size(parquet, [name])
+            compact_values = np.empty(table["row_count"], dtype=np.float64)
+            count = 0
+            accumulator = accumulators[0]
+            for batch in parquet.iter_batches(batch_size=32_768, columns=[name], use_threads=False):
+                scanned_rows += batch.num_rows
+                if scanned_rows > table["row_count"]:
+                    raise EDAError("artifact_metadata_mismatch", "Parquet scan exceeded the verified row count.")
+                array = batch.column(0)
+                values = array.to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+                finite = values[np.isfinite(values)]
+                accumulator.null_count += array.null_count
+                accumulator.non_finite_count += len(values) - len(finite) - array.null_count
+                compact_values[count:count + len(finite)] = finite
+                count += len(finite)
+            compact_values = compact_values[:count]
+        elif supported_positions:
             _validate_scan_size(
                 parquet,
                 [
@@ -2322,8 +2391,8 @@ def _analyze_local_parquet(
                             category_budget,
                         )
                     del values
-            if scanned_rows != table["row_count"]:
-                raise EDAError("artifact_metadata_mismatch", "Parquet scan row count did not match normalization metadata.")
+        if supported_positions and scanned_rows != table["row_count"]:
+            raise EDAError("artifact_metadata_mismatch", "Parquet scan row count did not match normalization metadata.")
 
         null_counts = [0] * len(schema)
         empty_counts = [0] * len(schema)
@@ -2374,7 +2443,7 @@ def _analyze_local_parquet(
             warnings = []
             if kind == "numeric":
                 statistics, numeric_warnings = _numeric_statistics(
-                    accumulator.values,
+                    compact_values if compact_values is not None else accumulator.values,
                     configuration,
                 )
                 warnings.extend(numeric_warnings)

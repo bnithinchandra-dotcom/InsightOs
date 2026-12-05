@@ -1,0 +1,9 @@
+# Keep byte-verified training and evaluation artifacts stable across checkouts.
+/backend/training/reference_eda/dataset_v3/*.json text eol=lf
+/backend/training/reference_eda/dataset_v3/*.jsonl text eol=lf
+/backend/training/qwen3-8b/releases/insightos-agent-sft-v3/*.jsonl text eol=lf
+/backend/training/milestone4/qwen3-8b-orchestration-benchmark-v2.json text eol=lf
+/backend/training/milestone5/qwen3-8b-baseline-bundle-v6.json text eol=lf
+/backend/training/milestone5/qwen3-8b-orchestration-benchmark-v4.json text eol=lf
+/backend/training/milestone5/qwen3-8b-gold-responses-v1.json text eol=lf
+/backend/training/milestone5/kaggle-environment-v4.json text eol=lf

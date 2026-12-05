@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  cleanedDatasetDownloadUrl,
   createDashboard,
   createConversation,
+  createDataset,
+  createProject,
   executeAnalyticsJourney,
   executeAnalyticsPlan,
   getAnalyticsCapabilities,
@@ -10,22 +13,36 @@ import {
   getConversation,
   getProjectDatasets,
   getProjects,
+  normalizeDatasetFile,
   saveAnalyticsResultToDashboard,
   sendConversationMessage,
+  uploadDatasetFile,
 } from './api'
 import { ChartCard } from './Dashboards'
 import ConversationComposer from './ConversationComposer'
 import DataExplorer from './DataExplorer'
 import VisualizationCanvas from './VisualizationCanvas'
-import { HistoryPage } from './WorkspacePages'
 
 const MESSAGE_PAGE_SIZE = 25
 
-const EXAMPLE_GOALS = [
-  'Analyze my sales performance.',
-  'Which products generate the most revenue?',
-  'Why did revenue decrease?',
-  "Forecast my next month's sales.",
+const MODEL_ROLES = [
+  { key: 'orchestrator', label: 'Tool selection', stage: 'planning' },
+  { key: 'data_intelligence', label: 'Data intelligence', stage: 'data_understanding' },
+  { key: 'analytics_modelling', label: 'Analytics', stage: 'analytics' },
+  { key: 'insights_visualization', label: 'Visualization', stage: 'presentation' },
+]
+
+const GENERAL_EXAMPLE_GOALS = [
+  'What is data, in simple terms?',
+  'What is a business and how does it create value?',
+  'How do businesses make money?',
+  'What is the difference between revenue and profit?',
+]
+
+const DATASET_EXAMPLE_GOALS = [
+  'What patterns or outliers stand out?',
+  'Which columns are most useful for understanding performance?',
+  'What questions can I answer using this data?',
 ]
 
 const REPORT_TOOLS = new Set([
@@ -36,6 +53,47 @@ const REPORT_TOOLS = new Set([
 function toVisualizationArtifact(id, tool, data, summary, references = [], warnings = []) {
   const charts = Array.isArray(data?.charts) ? data.charts : []
   const findings = Array.isArray(data?.findings) ? data.findings : []
+  if (tool === 'run_eda_analysis' && data?.result?.status === 'completed') {
+    const { result } = data
+    const columns = Array.isArray(result.columns) ? result.columns : []
+    const metrics = columns.flatMap(({ name, statistics }) => [
+      ['Minimum', statistics?.minimum],
+      ['Maximum', statistics?.maximum],
+      ['Mean', statistics?.mean],
+    ].filter(([, value]) => Number.isFinite(value)).map(([label, value]) => ({
+      label: `${name} · ${label}`, value,
+    })))
+    const distributions = columns.flatMap(({ name, statistics }) => {
+      const histogram = statistics?.histogram
+      let labels
+      let values
+      if (Array.isArray(histogram?.counts) && histogram.counts.length
+        && Array.isArray(histogram.edges) && histogram.edges.length === histogram.counts.length + 1
+        && histogram.counts.every(Number.isFinite) && histogram.edges.every(Number.isFinite)) {
+        labels = histogram.counts.map((_, index) => `${histogram.edges[index]}–${histogram.edges[index + 1]}`)
+        values = histogram.counts
+      } else if (Array.isArray(statistics?.frequencies) && statistics.frequencies.length
+        && statistics.frequencies.every((item) => typeof item?.value === 'string' && Number.isFinite(item.count))) {
+        labels = statistics.frequencies.map(({ value }) => value)
+        values = statistics.frequencies.map(({ count }) => count)
+      } else return []
+      return [{
+        chart_type: 'bar',
+        title: `${name} distribution`,
+        x_field: name,
+        y_field: 'Frequency',
+        data: {
+          labels,
+          series: [{ name: 'Frequency', values }],
+        },
+      }]
+    })
+    if (Number.isFinite(result.rows_analyzed)) metrics.unshift({ label: 'Rows analyzed', value: result.rows_analyzed })
+    return {
+      id, kind: 'EDA', title: 'Exploratory data analysis', summary, metrics,
+      charts: [...charts, ...distributions], findings, warnings, reference: null,
+    }
+  }
   if (!charts.length && !(REPORT_TOOLS.has(tool) && findings.length)) return null
 
   const reference = references.find((item) => (
@@ -184,10 +242,66 @@ function ToolActivityTimeline({ activities }) {
   )
 }
 
-function StructuredResultCard({ result, onSave, showCharts = true }) {
+function ModelRoles({ models, stages, modelStatuses }) {
+  const roles = MODEL_ROLES.filter(({ key, stage }) => (
+    models?.[key] || stages?.some((item) => item.phase === stage)
+  ))
+  if (!roles.length) return null
+
+  return (
+    <dl className="assistant-model-roles" aria-label={stages ? 'Workflow model roles' : 'Configured model roles'}>
+      {roles.map(({ key, label, stage }) => {
+        const status = stages?.find((item) => item.phase === stage)?.status
+        const modelStatus = modelStatuses?.[key]
+        return (
+          <div className="assistant-model-role" key={key}>
+            <dt>{label}</dt>
+            <dd>
+              {models?.[key] && <span className="assistant-model-name">{models[key]}</span>}
+              {modelStatus?.validation_status && (
+                <span className={`assistant-model-status tool-${modelStatus.validation_status}`}>
+                  {modelStatus.validation_status === 'candidate' ? 'candidate · validation pending' : modelStatus.validation_status}
+                </span>
+              )}
+              {modelStatus?.availability === 'missing' && (
+                <span className="assistant-model-status tool-failed">not installed</span>
+              )}
+              {status && <span className={`assistant-model-status tool-${status}`}>{status.replaceAll('_', ' ')}</span>}
+            </dd>
+          </div>
+        )
+      })}
+    </dl>
+  )
+}
+
+function StructuredResultCard({ result, onSave, showCharts = true, modelStatuses }) {
   const [expanded, setExpanded] = useState(false)
+  if (result.tool === 'clean_dataset' && result.status === 'succeeded') {
+    const artifact = result.data
+    return (
+      <div className="structured-chat-result result-card">
+        <p className="result-card-summary">
+          <strong>{artifact.table_name}</strong> · {artifact.rows.toLocaleString()} rows
+        </p>
+        <div className="dashboard-actions">
+          {artifact.csv_available && (
+            <a className="button button-primary" href={cleanedDatasetDownloadUrl(artifact, 'csv')}>
+              Download cleaned CSV
+            </a>
+          )}
+          <a className="button button-secondary" href={cleanedDatasetDownloadUrl(artifact, 'parquet')}>
+            Download cleaned Parquet
+          </a>
+        </div>
+      </div>
+    )
+  }
   const isReport = ['generate_evidence_report', 'generate_eda_evidence_report'].includes(result.tool)
-  const resultLabel = result.tool === 'specialist_handoff'
+  const isWorkflowTrace = result.tool === 'orchestration_trace'
+  const resultLabel = isWorkflowTrace
+    ? 'Workflow steps'
+    : result.tool === 'specialist_handoff'
     ? result.status === 'proposed'
       ? 'Specialist handoff prepared — not dispatched'
       : result.status === 'blocked'
@@ -209,6 +323,13 @@ function StructuredResultCard({ result, onSave, showCharts = true }) {
     <details className="structured-chat-result result-card" open>
       <summary>{resultLabel}</summary>
       {result.summary && <p className="result-card-summary">{result.summary}</p>}
+      {isWorkflowTrace && (
+        <ModelRoles
+          models={result.data?.models}
+          stages={result.data?.stages}
+          modelStatuses={modelStatuses}
+        />
+      )}
       {showCharts && result.data?.charts?.map((chart) => (
         <ChartCard chart={chart} key={`${chart.title}-${chart.x_field}-${chart.y_field}`} />
       ))}
@@ -238,9 +359,8 @@ function StructuredResultCard({ result, onSave, showCharts = true }) {
 function ConversationWorkspace({
   selectedConversationId = null,
   onNewConversation,
-  onSelectConversation,
-  onCloseHistory,
-  historyOpenInitially = false,
+  newConversationRequest = 0,
+  onHistoryChanged,
   active = true,
 }) {
   const [conversation, setConversation] = useState(null)
@@ -251,7 +371,6 @@ function ConversationWorkspace({
   const [dataExplorerOpen, setDataExplorerOpen] = useState(true)
   const [selectedTable, setSelectedTable] = useState(null)
   const [mobilePanel, setMobilePanel] = useState('assistant')
-  const [historyOpen, setHistoryOpen] = useState(false)
   const [hasOlderMessages, setHasOlderMessages] = useState(false)
   const [projects, setProjects] = useState([])
   const [datasets, setDatasets] = useState([])
@@ -259,8 +378,11 @@ function ConversationWorkspace({
   const [datasetId, setDatasetId] = useState('')
   const [providerStatus, setProviderStatus] = useState(null)
   const [draft, setDraft] = useState('')
+  const [pendingSource, setPendingSource] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [sending, setSending] = useState(false)
+  const [sendingPhase, setSendingPhase] = useState('')
+  const sending = Boolean(sendingPhase)
+  const [longModelWait, setLongModelWait] = useState(false)
   const [error, setError] = useState('')
   const [dashboardOptions, setDashboardOptions] = useState([])
   const [analyticsSaveTarget, setAnalyticsSaveTarget] = useState('')
@@ -282,6 +404,7 @@ function ConversationWorkspace({
   const composerInputRef = useRef(null)
   const requestedConversationId = useRef(null)
   const conversationRequestToken = useRef(0)
+  const handledNewConversationRequest = useRef(newConversationRequest)
 
   useEffect(() => {
     if (!active) return undefined
@@ -363,6 +486,7 @@ function ConversationWorkspace({
       setHasOlderMessages((page.offset ?? 0) > 0)
       setProjectId(result.project_id ? String(result.project_id) : '')
       setDatasetId(result.dataset_id ? String(result.dataset_id) : '')
+      setPendingSource(null)
     } catch (requestError) {
       if (requestToken === conversationRequestToken.current) setError(requestError.message)
     }
@@ -397,7 +521,7 @@ function ConversationWorkspace({
     }
   }
 
-  function startNewConversation() {
+  const startNewConversation = useCallback(() => {
     conversationRequestToken.current += 1
     requestedConversationId.current = null
     setConversation(null)
@@ -408,12 +532,30 @@ function ConversationWorkspace({
     setSelectedTable(null)
     setMobilePanel('assistant')
     setHasOlderMessages(false)
+    setProjectId('')
+    setDatasetId('')
     setDraft('')
+    setPendingSource(null)
     setError('')
     setSaveNotice('')
     setPendingAnalyticsSave(null)
     onNewConversation?.()
-  }
+  }, [onNewConversation])
+
+  useEffect(() => {
+    if (handledNewConversationRequest.current === newConversationRequest) return
+    handledNewConversationRequest.current = newConversationRequest
+    startNewConversation()
+  }, [newConversationRequest, startNewConversation])
+
+  useEffect(() => {
+    if (sendingPhase !== 'Waiting for a complete, validated response') {
+      setLongModelWait(false)
+      return undefined
+    }
+    const timeout = window.setTimeout(() => setLongModelWait(true), 15000)
+    return () => window.clearTimeout(timeout)
+  }, [sendingPhase])
 
   async function loadOlderMessages() {
     if (!conversation || messages.length === 0) return
@@ -442,25 +584,88 @@ function ConversationWorkspace({
     const content = draft.trim()
     if (!content || sending) return
 
-    setSending(true)
+    setSendingPhase(pendingSource ? 'Preparing your data' : 'Preparing your request')
     setError('')
     try {
       let activeConversation = conversation
-      if (!activeConversation) {
+      let priorMessages = messages
+      if (pendingSource) {
+        let source = pendingSource
+        if (!source.projectId) {
+          const project = projects.find((item) => String(item.id) === projectId)
+            ?? projects.find((item) => item.name === 'Chat uploads')
+            ?? await createProject({ name: 'Chat uploads' })
+          setProjects((current) => current.some((item) => item.id === project.id) ? current : [...current, project])
+          source = { ...source, projectId: project.id }
+          setPendingSource(source)
+        }
+        if (!source.datasetId) {
+          const uploadedDataset = await createDataset(source.projectId, { name: source.file.name.slice(0, 255) })
+          source = { ...source, datasetId: uploadedDataset.id }
+          setPendingSource(source)
+        }
+        if (!source.fileId) {
+          setSendingPhase('Uploading file')
+          const { file } = await uploadDatasetFile(source.datasetId, source.file)
+          if (file?.status !== 'Ready') throw new Error(file?.error_message || 'The data file is not ready. Check it in My Data.')
+          source = { ...source, fileId: file.id }
+          setPendingSource(source)
+        }
+        if (!source.normalized) {
+          setSendingPhase('Preparing file for analysis')
+          const result = await normalizeDatasetFile(source.datasetId, source.fileId)
+          if (result.status !== 'Ready') throw new Error(result.error?.message || 'The file could not be prepared for analysis.')
+          source = { ...source, normalized: true }
+          setPendingSource(source)
+        }
+        activeConversation = await createConversation({
+          project_id: source.projectId,
+          dataset_id: source.datasetId,
+        })
+        setConversation(activeConversation)
+        setProjectId(String(source.projectId))
+        setDatasetId(String(source.datasetId))
+        setPendingSource(null)
+        setMessages([])
+        setWorkspaceArtifacts([])
+        setActiveVisualizationId('')
+        setSelectedTable(null)
+        setWorkspaceMode('conversation')
+        setMobilePanel('assistant')
+        setHasOlderMessages(false)
+        requestedConversationId.current = null
+        onNewConversation?.()
+        priorMessages = []
+      } else if (!activeConversation
+        || String(activeConversation.project_id ?? '') !== projectId
+        || String(activeConversation.dataset_id ?? '') !== datasetId) {
         activeConversation = await startConversation()
         if (!activeConversation) return
+        if (conversation) {
+          priorMessages = []
+          setWorkspaceArtifacts([])
+          setActiveVisualizationId('')
+          setSelectedTable(null)
+          setWorkspaceMode('conversation')
+          setMobilePanel('assistant')
+          requestedConversationId.current = null
+          onNewConversation?.()
+        }
       }
 
+      setSendingPhase('Waiting for a complete, validated response')
       const response = await sendConversationMessage(activeConversation.id, content)
       setConversation(response.conversation)
+      onHistoryChanged?.()
       const nextMessages = [
-        ...messages,
+        ...priorMessages,
         response.user_message,
         response.assistant_message,
       ]
       const artifacts = artifactsFromMessages([response.assistant_message])
       setWorkspaceArtifacts((current) => mergeArtifacts(current, artifacts))
       if (artifacts.length) {
+        setSelectedTable(null)
         setActiveVisualizationId(artifacts[artifacts.length - 1].id)
         setWorkspaceMode('visualization')
         setMobilePanel('canvas')
@@ -469,11 +674,11 @@ function ConversationWorkspace({
       setHasOlderMessages(
         nextMessages.length > MESSAGE_PAGE_SIZE || nextMessages[0].sequence > 1,
       )
-      setDraft('')
+      if (response.error_code !== 'provider_timeout') setDraft('')
     } catch (requestError) {
       setError(requestError.message)
     } finally {
-      setSending(false)
+      setSendingPhase('')
     }
   }
 
@@ -651,11 +856,15 @@ function ConversationWorkspace({
   const stepsSucceeded = lastSteps.filter((step) => step.status === 'succeeded').length
   const stepsFailed = lastSteps.filter((step) => step.status === 'failed').length
   const providerLabel = providerStatus ? providerStatus.status.replaceAll('_', ' ') : 'checking'
-  const showHistory = historyOpen || historyOpenInitially
-  const closeHistory = () => {
-    if (historyOpenInitially) onCloseHistory?.()
-    setHistoryOpen(false)
-  }
+  const hasDatasetContext = Boolean(
+    pendingSource || datasetId || conversation?.dataset_id || selectedTable,
+  )
+  const datasetName = pendingSource?.file?.name
+    || datasets.find((dataset) => String(dataset.id) === String(datasetId))?.name
+    || 'this dataset'
+  const exampleGoals = hasDatasetContext
+    ? [`Summarize ${datasetName}.`, ...DATASET_EXAMPLE_GOALS]
+    : GENERAL_EXAMPLE_GOALS
 
   if (!active) return null
 
@@ -727,13 +936,6 @@ function ConversationWorkspace({
             </div>
           </div>
           <div className="conversation-header-actions">
-            <button
-              className="conversation-history-button"
-              type="button"
-              onClick={() => setHistoryOpen(true)}
-            >
-              Conversation history
-            </button>
             {(workspaceArtifacts.length > 0 || selectedTable) && workspaceMode === 'conversation' && (
               <button
                 className="conversation-history-button"
@@ -752,9 +954,6 @@ function ConversationWorkspace({
                 {providerLabel}
               </span>
             )}
-            <button className="new-conversation-button" type="button" onClick={startNewConversation}>
-              <span aria-hidden="true">＋</span> New conversation
-            </button>
           </div>
         </header>
         {providerStatus?.message && !['healthy', 'configured'].includes(providerStatus.status) && (
@@ -773,14 +972,15 @@ function ConversationWorkspace({
             <div className="assistant-welcome">
               <div className="assistant-hero">
                 <span className="assistant-hero-mark" aria-hidden="true">✦</span>
-                <p className="assistant-welcome-kicker">InsightOS · Business intelligence</p>
-                <h1>Your business has a story. Let&apos;s uncover it.</h1>
+                <h1>What can I help you with?</h1>
                 <p className="assistant-welcome-description">
-                  Ask questions about your business, explore your data, and discover insights that help you make better decisions.
+                  {hasDatasetContext
+                    ? `Explore ${datasetName} with a question or choose a suggestion below.`
+                    : 'Ask a general question about data or business, or add a dataset whenever you are ready.'}
                 </p>
               </div>
               <div className="assistant-example-goals" aria-label="Example goals">
-                {EXAMPLE_GOALS.map((goal) => (
+                {exampleGoals.map((goal) => (
                   <button
                     key={goal}
                     className="example-goal-chip"
@@ -798,9 +998,13 @@ function ConversationWorkspace({
           )}
           {conversation && messages.length === 0 && (
             <div className="conversation-empty conversation-empty-active">
-              <p>What would you like to understand about your business?</p>
+              <p>
+                {hasDatasetContext
+                  ? `What would you like to learn from ${datasetName}?`
+                  : 'What would you like to understand about business or data?'}
+              </p>
               <div className="assistant-example-goals" aria-label="Example goals">
-                {EXAMPLE_GOALS.map((goal) => (
+                {exampleGoals.map((goal) => (
                   <button
                     key={goal}
                     className="example-goal-chip"
@@ -820,7 +1024,7 @@ function ConversationWorkspace({
             const executionStatus = message.metadata?.execution_status
             const isFailedAssistantMessage = message.role === 'assistant' && (
               executionStatus
-                ? executionStatus !== 'completed'
+                ? executionStatus !== 'completed' && executionStatus !== 'partial'
                 : !message.content?.trim()
             )
             const content = message.content?.trim()
@@ -838,6 +1042,7 @@ function ConversationWorkspace({
                 >
                   {content}
                 </p>
+                {executionStatus === 'partial' && <p className="chat-warning">Partial result</p>}
                 <ToolActivityTimeline activities={message.metadata?.tool_activities} />
                 {message.metadata?.structured_results?.map((result, index) => (
                   <StructuredResultCard
@@ -845,6 +1050,7 @@ function ConversationWorkspace({
                     result={result}
                     onSave={beginAnalyticsSave}
                     showCharts={workspaceMode !== 'visualization'}
+                    modelStatuses={providerStatus?.model_statuses}
                   />
                 ))}
                 {message.metadata?.warnings?.map((warning, index) => (
@@ -856,7 +1062,11 @@ function ConversationWorkspace({
           {sending && (
             <div className="sending-indicator" role="status">
               <span className="sending-dot" /><span className="sending-dot" /><span className="sending-dot" />
-              <span>Working on your request…</span>
+              <span>
+                {longModelWait
+                  ? 'Still working — the complete response will appear after validation.'
+                  : `${sendingPhase}…`}
+              </span>
             </div>
           )}
           <div ref={messagesEndRef} />
@@ -914,6 +1124,9 @@ function ConversationWorkspace({
           onDraftChange={setDraft}
           onSubmit={submitMessage}
           inputRef={composerInputRef}
+          selectedSource={pendingSource}
+          sourceLabel={datasets.find((item) => String(item.id) === datasetId)?.name}
+          onSourceChange={(file) => setPendingSource(file ? { file } : null)}
           contextControls={(
             <div className="composer-data-context" aria-label="Data context">
               <label className="context-select">
@@ -925,8 +1138,9 @@ function ConversationWorkspace({
                     setProjectId(event.target.value)
                     setDatasetId('')
                     setSelectedTable(null)
+                    setPendingSource(null)
                   }}
-                  disabled={sending || Boolean(conversation)}
+                  disabled={sending}
                 >
                   <option value="">All available projects</option>
                   {projects.map((project) => (
@@ -943,8 +1157,9 @@ function ConversationWorkspace({
                     onChange={(event) => {
                       setDatasetId(event.target.value)
                       setSelectedTable(null)
+                      setPendingSource(null)
                     }}
-                    disabled={sending || Boolean(conversation)}
+                    disabled={sending}
                   >
                     <option value="">All datasets in project</option>
                     {datasets.map((dataset) => (
@@ -955,7 +1170,7 @@ function ConversationWorkspace({
               )}
               {conversation && (
                 <span className="conversation-scope-locked" role="note">
-                  Scope fixed for this conversation; start a new one to change it.
+                  Changing the source starts a new conversation when you send.
                 </span>
               )}
             </div>
@@ -968,6 +1183,12 @@ function ConversationWorkspace({
         <details className="assistant-advanced">
           <summary>Advanced options &amp; run details</summary>
           <div className="assistant-advanced-content">
+        {providerStatus?.configured_models && (
+          <ModelRoles
+            models={providerStatus.configured_models}
+            modelStatuses={providerStatus.model_statuses}
+          />
+        )}
         <details className="advanced-analytics-panel">
           <summary>Advanced analytics</summary>
           <div className="advanced-analytics-body">
@@ -1297,41 +1518,6 @@ function ConversationWorkspace({
             </button>
           ))}
         </nav>
-      )}
-      {showHistory && (
-        <div className="adaptive-history-overlay">
-          <button
-            className="adaptive-history-scrim"
-            type="button"
-            aria-label="Close conversation history"
-            onClick={closeHistory}
-          />
-          <section
-            className="adaptive-history-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Conversation history"
-          >
-            <button
-              className="adaptive-history-close"
-              type="button"
-              onClick={closeHistory}
-              aria-label="Close conversation history"
-            >
-              ×
-            </button>
-            <HistoryPage
-              onSelectConversation={(id) => {
-                onSelectConversation?.(id)
-                if (!onSelectConversation) {
-                  requestedConversationId.current = String(id)
-                  openConversation(id)
-                }
-                closeHistory()
-              }}
-            />
-          </section>
-        </div>
       )}
     </section>
   )

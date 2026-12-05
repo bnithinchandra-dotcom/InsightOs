@@ -12,6 +12,14 @@ function jsonResponse(body, status = 200) {
   })
 }
 
+async function openAdvancedDatasetTools() {
+  render(<DataWorkspace page="datasets" />)
+  const advanced = await screen.findByRole('button', { name: 'Advanced dataset tools' })
+  expect(screen.getByRole('heading', { name: 'Dataset library' })).toBeTruthy()
+  expect(screen.queryByRole('heading', { name: 'Upload a dataset' })).toBeNull()
+  fireEvent.click(advanced)
+}
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
@@ -133,7 +141,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     await screen.findByRole('option', { name: /Sample project/ })
     fireEvent.change(screen.getByLabelText('New dataset name'), {
       target: { value: 'Sample sales' },
@@ -233,7 +241,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     fireEvent.click(await screen.findByRole('button', { name: 'Assess ML task suitability' }))
     expect(await screen.findByText(/supervised regression — needs user input/i)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Run anomaly screening' }))
@@ -325,7 +333,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     fireEvent.click(await screen.findByRole('button', { name: 'Assess ML task suitability' }))
     await screen.findByLabelText('Explicit target')
     fireEvent.change(screen.getByLabelText('Explicit features (multi-select)'), {
@@ -372,7 +380,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     expect(await screen.findByText(/Ingestion: Failed · Normalization: Not Started/)).toBeTruthy()
     expect(screen.getByText('The uploaded file could not be parsed.')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Normalize' })).toBeNull()
@@ -416,7 +424,7 @@ describe('data workspace upload flow', () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
 
     try {
-      render(<DataWorkspace page="datasets" />)
+      await openAdvancedDatasetTools()
       const columnSelect = await screen.findByLabelText('Column')
       expect([...columnSelect.options].map((option) => option.value)).toEqual([
         'revenue',
@@ -521,7 +529,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     expect(await screen.findByRole('region', { name: 'Guided analytics journey' })).toBeTruthy()
     fireEvent.click(await screen.findByRole('button', { name: 'Run EDA' }))
     await screen.findByRole('heading', { name: 'EDA result' })
@@ -574,7 +582,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     await screen.findByRole('option', { name: /Sample project/ })
     fireEvent.change(screen.getByLabelText('New dataset name'), {
       target: { value: 'Invalid upload' },
@@ -723,7 +731,7 @@ describe('data workspace upload flow', () => {
       return jsonResponse({ detail: `Unexpected request: ${url.pathname}` }, 500)
     })
 
-    render(<DataWorkspace page="datasets" />)
+    await openAdvancedDatasetTools()
     fireEvent.click(await screen.findByText('Monthly forecasting'))
     fireEvent.change(await screen.findByLabelText('Time column'), {
       target: { value: 'month' },

@@ -24,6 +24,7 @@ from app.agent.config import (
 )
 from app.agent.slim_orchestrator import tool_operation_identity
 from app.agent.checkpointer import get_initialized_postgres_checkpoint_saver
+from app.agent.data_cleaning import clean_chat_dataset
 from app.agent.contracts import (
     AgentOutcome,
     CapabilityStatus,
@@ -31,8 +32,9 @@ from app.agent.contracts import (
     ToolResult,
     UsageMetadata,
 )
-from app.agent.providers import create_provider
+from app.agent.providers import OllamaProvider, create_provider
 from app.agent.model_router import AgentModelRouter
+from app.agent.model_registry import REGISTRY
 from app.agent.preparation import SpecialistPreparationArtifact
 from app.agent.specialist_agents import (
     SpecialistAgentError,
@@ -64,6 +66,7 @@ from app.models import (
     WorkflowTaskDependency,
 )
 from app.workflow_execution import (
+    MAX_ANALYTICS_SPECIALIST_INPUT_BYTES,
     MAX_WORKFLOW_TASKS,
     WorkflowPlanError,
     WorkflowTaskExecutionError,
@@ -793,7 +796,14 @@ def _workflow_tool_scheduler(
                 tool_name,
                 None,
             )
-        if len(arguments_identity.encode("utf-8")) > 4096:
+        # Analytics recovery needs the runtime-generated preparation artifact, which
+        # has its own 32 KiB bound before the validated handoff is attached.
+        input_limit = (
+            MAX_ANALYTICS_SPECIALIST_INPUT_BYTES
+            if tool_name == "specialist_analytics_modelling" and agent == "analytics_modelling"
+            else 4096
+        )
+        if len(arguments_identity.encode("utf-8")) > input_limit:
             return (
                 "",
                 ToolResult(
@@ -1649,6 +1659,7 @@ class ConversationCreateRequest(StrictRequest):
 
 class UserMessageRequest(StrictRequest):
     content: StrictStr = Field(min_length=1, max_length=MAX_USER_MESSAGE_CHARS)
+    dashboard_context: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
 
 
 class AnalyticsJourneyRequest(StrictRequest):
@@ -1826,6 +1837,8 @@ class ProviderStatusResponse(BaseModel):
     model_identity: dict[str, str | None] | None = None
     limits: dict[str, int | None]
     runtime_version: str | None = None
+    configured_models: dict[str, str] = Field(default_factory=dict)
+    model_statuses: dict[str, dict[str, str | bool | None]] = Field(default_factory=dict)
 
 
 def _conversation_summary(conversation: Conversation) -> dict[str, Any]:
@@ -1981,7 +1994,8 @@ def _provider_status() -> dict[str, Any]:
         "context_window_tokens": None,
     }
     try:
-        health = create_provider(settings).check_health()
+        provider = create_provider(settings)
+        health = provider.check_health()
     except ProviderError as error:
         unavailable_codes = {
             "provider_timeout",
@@ -2003,6 +2017,56 @@ def _provider_status() -> dict[str, Any]:
             "model_identity": None,
             "limits": limits,
             "runtime_version": None,
+        }
+    model_router = AgentModelRouter(settings=settings, provider=provider)
+    configured_models = {}
+    for role in ("orchestrator", "data_intelligence", "analytics_modelling", "insights_visualization"):
+        try:
+            configured_models[role] = model_router.model_for(role, warn_candidate=False)
+        except ProviderError:
+            continue
+    installed_models = None
+    loaded_models = None
+    if isinstance(provider, OllamaProvider):
+        try:
+            installed_models = provider.installed_models()
+        except ProviderError as error:
+            logger.warning("Ollama installed-model inventory failed (%s)", error.code)
+        try:
+            loaded_models = provider.loaded_models()
+        except ProviderError as error:
+            logger.warning("Ollama resident-model inventory failed (%s)", error.code)
+    model_statuses: dict[str, dict[str, str | bool | None]] = {}
+    for role in ("orchestrator", "data_intelligence", "analytics_modelling", "insights_visualization"):
+        model = configured_models.get(role)
+        if model is None:
+            model_statuses[role] = {
+                "model": None,
+                "validation_status": None,
+                "availability": "not_configured",
+                "resident": None,
+            }
+            continue
+        registry_entry = REGISTRY.get(model) if settings.provider == "ollama" else None
+        model_statuses[role] = {
+            "model": model,
+            "validation_status": (
+                registry_entry.validation_status
+                if registry_entry is not None
+                else "unverified"
+            ),
+            "availability": (
+                "provider_managed"
+                if settings.provider != "ollama"
+                else "unknown"
+                if installed_models is None
+                else "installed"
+                if model in installed_models
+                else "missing"
+            ),
+            "resident": (
+                model in loaded_models if loaded_models is not None else None
+            ),
         }
     status_value = health.status
     return {
@@ -2038,6 +2102,8 @@ def _provider_status() -> dict[str, Any]:
         ),
         "limits": limits,
         "runtime_version": health.runtime_version,
+        "configured_models": configured_models,
+        "model_statuses": model_statuses,
     }
 
 
@@ -2232,6 +2298,19 @@ def send_conversation_message(
                 }
                 for item in history_rows
             ]
+            scoped_file_id = None
+            if conversation.dataset_id is not None:
+                file_ids = (
+                    session.query(DatasetFile.id)
+                    .filter(
+                        DatasetFile.dataset_id == conversation.dataset_id,
+                        DatasetFile.status == "Ready",
+                    )
+                    .limit(2)
+                    .all()
+                )
+                if len(file_ids) == 1:
+                    scoped_file_id = file_ids[0][0]
             pending_workflows = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -2308,11 +2387,13 @@ def send_conversation_message(
             context = {
                 "project_id": conversation.project_id,
                 "dataset_id": conversation.dataset_id,
+                "file_id": scoped_file_id,
                 "conversation_id": conversation.id,
                 "workflow_id": workflow_id,
                 "owner_user_id": owner.id,
                 "orchestration_contract_version": 1,
                 "pending_clarification": pending_clarification,
+                **({"dashboard_context": payload.dashboard_context} if payload.dashboard_context else {}),
             }
             session.commit()
             session.refresh(user_message)
@@ -2331,7 +2412,11 @@ def send_conversation_message(
             ) from None
 
     try:
-        outcome = execute_agent_request(
+        cleaning = (
+            clean_chat_dataset(content, context["dataset_id"], context["file_id"])
+            if payload.dashboard_context is None else None
+        )
+        outcome = cleaning or execute_agent_request(
             user_message=content,
             history=history,
             context=context,
@@ -3705,6 +3790,7 @@ def execute_analytics_plan(request: AnalyticsPlanRequest):
                     raise WorkflowTaskExecutionError(
                         result.error_code or "analytics_operation_failed",
                         result.summary,
+                        retryable=result.retryable,
                     )
                 references = list(result.references)
                 references.append(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import AsyncGenerator, Generator
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from app.agent.contracts import ProviderError
+
+logger = logging.getLogger(__name__)
 
 
 ModelLifecycleState = Literal[
@@ -22,8 +25,6 @@ ModelLifecycleState = Literal[
 
 
 class LifecycleProvider(Protocol):
-    def load_model(self, model: str) -> None: ...
-
     def unload_model(self, model: str) -> None: ...
 
     def loaded_models(self) -> frozenset[str]: ...
@@ -40,7 +41,7 @@ class ModelLifecycleSnapshot:
 
 
 class ModelLifecycleManager:
-    """Serializes InsightOS model residency changes around active generations."""
+    """Serializes on-demand model generations and releases any resulting residency."""
 
     def __init__(
         self,
@@ -85,6 +86,15 @@ class ModelLifecycleManager:
                 self._state = "failed" if isinstance(error, Exception) else "cancelled"
                 self._last_error = str(error) if isinstance(error, Exception) else None
                 raise
+            if self._leases:
+                return ModelLifecycleSnapshot(
+                    state=self._state,
+                    active_model=self._active_model,
+                    loaded_models=loaded,
+                    activation_duration_ms=self._activation_duration_ms,
+                    release_duration_ms=self._release_duration_ms,
+                    last_error=self._last_error,
+                )
             if self._active_model not in loaded:
                 self._active_model = None
                 if self._state not in {"failed", "cancelled"}:
@@ -106,9 +116,10 @@ class ModelLifecycleManager:
                 "provider_configuration_invalid",
                 "A non-empty model identifier is required for activation.",
             )
-        with self._condition:
-            self._activate_locked(model)
-            return self.snapshot()
+        raise ProviderError(
+            "provider_model_preload_disabled",
+            "Models are loaded only by an on-demand inference request.",
+        )
 
     @contextmanager
     def generation_lease(
@@ -132,8 +143,14 @@ class ModelLifecycleManager:
                 self._leases -= 1
                 self._condition.notify_all()
                 if release_after:
-                    self.release()
-                    if self._state != "failed":
+                    try:
+                        self.release()
+                    except BaseException as cleanup_error:
+                        logger.error(
+                            "Model release failed after generation error (code=%s)",
+                            getattr(cleanup_error, "code", type(cleanup_error).__name__),
+                        )
+                    else:
                         self._state = failure_state
             raise
         else:
@@ -188,18 +205,15 @@ class ModelLifecycleManager:
             self._state = "releasing"
             started = time.perf_counter()
             try:
-                self._provider.unload_model(model)
-                try:
-                    loaded = self._provider.loaded_models()
-                except BaseException as error:
-                    self._state = "failed" if isinstance(error, Exception) else "cancelled"
-                    self._last_error = str(error) if isinstance(error, Exception) else None
-                    raise
+                loaded = self._provider.loaded_models()
                 if model in loaded:
-                    raise ProviderError(
-                        "provider_model_release_unverified",
-                        f"Ollama still reports {model!r} as resident after release.",
-                    )
+                    self._provider.unload_model(model)
+                    loaded = self._provider.loaded_models()
+                    if model in loaded:
+                        raise ProviderError(
+                            "provider_model_release_unverified",
+                            f"Ollama still reports {model!r} as resident after release.",
+                        )
             except BaseException as error:
                 self._state = (
                     "failed" if isinstance(error, Exception) else "cancelled"
@@ -215,7 +229,7 @@ class ModelLifecycleManager:
 
     def _activate_locked(self, model: str) -> None:
         deadline = time.monotonic() + self._transition_timeout_seconds
-        while self._leases and self._active_model != model:
+        while self._leases:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ProviderError(
@@ -225,15 +239,11 @@ class ModelLifecycleManager:
                 )
             self._condition.wait(remaining)
 
-        loaded = self._provider.loaded_models()
-        if self._active_model == model and model in loaded:
-            self._state = "active"
-            return
-
         previous = self._active_model
         started = time.perf_counter()
         self._state = "activating"
         try:
+            loaded = self._provider.loaded_models()
             if previous is not None and previous != model and previous in loaded:
                 self._state = "releasing"
                 self._provider.unload_model(previous)
@@ -243,13 +253,6 @@ class ModelLifecycleManager:
                         f"Ollama still reports {previous!r} as resident during model switching.",
                     )
                 self._active_model = None
-            self._state = "activating"
-            self._provider.load_model(model)
-            if model not in self._provider.loaded_models():
-                raise ProviderError(
-                    "provider_model_activation_unverified",
-                    f"Ollama did not report {model!r} as resident after activation.",
-                )
         except BaseException as error:
             self._state = "failed" if isinstance(error, Exception) else "cancelled"
             self._last_error = str(error) if isinstance(error, Exception) else None
@@ -271,3 +274,27 @@ class ModelLifecycleManager:
         self._state = "active"
         self._last_error = None
         self._activation_duration_ms = (time.perf_counter() - started) * 1000
+
+
+_PROCESS_LIFECYCLE_LOCK = threading.Lock()
+_PROCESS_LIFECYCLE_MANAGERS: dict[str, ModelLifecycleManager] = {}
+
+
+def process_model_lifecycle(
+    provider: LifecycleProvider,
+    key: str,
+    *,
+    transition_timeout_seconds: float = 120.0,
+) -> ModelLifecycleManager:
+    """Return one lifecycle coordinator per provider endpoint in this process."""
+    if not key or not key.strip():
+        raise ValueError("A non-empty lifecycle key is required.")
+    with _PROCESS_LIFECYCLE_LOCK:
+        manager = _PROCESS_LIFECYCLE_MANAGERS.get(key)
+        if manager is None:
+            manager = ModelLifecycleManager(
+                provider,
+                transition_timeout_seconds=transition_timeout_seconds,
+            )
+            _PROCESS_LIFECYCLE_MANAGERS[key] = manager
+        return manager

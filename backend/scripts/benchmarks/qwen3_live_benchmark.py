@@ -5,6 +5,7 @@ import csv
 import ctypes
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -163,16 +164,118 @@ def _read_memory() -> dict[str, float] | None:
                 )
         return memory
 
+    if sys.platform.startswith("linux"):
+        try:
+            meminfo = Path("/proc/meminfo").read_text(encoding="ascii")
+        except OSError:
+            meminfo = ""
+        if meminfo:
+            cgroup_limit = _read_cgroup_memory_value(
+                Path("/sys/fs/cgroup/memory.max"),
+                unlimited_values={"max"},
+            )
+            cgroup_current = _read_cgroup_memory_value(
+                Path("/sys/fs/cgroup/memory.current"),
+                allow_zero=True,
+            )
+            if cgroup_limit is None or cgroup_current is None:
+                cgroup_limit = _read_cgroup_memory_value(
+                    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                )
+                cgroup_current = _read_cgroup_memory_value(
+                    Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+                    allow_zero=True,
+                )
+            memory = _parse_linux_memory(
+                meminfo,
+                cgroup_limit_bytes=cgroup_limit,
+                cgroup_current_bytes=cgroup_current,
+            )
+            if memory is not None:
+                return memory
+
     try:
         page_size = os.sysconf("SC_PAGE_SIZE")
         total_pages = os.sysconf("SC_PHYS_PAGES")
         available_pages = os.sysconf("SC_AVPHYS_PAGES")
     except (AttributeError, OSError, ValueError):
         return None
+    total_bytes = total_pages * page_size
+    available_bytes = available_pages * page_size
     return {
-        "total_gb": round(total_pages * page_size / GIB, 3),
-        "free_gb": round(available_pages * page_size / GIB, 3),
-        "memory_load_percent": None,
+        "total_gb": round(total_bytes / GIB, 3),
+        "free_gb": round(available_bytes / GIB, 3),
+        "memory_load_percent": (
+            round((1 - available_bytes / total_bytes) * 100, 3)
+            if total_bytes > 0
+            else 0.0
+        ),
+    }
+
+
+def _read_cgroup_memory_value(
+    path: Path,
+    *,
+    unlimited_values: set[str] | frozenset[str] = frozenset(),
+    allow_zero: bool = False,
+) -> int | None:
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if value in unlimited_values:
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 or allow_zero and parsed == 0 else None
+
+
+def _parse_linux_memory(
+    meminfo: str,
+    *,
+    cgroup_limit_bytes: int | None = None,
+    cgroup_current_bytes: int | None = None,
+) -> dict[str, float] | None:
+    values: dict[str, int] = {}
+    for line in meminfo.splitlines():
+        name, separator, raw_value = line.partition(":")
+        if not separator:
+            continue
+        parts = raw_value.strip().split()
+        if not parts:
+            continue
+        try:
+            values[name] = int(parts[0]) * 1024
+        except ValueError:
+            continue
+    total_bytes = values.get("MemTotal")
+    available_bytes = values.get("MemAvailable", values.get("MemFree"))
+    if total_bytes is None or available_bytes is None or total_bytes <= 0:
+        return None
+
+    effective_total = total_bytes
+    effective_available = min(available_bytes, total_bytes)
+    if (
+        cgroup_limit_bytes is not None
+        and cgroup_current_bytes is not None
+        and 0 < cgroup_limit_bytes < total_bytes
+    ):
+        effective_total = cgroup_limit_bytes
+        effective_available = min(
+            effective_available,
+            max(0, cgroup_limit_bytes - cgroup_current_bytes),
+        )
+    return {
+        "total_gb": round(effective_total / GIB, 3),
+        "free_gb": round(effective_available / GIB, 3),
+        "memory_load_percent": round(
+            (1 - effective_available / effective_total) * 100,
+            3,
+        ),
+        "host_total_gb": round(total_bytes / GIB, 3),
+        "host_available_gb": round(available_bytes / GIB, 3),
     }
 
 
@@ -449,6 +552,8 @@ def _run_telemetry_check() -> Path:
 
 def _powershell_ollama_processes() -> list[dict[str, Any]]:
     if sys.platform != "win32":
+        if sys.platform.startswith("linux"):
+            return _linux_processes(ollama_only=True)
         return []
     result = _command_output(
         "powershell",
@@ -479,6 +584,8 @@ def _powershell_ollama_processes() -> list[dict[str, Any]]:
 
 def _powershell_top_processes(limit: int = 12) -> list[dict[str, Any]]:
     if sys.platform != "win32":
+        if sys.platform.startswith("linux"):
+            return _linux_processes(limit=limit)
         return []
     result = _command_output(
         "powershell",
@@ -504,6 +611,60 @@ def _powershell_top_processes(limit: int = 12) -> list[dict[str, Any]]:
         for item in items
         if isinstance(item, dict)
     ]
+
+
+def _linux_processes(
+    *,
+    ollama_only: bool = False,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return []
+    clock_ticks = os.sysconf("SC_CLK_TCK")
+    processes = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            process_name = (entry / "comm").read_text(encoding="utf-8").strip()
+            if ollama_only and not process_name.casefold().startswith("ollama"):
+                continue
+            stat = (entry / "stat").read_text(encoding="ascii")
+            stat_fields = stat[stat.rfind(")") + 2 :].split()
+            status = (entry / "status").read_text(encoding="ascii")
+        except OSError:
+            continue
+        try:
+            cpu_ticks = int(stat_fields[11]) + int(stat_fields[12])
+        except (IndexError, ValueError):
+            continue
+        resident_kb = None
+        for line in status.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        resident_kb = int(parts[1])
+                    except ValueError:
+                        pass
+                break
+        processes.append(
+            {
+                "process_name": process_name,
+                "pid": int(entry.name),
+                "working_set_bytes": resident_kb * 1024 if resident_kb is not None else None,
+                "cpu_seconds": cpu_ticks / clock_ticks,
+            }
+        )
+    if limit is not None:
+        processes.sort(
+            key=lambda item: item["working_set_bytes"] or 0,
+            reverse=True,
+        )
+        return processes[:limit]
+    return processes
 
 
 def _process_cpu_seconds(processes: list[dict[str, Any]]) -> float | None:
@@ -541,7 +702,7 @@ def _get_model_state() -> dict[str, Any]:
         ps_response = _local_json("/api/ps")
         loaded_models = ps_response.get("models")
         if not isinstance(loaded_models, list):
-            loaded_models = []
+            raise ValueError("Ollama resident-model inventory is invalid.")
         return {
             "available": True,
             "models": qwen_models,
@@ -602,6 +763,23 @@ def capture_environment(commit_sha: str | None) -> dict[str, Any]:
         "system_memory": memory,
         "major_memory_consumers_initial": _powershell_top_processes(),
         "ollama_processes_initial": _powershell_ollama_processes(),
+        "resource_measurement_capabilities": {
+            "memory_source": (
+                "Windows GlobalMemoryStatusEx and commit/pagefile counters"
+                if sys.platform == "win32"
+                else "Linux /proc/meminfo with cgroup limits"
+                if sys.platform.startswith("linux")
+                else "OS physical-page counters"
+            ),
+            "process_source": (
+                "PowerShell process inventory"
+                if sys.platform == "win32"
+                else "/proc process inventory"
+                if sys.platform.startswith("linux")
+                else "unavailable"
+            ),
+            "gpu_inventory": "Windows WMI only; inventory is not an acceleration claim",
+        },
         "ollama_version": ollama_version,
         "ollama_ps_initial": ollama_ps,
         "ollama_api_initial_state": model_state,
@@ -615,8 +793,8 @@ def capture_environment(commit_sha: str | None) -> dict[str, Any]:
             "workflow_token_budget": settings.workflow_token_budget,
             "workflow_final_reserve_tokens": settings.workflow_final_reserve_tokens,
             "reasoning_enabled_in_settings": settings.reasoning_enabled,
-            "benchmark_keep_alive_seconds": 86_400,
-            "resident_load_keep_alive": "indefinite (Ollama keep_alive=-1)",
+            "benchmark_keep_alive_seconds": 0,
+            "request_keep_alive": 0,
             "temperature": "model tag default; the InsightOS provider does not override it",
             "thinking": "Qwen3 receives an explicit think value from the request policy; benchmark requests disable reasoning",
             "ollama_keep_alive_seconds": settings.ollama_keep_alive_seconds,
@@ -1020,84 +1198,20 @@ def _required_free_gb(model: dict[str, Any], *, already_loaded: bool) -> float:
     return max(SEVERE_FREE_RAM_GB, weight_gb + MEMORY_SAFETY_RESERVE_GB)
 
 
-def _load_model_resident(tag: str) -> dict[str, Any]:
-    started = time.perf_counter()
-    try:
-        payload = _local_json(
-            "/api/generate",
-            {
-                "model": tag,
-                "prompt": "",
-                "stream": False,
-                "keep_alive": -1,
-            },
-            timeout_seconds=300,
-        )
-    except urllib.error.HTTPError as error:
-        raw = error.read(2 * 1024 * 1024 + 1)
-        details: Any = None
-        if len(raw) <= 2 * 1024 * 1024:
-            try:
-                details = json.loads(raw)
-            except json.JSONDecodeError:
-                details = None
-        message = (
-            details.get("error")
-            if isinstance(details, dict) and isinstance(details.get("error"), str)
-            else f"Ollama returned HTTP {error.code} while loading the model."
-        )
-        return {
-            "loaded": False,
-            "error": message,
-            "http_status": error.code,
-            "wall_duration_ms": round((time.perf_counter() - started) * 1000, 3),
-        }
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError) as error:
-        return {
-            "loaded": False,
-            "error": str(error)[:500] or type(error).__name__,
-            "error_type": type(error).__name__,
-            "wall_duration_ms": round((time.perf_counter() - started) * 1000, 3),
-        }
-
-    error_message = payload.get("error")
-    if isinstance(error_message, str) and error_message:
-        return {
-            "loaded": False,
-            "error": error_message[:500],
-            "wall_duration_ms": round((time.perf_counter() - started) * 1000, 3),
-        }
-    load_duration = payload.get("load_duration")
-    return {
-        "loaded": True,
-        "wall_duration_ms": round((time.perf_counter() - started) * 1000, 3),
-        "load_duration_ms": (
-            round(load_duration / 1_000_000, 3)
-            if isinstance(load_duration, (int, float)) and load_duration >= 0
-            else None
-        ),
-        "total_duration_ms": (
-            round(payload["total_duration"] / 1_000_000, 3)
-            if isinstance(payload.get("total_duration"), (int, float))
-            and payload["total_duration"] >= 0
-            else None
-        ),
-    }
+def _percentile(values: list[float], percentile: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(percentile * len(ordered)))
+    return ordered[rank - 1]
 
 
 def _ollama_loaded_models() -> list[dict[str, Any]]:
-    try:
-        response = _local_json("/api/ps")
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
-        return []
+    response = _local_json("/api/ps")
     models = response.get("models")
-    return [item for item in models if isinstance(item, dict)] if isinstance(models, list) else []
-
-
-def _unload_benchmark_model(tag: str) -> None:
-    response = _local_json("/api/generate", {"model": tag, "keep_alive": 0})
-    if isinstance(response.get("error"), str) and response["error"]:
-        raise ValueError("Ollama rejected the benchmark model unload request.")
+    if not isinstance(models, list):
+        raise ValueError("Ollama returned an invalid resident-model inventory.")
+    return [item for item in models if isinstance(item, dict)]
 
 
 def _route_completion(
@@ -1284,6 +1398,9 @@ def _new_case_result(
         "quality_scores": None,
         "measurements": {
             "first_token_latency_ms": None,
+            "queue_wait_duration_ms": None,
+            "retry_delay_duration_ms": None,
+            "model_calls": 0,
             "request_latency_ms": None,
             "cold_start_latency_ms": None,
             "load_duration_ms": None,
@@ -1395,6 +1512,12 @@ def _record_failed_attempt(
         if request_duration is not None
         else elapsed_ms,
         3,
+    )
+    measurements["queue_wait_duration_ms"] = sum_metric("queue_wait_duration_ms")
+    measurements["retry_delay_duration_ms"] = sum_metric("retry_delay_duration_ms")
+    measurements["model_calls"] = len(telemetry_records)
+    measurements["first_token_latency_ms"] = (
+        telemetry_records[0].time_to_first_token_ms if telemetry_records else None
     )
     measurements["load_duration_ms"] = sum_metric("model_load_duration_ms")
     measurements["prompt_eval_duration_ms"] = sum_metric("prompt_eval_duration_ms")
@@ -1519,7 +1642,7 @@ def _run_one(
     consumers_before = _powershell_top_processes()
     was_loaded = _model_is_loaded(model_tag, state_before)
     profile = resolve_task_budget(workload["category"])
-    result["cold_or_warm"] = "warm" if was_loaded else "cold_candidate"
+    result["cold_or_warm"] = "warm" if was_loaded else "cold"
     result["inference_settings"] = {
         "provider": "ollama",
         "model": model_tag,
@@ -1617,7 +1740,12 @@ def _run_one(
             else elapsed_ms,
             3,
         )
-        measurements["first_token_latency_ms"] = None
+        measurements["queue_wait_duration_ms"] = sum_metric("queue_wait_duration_ms")
+        measurements["retry_delay_duration_ms"] = sum_metric("retry_delay_duration_ms")
+        measurements["model_calls"] = len(telemetry_records)
+        measurements["first_token_latency_ms"] = (
+            telemetry_records[0].time_to_first_token_ms if telemetry_records else None
+        )
         measurements["cold_start_latency_ms"] = (
             measurements["request_latency_ms"]
             if not was_loaded
@@ -1958,6 +2086,9 @@ def _score_rows(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 },
                 "request_latency_ms": measurements.get("request_latency_ms"),
                 "first_token_latency_ms": measurements.get("first_token_latency_ms"),
+                "queue_wait_duration_ms": measurements.get("queue_wait_duration_ms"),
+                "retry_delay_duration_ms": measurements.get("retry_delay_duration_ms"),
+                "model_calls": measurements.get("model_calls"),
                 "cold_start_latency_ms": measurements.get("cold_start_latency_ms"),
                 "load_duration_ms": measurements.get("load_duration_ms"),
                 "prompt_eval_duration_ms": measurements.get("prompt_eval_duration_ms"),
@@ -2020,6 +2151,62 @@ def _score_rows(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def _performance_summary(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for result in results:
+        if result.get("status") == "completed":
+            grouped.setdefault((result["model"], result["workload"]), []).append(result)
+
+    summaries = []
+    for (model, workload), cases in sorted(grouped.items()):
+        measurements = [case["measurements"] for case in cases]
+        latencies = [
+            item["request_latency_ms"]
+            for item in measurements
+            if isinstance(item.get("request_latency_ms"), (int, float))
+        ]
+        queue_waits = [
+            item["queue_wait_duration_ms"]
+            for item in measurements
+            if isinstance(item.get("queue_wait_duration_ms"), (int, float))
+        ]
+        retry_delays = [
+            item["retry_delay_duration_ms"]
+            for item in measurements
+            if isinstance(item.get("retry_delay_duration_ms"), (int, float))
+        ]
+        memory_samples = [
+            item["system_memory_minimum_during_gb"]
+            for item in measurements
+            if isinstance(item.get("system_memory_minimum_during_gb"), (int, float))
+        ]
+        summaries.append(
+            {
+                "model": model,
+                "workload": workload,
+                "completed_samples": len(latencies),
+                "p50_request_latency_ms": _percentile(latencies, 0.50),
+                "p95_request_latency_ms": (
+                    _percentile(latencies, 0.95) if len(latencies) >= 30 else None
+                ),
+                "p95_minimum_sample_count": 30,
+                "mean_queue_wait_duration_ms": (
+                    statistics.mean(queue_waits) if queue_waits else None
+                ),
+                "mean_retry_delay_duration_ms": (
+                    statistics.mean(retry_delays) if retry_delays else None
+                ),
+                "model_calls": sum(
+                    item.get("model_calls", 0)
+                    for item in measurements
+                    if isinstance(item.get("model_calls"), int)
+                ),
+                "minimum_free_ram_gb": min(memory_samples) if memory_samples else None,
+            }
+        )
+    return summaries
+
+
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
@@ -2053,12 +2240,12 @@ def _markdown_summary(
         "",
         "## Reproduce",
         "",
-        f"From `backend`, run one installed model at a time with `python scripts\\benchmarks\\qwen3_live_benchmark.py --model {models_requested[0]} --prompt-variant {prompt_variant} --screen`. Artifacts are written to a unique run directory under `backend\\artifacts\\evaluation-results\\qwen3-live-benchmark\\`; no models are downloaded.",
+        f"From `backend`, run one installed model at a time with `python scripts\\benchmarks\\qwen3_live_benchmark.py --model {models_requested[0]} --prompt-variant {prompt_variant}`. Artifacts are written to a unique run directory under `backend\\artifacts\\evaluation-results\\qwen3-live-benchmark\\`; no models are downloaded.",
         "",
         "## Objective and methodology",
         "",
         f"Measure `{models_requested[0]}` against controlled InsightOS workloads using the real Ollama provider and router. Prompt variant: `{prompt_variant}`. Production assignments and defaults are unchanged. Calls are sequential and use deterministic JSON/schema/answer-key checks; subjective quality is not inferred from fluent text.",
-        f"Requested repetitions per workload: {workload_repetitions}. Only one model may be resident; the run stops if another model appears in Ollama. Model-size-based memory estimates are advisory. The run stops on Ollama load/inference failure or severe memory pressure (available RAM below {SEVERE_FREE_RAM_GB:.1f} GB or Windows memory load at least {SEVERE_MEMORY_LOAD_PERCENT}%).",
+        f"Requested repetitions per workload: {workload_repetitions}. The benchmark requires Ollama to start with no resident models, uses on-demand inference with `keep_alive=0`, and stops if any model remains resident after a request. Model-size-based memory estimates are advisory. The run stops on Ollama inference failure or severe memory pressure (available RAM below {SEVERE_FREE_RAM_GB:.1f} GB or reported memory load at least {SEVERE_MEMORY_LOAD_PERCENT}%).",
         "",
         "## Model inventory",
         "",
@@ -2077,22 +2264,19 @@ def _markdown_summary(
     lines.extend(
         [
             "",
-            "## Primary model residency",
+            "## On-demand readiness",
             "",
-            "| Model | Load status | Ollama load duration (ms) | Wall load duration (ms) | Free RAM before / minimum / after (GB) | Memory warning |",
+            "| Model | Status | Preloaded | Free RAM before inference (GB) | Advisory estimate (GB) | Memory warning |",
             "|---|---|---:|---:|---:|---|",
         ]
     )
-    for item in environment.get("model_loading_observations", []):
+    for item in environment.get("model_readiness_checks", []):
         memory_before_load = item.get("memory_before") or {}
-        memory_after_load = item.get("memory_after") or {}
         lines.append(
             f"| `{item.get('model')}` | {item.get('status')} | "
-            f"{item.get('ollama_load_duration_ms') or '-'} | "
-            f"{item.get('wall_duration_ms') or '-'} | "
-            f"{memory_before_load.get('free_gb', '-')} / "
-            f"{item.get('memory_minimum_during_load_gb') or '-'} / "
-            f"{memory_after_load.get('free_gb', '-')} | "
+            f"{item.get('preloaded', False)} | "
+            f"{memory_before_load.get('free_gb', '-')} | "
+            f"{item.get('memory_estimate_gb', '-')} | "
             f"{item.get('memory_estimate_warning') or '-'} |"
         )
     lines.extend(
@@ -2100,8 +2284,8 @@ def _markdown_summary(
             "",
             "## Workloads and results",
             "",
-            "| Model | Workload | Completed / skipped / failed / stopped | Factual | Instruction | JSON/schema | Complete | Hallucination control | Consistency | Latency | Resource efficiency | Cold-start / warm mean latency (ms) | Median / worst latency (ms) | Mean prompt / output tokens | Mean tokens/s | Mean Ollama CPU (% machine) | Lowest free RAM (GB) |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Model | Workload | Completed / skipped / failed / stopped | Factual | Instruction | JSON/schema | Complete | Hallucination control | Consistency | Latency | Resource efficiency | Mean cold-start latency (ms) | P50 / P95 request latency (ms) | Samples | Mean prompt / output tokens | Mean tokens/s | Mean Ollama CPU (% machine) | Lowest free RAM (GB) |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     workload_titles = {
@@ -2149,12 +2333,6 @@ def _markdown_summary(
                 for item in completed
                 if item["measurements"]["cold_start_latency_ms"] is not None
             ]
-            warm_latencies = [
-                item["measurements"]["request_latency_ms"]
-                for item in completed
-                if item["cold_or_warm"] == "warm"
-                and item["measurements"]["request_latency_ms"] is not None
-            ]
             latencies = [
                 item["measurements"]["request_latency_ms"]
                 for item in completed
@@ -2186,16 +2364,17 @@ def _markdown_summary(
                 for item in completed
                 if item["measurements"]["system_memory_minimum_during_gb"] is not None
             ]
+            p50 = _percentile(latencies, 0.50)
+            p95 = _percentile(latencies, 0.95) if len(latencies) >= 30 else None
             latency_text = (
-                f"{statistics.median(latencies):.0f} / {max(latencies):.0f}"
-                if latencies
+                f"{p50:.0f} / {p95:.0f}"
+                if p50 is not None and p95 is not None
+                else f"{p50:.0f} / -"
+                if p50 is not None
                 else "-"
             )
-            cold_warm_text = (
-                f"{statistics.mean(cold_latencies):.0f} / "
-                f"{statistics.mean(warm_latencies):.0f}"
-                if cold_latencies and warm_latencies
-                else "-"
+            cold_latency_text = (
+                f"{statistics.mean(cold_latencies):.0f}" if cold_latencies else "-"
             )
             rate_text = f"{statistics.mean(rates):.2f}" if rates else "-"
             cpu_text = f"{statistics.mean(cpu_percent):.2f}%" if cpu_percent else "-"
@@ -2209,8 +2388,8 @@ def _markdown_summary(
                 f"| `{model_tag}` | {title} | {status} | "
                 + " | ".join(dimension_percent(name) for name in dimensions)
                 + f" | {dimension_percent('latency')} | "
-                + f"{dimension_percent('resource_efficiency')} | {cold_warm_text} | "
-                + f"{latency_text} | "
+                + f"{dimension_percent('resource_efficiency')} | {cold_latency_text} | "
+                + f"{latency_text} | {len(latencies)} | "
                 + f"{token_text} | {rate_text} | {cpu_text} | {memory_text} |"
             )
 
@@ -2238,13 +2417,13 @@ def _markdown_summary(
     lines.extend(
         [
             "",
-            "No benchmark inference response was generated; see the primary-model load outcomes."
+            "No benchmark inference response was generated; see the on-demand readiness outcomes."
             if not any(item.get("response") is not None for item in results)
             else "Responses and deterministic validation outcomes are in `benchmark_results.json`.",
             "",
             "## Performance and quality",
             "",
-            "No inference latency, token counts, throughput, output-quality, CPU, or inference-memory measurements exist because no inference requests were sent; model load timing and memory are reported separately. First-token latency is unavailable through the current non-streaming provider. When live requests run, Ollama-reported counts and durations are kept distinct from unavailable values; cold-start latency is only populated when the provider reports a nonzero model-load duration for a model not already loaded. Ollama process CPU use is derived from process CPU-time deltas over request wall time and normalized by logical CPU count; the Ollama `ps` processor field is retained separately.",
+            "P50 is shown for any completed sample count; P95 is withheld unless at least 30 requests completed for that workload. Queue wait, retry delay, model-call count, RAM, CPU, load duration, and token metrics are exported per request in `benchmark_comparison.csv`. First-token latency remains unavailable through the current non-streaming provider. Cold-start latency is only populated when the provider reports a nonzero model-load duration for a model not already loaded. Ollama process CPU use is derived from process CPU-time deltas over request wall time and normalized by logical CPU count; the Ollama `ps` processor field is retained separately.",
             "",
             f"Scoring rubric: factual accuracy is workload answer-key/value validation; instruction following and structured output require exact JSON keys/types (plus the production typed specialist contracts for handoffs); completeness checks required facts, fields, and workflow stages; hallucination control rejects unsupported numeric claims; consistency is exact normalized-output agreement across at least two completed repetitions. Latency scores pass only when the measured request finishes within the applied task-profile timeout. Resource-efficiency scores pass when measured free RAM remains above the severe-pressure stop threshold ({SEVERE_FREE_RAM_GB:.1f} GB); advisory model-size estimates never determine success or failure. Unrun scores remain null, never zero.",
             "",
@@ -2252,13 +2431,13 @@ def _markdown_summary(
             "",
             "## Memory observations and safety",
             "",
-            f"Memory immediately before model loading: `{json.dumps(environment.get('system_memory_before_loading'), ensure_ascii=False)}`.",
-            f"Major memory consumers before model loading: `{json.dumps(environment.get('major_memory_consumers_before_loading', []), ensure_ascii=False)}`.",
-            f"Per-model load and residency observations: `{json.dumps(environment.get('model_loading_observations', []), ensure_ascii=False)}`.",
+            f"Memory immediately before inference: `{json.dumps(environment.get('system_memory_before_inference'), ensure_ascii=False)}`.",
+            f"Major memory consumers before inference: `{json.dumps(environment.get('major_memory_consumers_before_inference', []), ensure_ascii=False)}`.",
+            f"Per-model on-demand readiness checks: `{json.dumps(environment.get('model_readiness_checks', []), ensure_ascii=False)}`.",
             f"Memory and Ollama state after the run: `{json.dumps(environment.get('system_memory_after_run'), ensure_ascii=False)}`; `{json.dumps(environment.get('ollama_api_final_state'), ensure_ascii=False)}`.",
             f"Initial `ollama ps`: `{(environment.get('ollama_ps_initial') or {}).get('stdout', 'unavailable') or '(no models loaded)'}`.",
             f"Initial Ollama process working sets: `{json.dumps(environment.get('ollama_processes_initial', []), ensure_ascii=False)}`.",
-            "Ollama model file size is not treated as inference memory usage. Models loaded before the run are protected; only benchmark-loaded models are unloaded during final cleanup. No models are downloaded or updated. The integrated Intel UHD adapter is recorded as inventory only; this run makes no GPU-acceleration claim.",
+            "Ollama model file size is not treated as inference memory usage. Pre-existing residency is left untouched and causes the run to stop. Benchmark requests use immediate unload; any unexpected resident model stops the run without issuing cleanup against potentially external residency. No models are downloaded or updated. The integrated Intel UHD adapter is recorded as inventory only; this run makes no GPU-acceleration claim.",
             "",
             "## Role-specific recommendations",
             "",
@@ -2280,7 +2459,7 @@ def _markdown_summary(
             "",
             "## Limitations and conclusion",
             "",
-            "A model counts as benchmarked only when its requested workload inference completed and was validated; successful loading alone is reported only as residency evidence. The current provider is non-streaming, so true first-token latency is unavailable. The 4B instruct tag is an optional additional comparison and was not substituted for the primary `qwen3:4b` run. The orchestration handoff workload uses the production specialist contracts and router with a synthetic fixture; no deterministic engine is run. When `INSIGHTOS_OLLAMA_NUM_CTX` is unset, the router still places the profile context allocation on the request, but the Ollama provider omits its `num_ctx` option; this is reported, not silently treated as a measured context limit.",
+            "A model counts as benchmarked only when its requested workload inference completed and was validated. The current provider is non-streaming, so true first-token latency is unavailable. The 4B instruct tag is an optional additional comparison and was not substituted for the primary `qwen3:4b` run. The orchestration handoff workload uses the production specialist contracts and router with a synthetic fixture; no deterministic engine is run. When `INSIGHTOS_OLLAMA_NUM_CTX` is unset, the router still places the profile context allocation on the request, but the Ollama provider omits its `num_ctx` option; this is reported, not silently treated as a measured context limit.",
             "",
             "**Recommendation: conduct further testing before making any model-assignment changes. Retain the current production hierarchy and validated assignments; do not promote candidate models based on this evidence.**",
             "",
@@ -2291,13 +2470,13 @@ def _markdown_summary(
 
 def run_benchmark(
     *,
-    repetitions: int = 3,
+    repetitions: int = 30,
     screening: bool = False,
     model_tag: str = DEFAULT_MODEL_TARGET,
     prompt_variant: PromptVariant = "optimized",
 ) -> Path:
-    if repetitions < 1 or repetitions > 5:
-        raise ValueError("Repetitions must be between 1 and 5.")
+    if repetitions < 1 or repetitions > 100:
+        raise ValueError("Repetitions must be between 1 and 100.")
     if model_tag not in MODEL_TARGETS:
         raise ValueError(f"Unsupported benchmark model: {model_tag!r}.")
     if prompt_variant not in {"baseline", "optimized"}:
@@ -2335,9 +2514,8 @@ def run_benchmark(
     safety_abort = False
     load_failure: str | None = None
     settings = get_agent_settings()
-    loaded_by_benchmark: set[str] = set()
-    environment["system_memory_before_loading"] = _read_memory()
-    environment["major_memory_consumers_before_loading"] = _powershell_top_processes()
+    environment["system_memory_before_inference"] = _read_memory()
+    environment["major_memory_consumers_before_inference"] = _powershell_top_processes()
     environment["benchmark_model"] = model_tag
     environment["benchmark_prompt_variant"] = prompt_variant
     environment["benchmark_prompt_version"] = (
@@ -2355,12 +2533,12 @@ def run_benchmark(
             for item in initial_loaded
             if isinstance(item.get("name") or item.get("model"), str)
         }
-        if initial_names - {model_tag}:
+        if initial_names:
             load_failure = (
-                "Another Ollama model was already resident; the benchmark will not "
-                "evict or coexist with a model managed outside this run."
+                "An Ollama model was already resident; the benchmark will not alter "
+                "pre-existing model residency."
             )
-            errors.append({"code": "other_model_already_resident", "message": load_failure})
+            errors.append({"code": "model_already_resident", "message": load_failure})
 
         for model_tag in models_requested:
             if load_failure:
@@ -2407,126 +2585,35 @@ def run_benchmark(
                 )
                 break
 
-            loaded_before = _ollama_loaded_models()
-            already_loaded = _model_is_loaded(model_tag, loaded_before)
-            load_started = time.perf_counter()
-            monitor: _MemoryMonitor | None = None
-            if already_loaded:
-                load_result = {
-                    "loaded": True,
-                    "already_loaded": True,
-                    "wall_duration_ms": 0.0,
-                    "load_duration_ms": None,
-                }
-            else:
-                with _MemoryMonitor() as monitor:
-                    load_result = _load_model_resident(model_tag)
-                load_result["monitor_minimum_free_gb"] = (
-                    monitor.minimum_free_gb if monitor is not None else None
-                )
-                load_result["memory_pressure_severe"] = (
-                    monitor.severe_pressure if monitor is not None else False
-                )
-
-            memory_after = _read_memory()
-            loaded_after = _ollama_loaded_models()
-            if not already_loaded and _model_is_loaded(model_tag, loaded_after):
-                loaded_by_benchmark.add(model_tag)
-            load_succeeded = (
-                load_result.get("loaded") is True
-                and _model_is_loaded(model_tag, loaded_after)
-            )
-            observation = {
+            load_observations.append({
                 "model": model_tag,
-                "status": "loaded" if load_succeeded else "load_failed",
-                "already_loaded_before_request": already_loaded,
+                "status": "ready_for_on_demand_inference",
+                "preloaded": False,
                 "memory_before": memory_before,
-                "memory_after": memory_after,
                 "memory_estimate_gb": round(estimate_gb, 3),
                 "memory_estimate_warning": estimated_warning,
-                "wall_duration_ms": load_result.get(
-                    "wall_duration_ms",
-                    round((time.perf_counter() - load_started) * 1000, 3),
-                ),
-                "ollama_load_duration_ms": load_result.get("load_duration_ms"),
-                "load_error": load_result.get("error"),
-                "load_error_type": load_result.get("error_type"),
-                "http_status": load_result.get("http_status"),
-                "memory_minimum_during_load_gb": load_result.get(
-                    "monitor_minimum_free_gb"
-                ),
-                "memory_samples_during_load": (
-                    monitor.samples if monitor is not None else []
-                ),
-                "memory_pressure_severe_during_load": load_result.get(
-                    "memory_pressure_severe", False
-                ),
-                "loaded_models_before": loaded_before,
-                "loaded_models_after": loaded_after,
-                "ollama_ps_after": _command_output("ollama", "ps"),
-                "ollama_processes_after": _powershell_ollama_processes(),
-                "major_memory_consumers_after": _powershell_top_processes(),
-            }
-            load_observations.append(observation)
-            environment["model_loading_observations"] = load_observations
+            })
+            environment["model_readiness_checks"] = load_observations
             _write_json(environment_path, environment)
 
-            pressure_during_load = (
-                _memory_pressure_is_severe(memory_after)
-                or load_result.get("memory_pressure_severe") is True
-            )
-            if pressure_during_load:
-                safety_abort = True
-                load_failure = (
-                    f"Severe system memory pressure occurred while loading {model_tag}; "
-                    "the remaining models were not loaded."
-                )
-                errors.append(
-                    {
-                        "model": model_tag,
-                        "code": "severe_memory_pressure_during_load",
-                        "message": load_failure,
-                        "memory_minimum_during_load_gb": load_result.get(
-                            "monitor_minimum_free_gb"
-                        ),
-                        "memory_after_load": memory_after,
-                    }
-                )
-
-            if not load_succeeded:
-                load_failure = load_failure or (
-                    f"Ollama did not leave {model_tag} resident: "
-                    f"{load_result.get('error') or 'model absent from ollama ps'}"
-                )
-                memory_allocation_failure = bool(
-                    isinstance(load_result.get("error"), str)
-                    and re.search(
-                        r"out of memory|memory allocation|allocate memory|not enough memory|failed to allocate|requires more system memory|insufficient memory",
-                        load_result["error"],
-                        re.IGNORECASE,
-                    )
-                )
-                errors.append(
-                    {
-                        "model": model_tag,
-                        "code": "ollama_model_load_failed",
-                        "message": load_failure,
-                        "memory_allocation_failure": memory_allocation_failure,
-                        "http_status": load_result.get("http_status"),
-                    }
-                )
-                break
-            if pressure_during_load:
-                break
-
-        loaded_now = _ollama_loaded_models()
-        selected_model_resident = _only_model_is_loaded(model_tag, loaded_now)
-        environment["selected_model_resident_before_inference"] = selected_model_resident
+        loaded_now = (
+            _ollama_loaded_models()
+            if inventory.get("available")
+            else initial_loaded
+        )
+        model_ready = (
+            not loaded_now
+            and not safety_abort
+            and not load_failure
+            and all(tag in installed for tag in models_requested)
+        )
+        environment["selected_model_resident_before_inference"] = False
+        environment["model_ready_for_inference"] = model_ready
         environment["loaded_models_before_inference"] = loaded_now
         environment["ollama_ps_before_inference"] = _command_output("ollama", "ps")
         _write_json(environment_path, environment)
 
-        if selected_model_resident and not safety_abort and not load_failure:
+        if model_ready:
             for model_tag in models_requested:
                 model = installed[model_tag]
                 model_settings = replace(
@@ -2535,7 +2622,7 @@ def run_benchmark(
                     base_url=OLLAMA_BASE_URL,
                     model=model_tag,
                     api_key=None,
-                    ollama_keep_alive_seconds=86_400,
+                    ollama_keep_alive_seconds=0,
                 )
                 provider = _CapturingProvider(create_provider(model_settings))
                 router = AgentModelRouter(
@@ -2547,6 +2634,7 @@ def run_benchmark(
                         "analytics_modelling": model_tag,
                         "insights_visualization": model_tag,
                     },
+                    manage_model_lifecycle=True,
                 )
                 model_stopped = False
                 for workload in workloads:
@@ -2572,11 +2660,10 @@ def run_benchmark(
                             model_stopped = True
                             break
                         current = _ollama_loaded_models()
-                        if not _only_model_is_loaded(model_tag, current):
+                        if current:
                             reason = (
-                                "The selected model was not the only resident Ollama "
-                                "model before inference; stopping without loading or "
-                                "evicting models."
+                                "An Ollama model became resident before inference; "
+                                "stopping without altering model residency."
                             )
                             results.append(
                                 _new_case_result(
@@ -2587,7 +2674,7 @@ def run_benchmark(
                                 {
                                     "model": model_tag,
                                     "workload": workload["id"],
-                                    "code": "primary_model_residency_lost",
+                                    "code": "model_resident_before_inference",
                                     "message": reason,
                                 }
                             )
@@ -2604,6 +2691,25 @@ def run_benchmark(
                             router,
                         )
                         results.append(result)
+                        loaded_after = result["measurements"].get(
+                            "loaded_model_state_after"
+                        )
+                        if loaded_after:
+                            reason = (
+                                "A model remained resident after the immediate-unload "
+                                "request; stopping without altering external residency."
+                            )
+                            errors.append(
+                                {
+                                    "model": model_tag,
+                                    "workload": workload["id"],
+                                    "repetition": repetition,
+                                    "code": "model_remained_resident",
+                                    "message": reason,
+                                }
+                            )
+                            load_failure = reason
+                            model_stopped = True
                         if result["status"] == "aborted_memory_pressure":
                             safety_abort = True
                             model_stopped = True
@@ -2623,10 +2729,9 @@ def run_benchmark(
                 if safety_abort or load_failure:
                     break
 
-        if not selected_model_resident:
+        if not model_ready:
             reason = load_failure or (
-                "The full primary model cohort was not resident at the same time; "
-                "inference was not started."
+                "The model was not ready for safe on-demand inference."
             )
             for model_tag in models_requested:
                 for workload in workloads:
@@ -2682,31 +2787,26 @@ def run_benchmark(
                             )
                         )
     finally:
-        for tag in sorted(loaded_by_benchmark):
-            if _model_is_loaded(tag, initial_loaded):
-                continue
-            try:
-                _unload_benchmark_model(tag)
-            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-                errors.append(
-                    {
-                        "model": tag,
-                        "workload": "cleanup",
-                        "type": "benchmark_model_unload_failed",
-                    }
-                )
-        environment["model_loading_observations"] = load_observations
+        environment["model_readiness_checks"] = load_observations
         environment["system_memory_after_run"] = _read_memory()
         environment["major_memory_consumers_after_run"] = _powershell_top_processes()
         environment["ollama_processes_after_run"] = _powershell_ollama_processes()
-        environment["ollama_api_final_state"] = {
-            "loaded_models": _ollama_loaded_models(),
-            "ollama_ps": _command_output("ollama", "ps"),
-        }
+        environment["ollama_api_final_state"] = (
+            {
+                "available": True,
+                "loaded_models": _ollama_loaded_models(),
+                "ollama_ps": _command_output("ollama", "ps"),
+            }
+            if inventory.get("available")
+            else {
+                "available": False,
+                "error_type": inventory.get("error_type"),
+            }
+        )
         _write_json(environment_path, environment)
 
     results_payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "run_id": run_id,
         "timestamp_utc": environment["captured_at"],
         "git_commit_sha": environment.get("git_commit_sha"),
@@ -2718,8 +2818,9 @@ def run_benchmark(
             "baseline" if prompt_variant == "baseline" else BI_PROMPT_VERSION
         ),
         "installed_model_tags": [item["tag"] for item in installed.values()],
-        "model_loading_observations": load_observations,
-        "selected_model_resident_before_inference": selected_model_resident,
+        "model_readiness_checks": load_observations,
+        "selected_model_resident_before_inference": False,
+        "model_ready_for_inference": model_ready,
         "workloads": [
             {
                 "id": workload["id"],
@@ -2732,6 +2833,7 @@ def run_benchmark(
         "fixture_file": str(FIXTURE_PATH.relative_to(REPOSITORY_ROOT)),
         "fixture_sha256": environment["fixtures_sha256"],
         "results": results,
+        "performance_summary": _performance_summary(results),
         "errors": errors,
         "safety_abort": safety_abort,
         "quality_scoring": {
@@ -2763,13 +2865,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--screen",
         action="store_true",
-        help="Run one repetition per workload; memory estimates are advisory and never gate loading.",
+        help="Run one on-demand, immediate-unload sample per workload.",
     )
     parser.add_argument(
         "--repetitions",
         type=int,
-        default=3,
-        help="Repetitions per workload for a full run (1-5; default: 3).",
+        default=30,
+        help="Repetitions per workload for a full run (1-100; default: 30).",
     )
     parser.add_argument(
         "--model",

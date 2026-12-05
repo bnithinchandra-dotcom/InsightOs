@@ -29,6 +29,4 @@ export function saveThemePreference(preference, storage) {
 
 export function applyTheme(theme) {
   document.documentElement.dataset.theme = theme
-  const themeColor = document.querySelector('meta[name="theme-color"]')
-  if (themeColor) themeColor.content = theme === 'dark' ? '#080B14' : '#F5F7FC'
 }

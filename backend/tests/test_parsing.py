@@ -15,6 +15,21 @@ def parse(filename: str, content: bytes):
     return parse_dataset_file(filename, BytesIO(content), len(content))
 
 
+def test_large_integer_parquet_retains_exact_basic_profile():
+    stream = pa.BufferOutputStream()
+    pq.write_table(pa.table({"amount": pa.array([10, None, 30], type=pa.int32())}), stream)
+    with patch("app.parsing.LARGE_INTEGER_PARQUET_PROFILE_ROWS", 2):
+        result = parse("large.parquet", stream.getvalue().to_pybytes())
+    table = result.profile_result["tables"][0]
+    column = table["columns"][0]
+    assert table["row_count"] == 3
+    assert table["duplicate_row_count_exact"] is False
+    assert column["missing_value_count"] == 1
+    assert column["numeric_statistics"] == {
+        "minimum": 10, "maximum": 30, "mean": 20, "median": None, "median_exact": False,
+    }
+
+
 class ReadTrackingStream(BytesIO):
     def __init__(self, content: bytes):
         super().__init__(content)

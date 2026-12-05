@@ -47,6 +47,72 @@ class SequenceProvider:
         )
 
 
+def test_profile_before_conditional_quality_uses_only_validated_tool_proposal():
+    from pytest import raises
+
+    prompt = "For dataset 42 file 7, inspect the saved profile, then run quality analysis if the file is normalized."
+    arguments = {"dataset_id": 42, "file_id": 7}
+    turn = SlimOrchestratorTurn.model_validate({
+        "decision": "continue",
+        "intent": "Inspect the saved profile",
+        "plan": ["Retrieve the saved profile", "Check normalization readiness"],
+        "tool_calls": [{"name": "get_profile", "arguments": arguments}],
+        "handoff_request": None,
+        "response": "I will inspect it. I will check readiness. Please confirm. The file is already normalized.",
+        "clarification_questions": [],
+    }).with_pending_tool_response()
+    assert turn.response == "I’ll check the requested data."
+    checks = {
+        "user_message": prompt,
+        "trusted_failed_tool_counts": {},
+        "prior_verified_profiles": set(),
+        "prior_successful_tools": set(),
+    }
+    validate_runtime_turn(turn, **checks)
+    registry = ToolRegistry()
+    assert registry.validate_proposal(
+        turn.tool_calls[0].name, turn.tool_calls[0].arguments,
+        context={"dataset_id": 42, "user_message": prompt},
+    ) == arguments
+    quality_turn = turn.model_copy(update={
+        "tool_calls": [turn.tool_calls[0].model_copy(update={"name": "run_quality_analysis"})],
+    })
+    with raises(ValueError, match="Retrieve the saved profile"):
+        validate_runtime_turn(quality_turn, **checks)
+
+
+def test_quoted_eda_retry_uses_compact_prompt_without_failed_turn():
+    prompt = '“Run univariate EDA on the amount column. Show the mean.”'
+    provider = SequenceProvider([json.dumps({
+        "decision": "clarify",
+        "intent": "Clarify the requested analysis",
+        "plan": [],
+        "tool_calls": [],
+        "handoff_request": None,
+        "response": "Please confirm the column.",
+        "clarification_questions": ["Which column should I analyze?"],
+    })])
+    execute_agent_request(
+        user_message=prompt,
+        history=[
+            {"role": "user", "content": prompt},
+            {
+                "role": "assistant",
+                "content": "The previous model call timed out.",
+                "metadata": {"execution_status": "provider_unavailable", "structured_results": []},
+            },
+        ],
+        context={"dataset_id": 42, "file_id": 7, "orchestration_contract_version": 1},
+        settings=_settings(),
+        provider=provider,
+    )
+
+    messages = provider.requests[0].messages
+    assert [message.role for message in messages] == ["system", "system", "user"]
+    assert "run_eda_analysis" in messages[0].content
+    assert messages[-1].content == prompt
+
+
 class FakeHttpResponse:
     status_code = 200
     is_success = True

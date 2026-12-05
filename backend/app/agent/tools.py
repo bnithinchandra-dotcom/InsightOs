@@ -1388,11 +1388,23 @@ class ToolRegistry:
                 summary="The requested operation is outside the conversation dataset scope.",
                 error_code="dataset_scope_mismatch",
             )
-        return _authorized_engine_file(
+        inspection = _authorized_engine_file(
             _main(),
             arguments.model_dump(),
             tool_name=name,
         )
+        if (
+            inspection.status == "succeeded"
+            and name in {"run_quality_analysis", "run_eda_analysis", "run_monthly_forecast"}
+            and inspection.data["file"].get("normalization_status") != "Ready"
+        ):
+            return ToolResult(
+                status="failed",
+                summary="The selected file needs a ready normalized artifact before analysis.",
+                error_code="normalization_required",
+                references=inspection.references,
+            )
+        return inspection
 
     def execute(
         self,

@@ -1648,7 +1648,15 @@ class ConversationApiTests(unittest.TestCase):
         )
         provider = Mock()
         provider.check_health.return_value = ProviderHealth(status="healthy")
-        with patch.object(chat_api, "get_agent_settings", return_value=settings), patch.object(
+        role_overrides = {
+            "INSIGHTOS_LLM_MODEL_ORCHESTRATOR": "qwen3:8b",
+            "INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE": "qwen3:4b-instruct",
+            "INSIGHTOS_LLM_MODEL_ANALYTICS": "qwen3:4b-instruct",
+            "INSIGHTOS_LLM_MODEL_PRESENTATION": "qwen3:0.6b",
+        }
+        with patch.dict("os.environ", role_overrides), patch.object(
+            chat_api, "get_agent_settings", return_value=settings
+        ), patch.object(
             chat_api,
             "create_provider",
             return_value=provider,
@@ -1667,6 +1675,24 @@ class ConversationApiTests(unittest.TestCase):
             "unsupported",
         )
         self.assertEqual(response.json()["limits"]["max_output_tokens"], 32)
+        self.assertEqual(response.json()["configured_models"], {
+            "orchestrator": "qwen3:8b",
+            "data_intelligence": "qwen3:4b-instruct",
+            "analytics_modelling": "qwen3:4b-instruct",
+            "insights_visualization": "qwen3:0.6b",
+        })
+        self.assertEqual(
+            response.json()["model_statuses"]["orchestrator"]["validation_status"],
+            "validated",
+        )
+        self.assertEqual(
+            response.json()["model_statuses"]["data_intelligence"]["validation_status"],
+            "candidate",
+        )
+        self.assertEqual(
+            response.json()["model_statuses"]["insights_visualization"]["validation_status"],
+            "candidate",
+        )
         self.assertNotIn("localhost", response.text)
 
     def test_provider_status_exposes_identity_and_declared_adapter_capabilities(self):

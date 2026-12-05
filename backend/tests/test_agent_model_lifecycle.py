@@ -37,12 +37,6 @@ class FakeLifecycleProvider:
     def loaded_models(self) -> frozenset[str]:
         return frozenset(self.loaded)
 
-    def load_model(self, model: str) -> None:
-        self.events.append(("load", model))
-        if self.fail_load:
-            return
-        self.loaded.add(model)
-
     def unload_model(self, model: str) -> None:
         if self.generation_active:
             raise AssertionError("A model was unloaded during active generation.")
@@ -50,10 +44,9 @@ class FakeLifecycleProvider:
         self.loaded.discard(model)
 
     def complete(self, _request: ModelRequest) -> ModelResponse:
+        self.loaded.add(_request.model)
         self.generation_active = True
         try:
-            if not self.loaded:
-                raise AssertionError("Generation started without a resident model.")
             time.sleep(0.01)
             return ModelResponse(
                 message=ProviderMessage(role="assistant", content="ok"),
@@ -68,21 +61,22 @@ class ModelLifecycleTests(unittest.TestCase):
         provider = FakeLifecycleProvider()
         manager = ModelLifecycleManager(provider)
 
-        activated = manager.activate("qwen3:8b")
-        self.assertEqual(activated.state, "active")
-        self.assertEqual(activated.active_model, "qwen3:8b")
-        self.assertGreaterEqual(activated.activation_duration_ms, 0)
+        with manager.generation_lease("qwen3:8b"):
+            provider.loaded.add("qwen3:8b")
+            active = manager.snapshot()
+            self.assertEqual(active.state, "active")
+            self.assertEqual(active.active_model, "qwen3:8b")
+            self.assertGreaterEqual(active.activation_duration_ms, 0)
 
-        provider.loaded.clear()
+        released = manager.snapshot()
+        self.assertEqual(released.state, "inactive")
+        self.assertIsNone(released.active_model)
+        self.assertNotIn("qwen3:8b", provider.loaded)
+        self.assertGreaterEqual(released.release_duration_ms, 0)
+
         reconciled = manager.reconcile()
         self.assertEqual(reconciled.state, "inactive")
         self.assertIsNone(reconciled.active_model)
-
-        manager.activate("qwen3:8b")
-        released = manager.release()
-        self.assertEqual(released.state, "inactive")
-        self.assertIsNone(released.active_model)
-        self.assertGreaterEqual(released.release_duration_ms, 0)
 
     def test_generation_lease_prevents_concurrent_unload(self):
         provider = FakeLifecycleProvider()
@@ -101,25 +95,24 @@ class ModelLifecycleTests(unittest.TestCase):
             self.assertTrue(release_started.wait(1))
             time.sleep(0.03)
             self.assertFalse(released.is_set())
-            self.assertIn("qwen3:8b", provider.loaded)
+            self.assertEqual(manager.active_model, "qwen3:8b")
 
         worker.join(timeout=1)
         self.assertFalse(worker.is_alive())
         self.assertTrue(released.is_set())
         self.assertNotIn("qwen3:8b", provider.loaded)
 
-    def test_failed_activation_is_reported_and_state_is_not_success_shaped(self):
+    def test_manual_preloading_is_rejected(self):
         provider = FakeLifecycleProvider()
-        provider.fail_load = True
         manager = ModelLifecycleManager(provider)
 
         with self.assertRaises(ProviderError) as raised:
             manager.activate("qwen3:8b")
         self.assertEqual(
             raised.exception.code,
-            "provider_model_activation_unverified",
+            "provider_model_preload_disabled",
         )
-        self.assertEqual(manager.snapshot().state, "failed")
+        self.assertEqual(manager.snapshot().state, "inactive")
         self.assertIsNone(manager.active_model)
 
     def test_router_holds_generation_lease_and_switches_models_serially(self):
@@ -146,16 +139,14 @@ class ModelLifecycleTests(unittest.TestCase):
         self.assertEqual(
             provider.events,
             [
-                ("load", "qwen3:8b"),
                 ("unload", "qwen3:8b"),
-                ("load", "qwen3:4b"),
                 ("unload", "qwen3:4b"),
             ],
         )
         self.assertIsNone(router.model_lifecycle.active_model)
 
     def test_ollama_provider_uses_load_unload_and_residency_endpoints(self):
-        provider = OllamaProvider(_settings())
+        provider = OllamaProvider(replace(_settings(), num_ctx=8192))
         posted: list[tuple[str, dict]] = []
 
         def post(url, payload, _headers, **_kwargs):
@@ -163,16 +154,23 @@ class ModelLifecycleTests(unittest.TestCase):
             return {}
 
         provider._post = post
-        provider.load_model("qwen3:8b")
         provider.unload_model("qwen3:8b")
         self.assertEqual(posted[0][0], "http://provider.invalid/api/generate")
-        self.assertEqual(posted[0][1]["keep_alive"], -1)
-        self.assertEqual(posted[1][1]["keep_alive"], 0)
+        self.assertEqual(posted[0][1]["keep_alive"], 0)
 
         provider._get = lambda _url, _headers: {
             "models": [{"name": "qwen3:8b"}]
         }
         self.assertEqual(provider.loaded_models(), frozenset({"qwen3:8b"}))
+        self.assertEqual(provider.installed_models(), frozenset({"qwen3:8b"}))
+
+    def test_process_lifecycle_is_shared_by_provider_key(self):
+        from app.agent.model_lifecycle import process_model_lifecycle
+
+        provider = FakeLifecycleProvider()
+        first = process_model_lifecycle(provider, "test-endpoint-unique")
+        second = process_model_lifecycle(FakeLifecycleProvider(), "test-endpoint-unique")
+        self.assertIs(first, second)
 
     def test_generation_cancellation_releases_the_managed_model(self):
         provider = FakeLifecycleProvider()
@@ -199,7 +197,6 @@ class ModelLifecycleTests(unittest.TestCase):
     def test_release_failure_keeps_actual_residency_visible(self):
         provider = FakeLifecycleProvider()
         manager = ModelLifecycleManager(provider)
-        manager.activate("qwen3:8b")
 
         def fail_unload(_model):
             raise ProviderError(
@@ -207,6 +204,8 @@ class ModelLifecycleTests(unittest.TestCase):
                 "unload failed",
             )
 
+        with manager.generation_lease("qwen3:8b", release_after=False):
+            provider.loaded.add("qwen3:8b")
         provider.unload_model = fail_unload
         with self.assertRaises(ProviderError):
             manager.release()
@@ -222,7 +221,7 @@ class ModelLifecycleTests(unittest.TestCase):
 
         async def run_generation():
             async with manager.async_generation_lease("qwen3:8b"):
-                self.assertIn("qwen3:8b", provider.loaded)
+                self.assertEqual(manager.active_model, "qwen3:8b")
 
         asyncio.run(run_generation())
         self.assertNotIn("qwen3:8b", provider.loaded)

@@ -23,8 +23,8 @@ from app.agent.contracts import (
     UsageMetadata,
 )
 from app.agent.model_registry import REGISTRY
-from app.agent.model_lifecycle import ModelLifecycleManager
-from app.agent.providers import ModelProvider
+from app.agent.model_lifecycle import ModelLifecycleManager, process_model_lifecycle
+from app.agent.providers import ModelProvider, OllamaProvider
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,10 @@ class WorkflowTokenBudget:
 class AgentModelRouter:
     _generation_lock = threading.BoundedSemaphore(1)
 
+    @property
+    def supports_constrained_output(self) -> bool:
+        return self._settings.provider == "ollama"
+
     def __init__(
         self,
         *,
@@ -131,10 +135,24 @@ class AgentModelRouter:
             and settings.provider == "ollama"
             and all(
                 callable(getattr(type(provider), operation, None))
-                for operation in ("load_model", "unload_model", "loaded_models")
+                for operation in ("unload_model", "loaded_models")
             )
         ):
-            self._model_lifecycle = ModelLifecycleManager(provider)
+            if isinstance(provider, OllamaProvider):
+                lifecycle_key = "|".join(
+                    (
+                        settings.provider,
+                        settings.base_url or "",
+                        str(settings.timeout_seconds),
+                        str(settings.num_ctx or ""),
+                    )
+                )
+                self._model_lifecycle = process_model_lifecycle(
+                    provider,
+                    lifecycle_key,
+                )
+            else:
+                self._model_lifecycle = ModelLifecycleManager(provider)
 
     def release_active_model(self) -> None:
         if self._model_lifecycle is not None:
@@ -144,7 +162,7 @@ class AgentModelRouter:
     def model_lifecycle(self) -> ModelLifecycleManager | None:
         return self._model_lifecycle
 
-    def model_for(self, role: AgentRole) -> str:
+    def model_for(self, role: AgentRole, *, warn_candidate: bool = True) -> str:
         override = self._model_overrides.get(role)
         if override is None:
             override = os.getenv(_ROLE_MODEL_ENV[role], "").strip() or None
@@ -163,7 +181,7 @@ class AgentModelRouter:
         # OpenAI-compatible providers manage their own model namespaces.
         if self._settings.provider == "ollama":
             entry = REGISTRY.require_eligible(model, role)
-            if entry.validation_status == "candidate":
+            if warn_candidate and entry.validation_status == "candidate":
                 logger.warning(
                     "Dispatching candidate (unvalidated) model %r for role %r. "
                     "Run an approved live validation before enabling in production.",
@@ -228,6 +246,7 @@ class AgentModelRouter:
                 "agent_context_too_large",
                 "The specialist request exceeded the configured message limit.",
             )
+        started = time.perf_counter()
         acquired = self._generation_lock.acquire(
             timeout=bounded_request.timeout_seconds,
         )
@@ -239,6 +258,8 @@ class AgentModelRouter:
                 workflow_id=request.workflow_id,
                 task_category=category,
                 retries=0,
+                request_duration_ms=(time.perf_counter() - started) * 1000.0,
+                queue_wait_duration_ms=(time.perf_counter() - started) * 1000.0,
                 failure_reason="provider_timeout",
                 incomplete=True,
                 context_truncation=request.context_truncated,
@@ -250,13 +271,15 @@ class AgentModelRouter:
                 retryable=True,
                 telemetry=failure,
             )
-        started = time.perf_counter()
+        retries = 0
+        retry_delay_ms = 0.0
+        queue_wait_ms = (time.perf_counter() - started) * 1000.0
         try:
-            if self._model_lifecycle is None:
-                response = self._provider.complete(bounded_request)
-            else:
-                with self._model_lifecycle.generation_lease(model):
-                    response = self._provider.complete(bounded_request)
+            response, retries, retry_delay_ms = self._complete_with_retries(
+                bounded_request,
+                model,
+                deadline=started + bounded_request.timeout_seconds,
+            )
         except ProviderError as error:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             self._workflow_budget.record(output_limit, UsageMetadata())
@@ -284,12 +307,12 @@ class AgentModelRouter:
                         else None
                     ),
                     "output_token_limit": output_limit,
-                    "request_duration_ms": (
-                        error_telemetry.request_duration_ms
-                        if error_telemetry.request_duration_ms is not None
-                        else elapsed_ms
+                    "request_duration_ms": elapsed_ms,
+                    "retries": error_telemetry.retries or 0,
+                    "queue_wait_duration_ms": queue_wait_ms,
+                    "retry_delay_duration_ms": (
+                        error_telemetry.retry_delay_duration_ms or 0.0
                     ),
-                    "retries": 0,
                     "failure_reason": error.code,
                     "incomplete": True,
                     "context_truncation": request.context_truncated,
@@ -324,7 +347,9 @@ class AgentModelRouter:
                 ),
                 output_token_limit=bounded_request.max_output_tokens,
                 request_duration_ms=elapsed_ms,
-                retries=0,
+                retries=retries,
+                queue_wait_duration_ms=queue_wait_ms,
+                retry_delay_duration_ms=retry_delay_ms,
                 failure_reason="provider_unavailable",
                 incomplete=True,
                 context_truncation=request.context_truncated,
@@ -373,8 +398,10 @@ class AgentModelRouter:
                 if provider_telemetry and provider_telemetry.request_duration_ms is not None
                 else (time.perf_counter() - started) * 1000.0
             ),
+            queue_wait_duration_ms=queue_wait_ms,
+            retry_delay_duration_ms=retry_delay_ms,
             tool_calls=len(response.message.tool_calls),
-            retries=0,
+            retries=retries,
             finish_reason=response.finish_reason,
             context_truncation=request.context_truncated,
             incomplete=response.finish_reason.lower() in {"length", "max_tokens"},
@@ -389,6 +416,71 @@ class AgentModelRouter:
         self._emit(request_telemetry)
         response = replace(response, telemetry=request_telemetry)
         return RoutedCompletion(role=role, model=model, response=response)
+
+    def _complete_with_retries(
+        self,
+        request: ModelRequest,
+        model: str,
+        *,
+        deadline: float,
+    ) -> tuple[ModelResponse, int, float]:
+        retries = 0
+        retry_delay_ms = 0.0
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise ProviderError(
+                    "provider_timeout",
+                    "The model request exceeded its total time budget.",
+                    telemetry=RequestTelemetry(
+                        retries=retries,
+                        retry_delay_duration_ms=retry_delay_ms,
+                    ),
+                )
+            attempt_request = replace(request, timeout_seconds=remaining)
+            try:
+                if self._model_lifecycle is None:
+                    response = self._provider.complete(attempt_request)
+                else:
+                    with self._model_lifecycle.generation_lease(model):
+                        response = self._provider.complete(attempt_request)
+                return response, retries, retry_delay_ms
+            except ProviderError as error:
+                cleanup_safe = (
+                    self._model_lifecycle is None
+                    or self._model_lifecycle.active_model is None
+                )
+                can_retry = (
+                    error.retryable
+                    and cleanup_safe
+                    and retries + 1 < self._settings.max_provider_attempts
+                )
+                telemetry = replace(
+                    error.telemetry or RequestTelemetry(),
+                    retries=retries,
+                    retry_delay_duration_ms=retry_delay_ms,
+                )
+                if not can_retry:
+                    raise ProviderError(
+                        error.code,
+                        error.message,
+                        retryable=error.retryable,
+                        telemetry=telemetry,
+                    ) from None
+                delay = min(
+                    self._settings.retry_initial_delay_seconds * (2**retries),
+                    self._settings.retry_max_delay_seconds,
+                )
+                if delay >= deadline - time.perf_counter():
+                    raise ProviderError(
+                        error.code,
+                        error.message,
+                        retryable=error.retryable,
+                        telemetry=telemetry,
+                    ) from None
+                retries += 1
+                retry_delay_ms += delay * 1000.0
+                time.sleep(delay)
 
     def _emit(self, telemetry: RequestTelemetry) -> None:
         logger.info(

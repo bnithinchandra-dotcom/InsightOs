@@ -24,6 +24,7 @@ MAX_TASK_RETRIES = 3
 MAX_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_RESULT_BYTES = 32 * 1024
 MAX_PLAN_BYTES = 128 * 1024
+MAX_ANALYTICS_SPECIALIST_INPUT_BYTES = 48 * 1024
 _TASK_STATUSES = {
     "pending",
     "running",
@@ -143,11 +144,18 @@ def validate_task_plan(plan: list[dict[str, Any]]) -> list[str]:
             raise WorkflowPlanError(f"Task {key!r} has an invalid source fingerprint.")
         for field in ("input_references", "output_references"):
             references = item.get(field, [])
+            references_limit = 8192
+            if (
+                field == "input_references"
+                and agent == "analytics_modelling"
+                and operation == "specialist_analytics_modelling"
+            ):
+                references_limit += MAX_ANALYTICS_SPECIALIST_INPUT_BYTES
             try:
                 references_size = _json_size(references)
             except (TypeError, ValueError, UnicodeError, OverflowError):
-                references_size = 8193
-            if not isinstance(references, list) or len(references) > 32 or references_size > 8192:
+                references_size = references_limit + 1
+            if not isinstance(references, list) or len(references) > 32 or references_size > references_limit:
                 raise WorkflowPlanError(f"Task {key!r} has invalid evidence references.")
         summary = item.get("summary")
         if summary is not None and (
