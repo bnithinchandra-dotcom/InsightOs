@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#080B14" />
+    <meta name="theme-color" content="#141311" />
     <meta name="description" content="InsightOS data intelligence workspace" />
     <title>InsightOS</title>
     <script>
@@ -13,13 +13,9 @@
           ? savedTheme
           : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
         document.documentElement.dataset.theme = theme
-        document.querySelector('meta[name="theme-color"]').content =
-          theme === 'dark' ? '#080B14' : '#F5F7FC'
       } catch {
         const theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
         document.documentElement.dataset.theme = theme
-        document.querySelector('meta[name="theme-color"]').content =
-          theme === 'dark' ? '#080B14' : '#F5F7FC'
       }
     </script>
   </head>

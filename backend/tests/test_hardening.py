@@ -535,21 +535,21 @@ class KeepAliveTests(unittest.TestCase):
         provider = OllamaProvider(s)
         return provider, client
 
-    def test_keep_alive_absent_when_not_configured(self):
-        """Unconfigured keep_alive: key must be absent from payload."""
+    def test_keep_alive_defaults_to_immediate_unload(self):
+        """Unconfigured keep_alive still sends zero to prevent Ollama's default TTL."""
         s = _settings(ollama_keep_alive_seconds=None)
         provider, client = self._make_client_for_settings(s)
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
-        self.assertNotIn("keep_alive", client.request[2])
+        self.assertEqual(client.request[2]["keep_alive"], 0)
 
-    def test_keep_alive_present_when_configured_300(self):
-        """keep_alive=300 must appear in the payload."""
+    def test_positive_keep_alive_setting_cannot_retain_an_inference_model(self):
+        """A directly constructed stale setting cannot override the policy."""
         s = _settings(ollama_keep_alive_seconds=300)
         provider, client = self._make_client_for_settings(s)
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
-        self.assertEqual(client.request[2]["keep_alive"], 300)
+        self.assertEqual(client.request[2]["keep_alive"], 0)
 
     def test_keep_alive_zero_is_included_not_omitted(self):
         """keep_alive=0 (unload immediately) must appear in payload, not be treated as falsy."""
@@ -630,6 +630,21 @@ class KeepAliveTests(unittest.TestCase):
         ):
             s = get_agent_settings()
         self.assertEqual(s.ollama_keep_alive_seconds, 0)
+
+    def test_positive_keep_alive_env_is_rejected(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "INSIGHTOS_LLM_PROVIDER": "ollama",
+                "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
+                "OLLAMA_MODEL": "qwen3:8b",
+                "INSIGHTOS_OLLAMA_KEEP_ALIVE": "300",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(ProviderError) as raised:
+                get_agent_settings()
+        self.assertEqual(raised.exception.code, "provider_configuration_invalid")
 
     def test_lock_released_when_provider_raises_during_inference(self):
         """keep_alive configured; if provider fails, lock must still be released."""

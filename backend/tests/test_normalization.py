@@ -109,6 +109,22 @@ class NormalizationTests(unittest.TestCase):
         output = storage.objects[("processed", table_result["object_key"])]
         return table_result, pq.read_table(BytesIO(output))
 
+    def test_integer_parquet_normalizes_legacy_and_batch_profiles_with_same_fidelity(self):
+        stream = pa.BufferOutputStream()
+        pq.write_table(pa.table({"amount": pa.array([10, None, 30], type=pa.int32())}), stream)
+        content = stream.getvalue().to_pybytes()
+        source_checksum = hashlib.sha256(content).hexdigest()
+        with tempfile.TemporaryDirectory() as directory, patch("app.parsing.LARGE_INTEGER_PARQUET_PROFILE_ROWS", 2):
+            path = Path(directory) / "amount.parquet"
+            path.write_bytes(content)
+            results = []
+            for compact in (False, True):
+                parsed = parse_dataset_file(
+                    path.name, BytesIO(content), len(content), compact_parquet_profile=compact
+                ).as_dict()
+                results.append(normalize_file(path, path.name, parsed, 7, 11, source_checksum, FakeObjectStorage(), "processed"))
+        self.assertEqual(results[0]["tables"][0]["rows_sha256"], results[1]["tables"][0]["rows_sha256"])
+
     def test_csv_tsv_keep_identifier_text_empty_strings_and_names(self):
         for filename, content in (
             ("people.csv", b"code,name\n00123,\n00007,Ada\n"),

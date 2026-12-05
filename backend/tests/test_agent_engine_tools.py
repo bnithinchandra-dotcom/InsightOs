@@ -79,28 +79,21 @@ class EngineRequestProvider:
             response = {
                 "contract_version": 1,
                 "status": "completed",
-                "summary": "The selected file has a stored numeric sales field.",
                 "observed_fields": fields,
-                "recommended_operation": context["operation"],
-                "evidence_references": context["evidence_references"],
             }
         elif "Agent 2, Analytics and Modelling" in system:
             response = {
                 "contract_version": 1,
                 "status": "approved",
-                "tool_name": context["requested_tool"],
-                "arguments": context["requested_arguments"],
                 "summary": "The requested deterministic engine is appropriate.",
-                "evidence_references": context["data_intelligence"]["evidence_references"],
             }
         elif "Agent 3, Insights and Visualization" in system:
             response = {
                 "contract_version": 1,
                 "status": "completed",
-                "summary": "The requested analysis is complete; see the validated engine evidence.",
-                "evidence_references": context["allowed_evidence_references"],
-                "visualization_specification": None,
             }
+            if context["engine_result"].get("data", {}).get("analysis_type") != "univariate":
+                response["summary"] = "The requested analysis is complete; see the validated engine evidence."
         else:
             self.fail("Unexpected provider request in specialist workflow.")
         return ModelResponse(
@@ -172,6 +165,24 @@ class PreparationOverlapRegistry(ToolRegistry):
 
 
 class DatasetEngineToolTests(unittest.TestCase):
+    def test_eda_preflight_blocks_an_unnormalized_file_without_running_engines(self):
+        self.main.get_dataset_file.return_value["normalization_status"] = "NotStarted"
+        registry = ToolRegistry()
+        with patch("app.agent.tools._main", return_value=self.main):
+            inspection = registry.prepare_engine_inspection(
+                "run_eda_analysis",
+                {
+                    "dataset_id": 42,
+                    "file_id": 7,
+                    "analysis_type": "univariate",
+                    "selected_columns": ["sales"],
+                },
+                context={"dataset_id": 42, "user_message": "Run univariate EDA on sales"},
+            )
+        self.assertEqual(inspection.error_code, "normalization_required")
+        self.main.normalize_dataset_file.assert_not_called()
+        self.main.analyze_dataset_file_eda.assert_not_called()
+
     def setUp(self):
         self.main = SimpleNamespace(
             get_dataset_file=Mock(
@@ -255,6 +266,24 @@ class DatasetEngineToolTests(unittest.TestCase):
         self.main_patch.start()
         self.addCleanup(self.main_patch.stop)
 
+    def _workflow_scheduler(self):
+        task_number = 0
+
+        def schedule(
+            _name,
+            _arguments,
+            execute,
+            *,
+            task_key=None,
+            **_kwargs,
+        ):
+            nonlocal task_number
+            task_number += 1
+            raw, result, label = execute()
+            return raw, result, label, task_key or f"test-task-{task_number}"
+
+        return schedule
+
     def test_end_to_end_lifecycle_preparation_and_persisted_handoffs(self):
         self.main.list_dataset_files = Mock(
             return_value=[self.main.get_dataset_file.return_value]
@@ -321,7 +350,11 @@ class DatasetEngineToolTests(unittest.TestCase):
             outcome = execute_agent_request(
                 user_message="Run EDA on the sales column.",
                 history=[],
-                context={"dataset_id": 42, "conversation_id": 301},
+                context={
+                    "dataset_id": 42,
+                    "conversation_id": 301,
+                    "owner_user_id": 1,
+                },
                 settings=_settings(),
                 provider=provider,
                 registry=registry,
@@ -551,10 +584,15 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Generate a monthly forecast of net_sales.",
             history=[],
-            context={"dataset_id": 42, "conversation_id": 301},
+            context={
+                "dataset_id": 42,
+                "conversation_id": 301,
+                "owner_user_id": 1,
+            },
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
 
         self.assertEqual(outcome.status, "completed")
@@ -585,10 +623,15 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Run EDA on the sales column.",
             history=[],
-            context={"dataset_id": 42, "conversation_id": 301},
+            context={
+                "dataset_id": 42,
+                "conversation_id": 301,
+                "owner_user_id": 1,
+            },
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
 
         self.assertEqual(outcome.status, "completed")
@@ -628,7 +671,7 @@ class DatasetEngineToolTests(unittest.TestCase):
             result["data"]["provenance"]["source_sha256"],
             "abc",
         )
-        self.assertEqual(self.main.get_dataset_file.call_count, 3)
+        self.assertEqual(self.main.get_dataset_file.call_count, 6)
         trace = next(
             item
             for item in outcome.structured_results
@@ -735,7 +778,7 @@ class DatasetEngineToolTests(unittest.TestCase):
         mismatched_file = execute_agent_request(
             user_message="Run EDA on the sales column.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=EngineRequestProvider(
                 "run_eda_analysis",
@@ -748,6 +791,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                 },
             ),
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
         self.assertEqual(mismatched_file.error_code, "engine_result_scope_mismatch")
 
@@ -812,7 +856,11 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Run EDA on the sales column.",
             history=[],
-            context={"dataset_id": 42, "conversation_id": 301},
+            context={
+                "dataset_id": 42,
+                "conversation_id": 301,
+                "owner_user_id": 1,
+            },
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
@@ -869,7 +917,11 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Run EDA on the sales column.",
             history=[],
-            context={"dataset_id": 42, "conversation_id": 301},
+            context={
+                "dataset_id": 42,
+                "conversation_id": 301,
+                "owner_user_id": 1,
+            },
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
@@ -894,7 +946,7 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Run EDA on the sales column.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=EngineRequestProvider(
                 "run_eda_analysis",
@@ -907,6 +959,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                 },
             ),
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
 
         self.assertEqual(outcome.status, "failed")
@@ -944,7 +997,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                 outcome = execute_agent_request(
                     user_message="Run EDA on the sales column.",
                     history=[],
-                    context={"dataset_id": 42},
+                    context={"dataset_id": 42, "owner_user_id": 1},
                     settings=_settings(),
                     provider=EngineRequestProvider(
                         "run_eda_analysis",
@@ -958,6 +1011,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                         fail_role=failed_role,
                     ),
                     registry=ToolRegistry(),
+                    workflow_scheduler=self._workflow_scheduler(),
                 )
 
                 if failed_role == "Agent 1, Data Intelligence":
@@ -1002,10 +1056,11 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Normalize the selected file.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
 
         self.assertEqual(outcome.status, "completed")
@@ -1020,10 +1075,11 @@ class DatasetEngineToolTests(unittest.TestCase):
         outcome = execute_agent_request(
             user_message="Run quality analysis on the selected file.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=provider,
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
 
         self.assertEqual(outcome.status, "completed")
@@ -1036,13 +1092,14 @@ class DatasetEngineToolTests(unittest.TestCase):
         partial_outcome = execute_agent_request(
             user_message="Run quality analysis on the selected file.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=EngineRequestProvider(
                 "run_quality_analysis",
                 {"dataset_id": 42, "file_id": 7},
             ),
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
         self.assertEqual(partial_outcome.status, "partial")
         partial_trace = next(
@@ -1062,13 +1119,14 @@ class DatasetEngineToolTests(unittest.TestCase):
         failed_outcome = execute_agent_request(
             user_message="Run quality analysis on the selected file.",
             history=[],
-            context={"dataset_id": 42},
+            context={"dataset_id": 42, "owner_user_id": 1},
             settings=_settings(),
             provider=EngineRequestProvider(
                 "run_quality_analysis",
                 {"dataset_id": 42, "file_id": 7},
             ),
             registry=ToolRegistry(),
+            workflow_scheduler=self._workflow_scheduler(),
         )
         self.assertEqual(failed_outcome.status, "failed")
         engine_failure = next(

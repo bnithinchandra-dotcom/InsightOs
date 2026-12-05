@@ -269,6 +269,20 @@ class EDAServiceTests(unittest.TestCase):
         self.assertEqual(pair.statistics["spearman_rank_correlation"], 1.0)
         self.assertAlmostEqual(pair.statistics["covariance"], 10.0 / 3.0)
 
+    def test_compact_numeric_scan_keeps_exact_counts_and_distribution(self):
+        table = pa.table({"x": [10.0, 20.0, None, float("inf"), 30.0, 40.0]})
+        with patch.object(eda, "MAX_EDA_NUMERIC_VALUES", 3), patch.object(eda, "MAX_EDA_ROWS", 4):
+            result, _ = self.run_eda(table, ["x"], histogram_bins=2)
+        column = result.columns[0]
+        self.assertTrue(result.exact)
+        self.assertEqual(result.rows_analyzed, 6)
+        self.assertEqual(column.null_count, 1)
+        self.assertEqual(column.statistics["non_finite_count"], 1)
+        self.assertEqual(column.statistics["count"], 4)
+        self.assertEqual(column.statistics["mean"], 25)
+        self.assertEqual(column.statistics["histogram"]["counts"], [2, 2])
+        self.assertEqual(column.statistics["percentiles_linear"]["50.0"], 25)
+
     def test_numeric_relationships_with_extreme_finite_values_are_json_safe(self):
         result, _ = self.run_eda(
             pa.table(
@@ -1566,7 +1580,7 @@ class EDAServiceTests(unittest.TestCase):
         )
 
     def test_numeric_and_result_limits_are_enforced(self):
-        source = self.make_source(pa.table({"metric": [1.0, 2.0]}))
+        source = self.make_source(pa.table({"metric": [1.0, 2.0], "other": [3.0, 4.0]}))
         with patch.object(eda, "MAX_EDA_NUMERIC_VALUES", 1):
             with self.assertRaisesRegex(EDAError, "limited to 1 finite values"):
                 analyze_normalized_file(
@@ -1581,7 +1595,7 @@ class EDAServiceTests(unittest.TestCase):
                     source_sha256=source["source_sha256"],
                     parsed_result=source["parsed_result"],
                     normalization_result=source["normalization_result"],
-                    configuration=EDAConfiguration(selected_columns=("metric",)),
+                    configuration=EDAConfiguration(selected_columns=("metric", "other")),
                 )
         with self.assertRaisesRegex(EDAError, "serialized size limit"):
             analyze_normalized_file(

@@ -5,6 +5,7 @@ import json
 import logging
 from contextlib import ExitStack
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Annotated, Literal
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -21,6 +22,9 @@ from app.agent.config import (
     MAX_USER_MESSAGE_CHARS,
     get_agent_settings,
 )
+from app.agent.slim_orchestrator import tool_operation_identity
+from app.agent.checkpointer import get_initialized_postgres_checkpoint_saver
+from app.agent.data_cleaning import clean_chat_dataset
 from app.agent.contracts import (
     AgentOutcome,
     CapabilityStatus,
@@ -28,8 +32,9 @@ from app.agent.contracts import (
     ToolResult,
     UsageMetadata,
 )
-from app.agent.providers import create_provider
+from app.agent.providers import OllamaProvider, create_provider
 from app.agent.model_router import AgentModelRouter
+from app.agent.model_registry import REGISTRY
 from app.agent.preparation import SpecialistPreparationArtifact
 from app.agent.specialist_agents import (
     SpecialistAgentError,
@@ -40,7 +45,11 @@ from app.agent.specialist_agents import (
     run_presentation,
     verified_schema_summary,
 )
-from app.agent.runtime import execute_agent_request, public_outcome_metadata
+from app.agent.runtime import (
+    execute_agent_request,
+    public_outcome_metadata,
+    resume_interrupted_specialist_graph,
+)
 from app.agent.tools import ToolRegistry
 from app.database import SessionLocal
 from app.provenance import canonical_sha256, validate_provenance
@@ -57,6 +66,7 @@ from app.models import (
     WorkflowTaskDependency,
 )
 from app.workflow_execution import (
+    MAX_ANALYTICS_SPECIALIST_INPUT_BYTES,
     MAX_WORKFLOW_TASKS,
     WorkflowPlanError,
     WorkflowTaskExecutionError,
@@ -750,7 +760,23 @@ def _workflow_tool_scheduler(
         max_retries: int = 0,
         depends_on: list[str] | None = None,
         agent: str = "registered_tool",
+        task_key: str | None = None,
     ) -> tuple[str, ToolResult, str, str | None]:
+        if task_key is not None and (
+            not isinstance(task_key, str)
+            or not task_key
+            or len(task_key) > 80
+        ):
+            return (
+                "",
+                ToolResult(
+                    status="failed",
+                    summary="The scheduled task identifier is invalid.",
+                    error_code="workflow_task_key_invalid",
+                ),
+                tool_name,
+                None,
+            )
         try:
             arguments_identity = json.dumps(
                 arguments,
@@ -770,7 +796,14 @@ def _workflow_tool_scheduler(
                 tool_name,
                 None,
             )
-        if len(arguments_identity.encode("utf-8")) > 4096:
+        # Analytics recovery needs the runtime-generated preparation artifact, which
+        # has its own 32 KiB bound before the validated handoff is attached.
+        input_limit = (
+            MAX_ANALYTICS_SPECIALIST_INPUT_BYTES
+            if tool_name == "specialist_analytics_modelling" and agent == "analytics_modelling"
+            else 4096
+        )
+        if len(arguments_identity.encode("utf-8")) > input_limit:
             return (
                 "",
                 ToolResult(
@@ -781,6 +814,37 @@ def _workflow_tool_scheduler(
                 tool_name,
                 None,
             )
+        retry_identity: str | None = None
+
+        def with_scheduler_metadata(
+            result: ToolResult,
+            task: WorkflowTask | None = None,
+        ) -> ToolResult:
+            summary = task.result_summary if task is not None else None
+            attempts = (
+                task.retry_count + 1
+                if task is not None
+                and task.status in {"completed", "failed"}
+                and isinstance(summary, dict)
+                else None
+            )
+            retryable = result.retryable
+            if retryable is None and isinstance(summary, dict):
+                stored_retryable = summary.get("retryable")
+                if isinstance(stored_retryable, bool):
+                    retryable = stored_retryable
+            return replace(
+                result,
+                retryable=retryable,
+                scheduler_attempts=attempts,
+                scheduler_max_retries=(
+                    task.max_retries if task is not None else None
+                ),
+                scheduler_task_id=task.task_key if task is not None else None,
+                scheduler_workflow_id=workflow_id,
+                retry_identity=retry_identity,
+            )
+
         dataset_id = arguments.get("dataset_id", context.get("dataset_id"))
         if dataset_id is None and isinstance(arguments.get("sources"), list):
             first_source = next(
@@ -813,6 +877,18 @@ def _workflow_tool_scheduler(
                     dataset_id,
                     owner_user_id,
                 )
+                if (
+                    isinstance(source_identity, dict)
+                    and isinstance(source_identity.get("source_fingerprint"), str)
+                ):
+                    context["source_fingerprint"] = source_identity[
+                        "source_fingerprint"
+                    ]
+                retry_identity = tool_operation_identity(
+                    tool_name,
+                    arguments,
+                    context,
+                )
                 identity = json.dumps(
                     {
                         "tool": tool_name,
@@ -840,11 +916,7 @@ def _workflow_tool_scheduler(
                     if source_identity is not None
                     else None
                 )
-                task_key = (
-                    f"tool:{tool_name}:{input_digest[:24]}"
-                    if idempotent
-                    else f"tool:{tool_name}:{uuid4().hex[:24]}"
-                )
+                task_key = task_key or f"tool:{input_digest[:48]}"
                 dependencies = depends_on or []
                 plan_item = {
                     "task_id": task_key,
@@ -875,6 +947,19 @@ def _workflow_tool_scheduler(
                     "max_retries": max_retries if idempotent else 0,
                 }
                 task = persist_workflow_task(session, workflow, plan_item)
+                if (
+                    task.status == "failed"
+                    and task.idempotent
+                    and task.retry_count < task.max_retries
+                    and isinstance(task.result_summary, dict)
+                    and task.result_summary.get("retryable") is True
+                ):
+                    task.status = "pending"
+                    task.retry_count += 1
+                    task.result_summary = None
+                    task.output_references = []
+                    task.error_code = None
+                    task.completed_at = None
                 session.commit()
                 task_id = task.id
         except (SQLAlchemyError, WorkflowPlanError, LookupError) as error:
@@ -908,6 +993,7 @@ def _workflow_tool_scheduler(
                 raise WorkflowTaskExecutionError(
                     result.error_code or "task_execution_failed",
                     result.summary,
+                    retryable=result.retryable,
                 )
             return {
                 "status": result.status,
@@ -917,6 +1003,7 @@ def _workflow_tool_scheduler(
                 "references": list(result.references),
                 "limitations": list(result.limitations),
                 "error_code": result.error_code,
+                "retryable": result.retryable,
                 "label": label,
             }
 
@@ -980,10 +1067,17 @@ def _workflow_tool_scheduler(
                 ):
                     return (
                         "",
-                        ToolResult(
-                            status="failed",
-                            summary="The scheduled tool operation did not complete.",
-                            error_code=task.error_code if task else "workflow_task_missing",
+                        with_scheduler_metadata(
+                            ToolResult(
+                                status="failed",
+                                summary="The scheduled tool operation did not complete.",
+                                error_code=(
+                                    task.error_code
+                                    if task
+                                    else "workflow_task_missing"
+                                ),
+                            ),
+                            task,
                         ),
                         tool_name,
                         None,
@@ -991,13 +1085,21 @@ def _workflow_tool_scheduler(
                 if task.status != "completed":
                     if last_execution and last_execution[-1][1].status == "failed":
                         raw_output, result, label = last_execution[-1]
-                        return raw_output, result, label, task.task_key
+                        return (
+                            raw_output,
+                            with_scheduler_metadata(result, task),
+                            label,
+                            task.task_key,
+                        )
                     return (
                         "",
-                        ToolResult(
-                            status="failed",
-                            summary="The scheduled tool operation did not complete.",
-                            error_code=task.error_code or "workflow_task_failed",
+                        with_scheduler_metadata(
+                            ToolResult(
+                                status="failed",
+                                summary="The scheduled tool operation did not complete.",
+                                error_code=task.error_code or "workflow_task_failed",
+                            ),
+                            task,
                         ),
                         tool_name,
                         task.task_key,
@@ -1010,14 +1112,22 @@ def _workflow_tool_scheduler(
                     )
                     if task_reference_output is not None:
                         raw_output = task_reference_output
-                    return raw_output, result, label, task.task_key
+                    return (
+                        raw_output,
+                        with_scheduler_metadata(result, task),
+                        label,
+                        task.task_key,
+                    )
                 if not isinstance(task.result_summary, dict):
                     return (
                         "",
-                        ToolResult(
-                            status="failed",
-                            summary="The completed tool output could not be recovered.",
-                            error_code="workflow_result_unavailable",
+                        with_scheduler_metadata(
+                            ToolResult(
+                                status="failed",
+                                summary="The completed tool output could not be recovered.",
+                                error_code="workflow_result_unavailable",
+                            ),
+                            task,
                         ),
                         tool_name,
                         task.task_key,
@@ -1031,6 +1141,11 @@ def _workflow_tool_scheduler(
                     references=tuple(stored.get("references", [])),
                     limitations=tuple(stored.get("limitations", [])),
                     error_code=stored.get("error_code"),
+                    retryable=(
+                        stored.get("retryable")
+                        if isinstance(stored.get("retryable"), bool)
+                        else None
+                    ),
                 )
                 task_reference_output, result = attach_analytics_task_reference(
                     result,
@@ -1052,7 +1167,12 @@ def _workflow_tool_scheduler(
                 )
                 if task_reference_output is not None:
                     raw_output = task_reference_output
-                return raw_output, result, stored.get("label", tool_name), task.task_key
+                return (
+                    raw_output,
+                    with_scheduler_metadata(result, task),
+                    stored.get("label", tool_name),
+                    task.task_key,
+                )
         except (SQLAlchemyError, WorkflowPlanError, LookupError) as error:
             logger.error(
                 "Workflow task execution failed for %s (%s)",
@@ -1066,10 +1186,12 @@ def _workflow_tool_scheduler(
             )
             return (
                 "",
-                ToolResult(
-                    status="failed",
-                    summary="The scheduled tool operation could not be completed.",
-                    error_code="workflow_task_execution_failed",
+                with_scheduler_metadata(
+                    ToolResult(
+                        status="failed",
+                        summary="The scheduled tool operation could not be completed.",
+                        error_code="workflow_task_execution_failed",
+                    )
                 ),
                 tool_name,
                 None,
@@ -1537,6 +1659,7 @@ class ConversationCreateRequest(StrictRequest):
 
 class UserMessageRequest(StrictRequest):
     content: StrictStr = Field(min_length=1, max_length=MAX_USER_MESSAGE_CHARS)
+    dashboard_context: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
 
 
 class AnalyticsJourneyRequest(StrictRequest):
@@ -1714,6 +1837,8 @@ class ProviderStatusResponse(BaseModel):
     model_identity: dict[str, str | None] | None = None
     limits: dict[str, int | None]
     runtime_version: str | None = None
+    configured_models: dict[str, str] = Field(default_factory=dict)
+    model_statuses: dict[str, dict[str, str | bool | None]] = Field(default_factory=dict)
 
 
 def _conversation_summary(conversation: Conversation) -> dict[str, Any]:
@@ -1726,6 +1851,59 @@ def _conversation_summary(conversation: Conversation) -> dict[str, Any]:
         "created_at": conversation.created_at.isoformat(),
         "updated_at": conversation.updated_at.isoformat(),
     }
+
+
+def _pending_clarification_for_workflow(
+    workflow: WorkflowExecution,
+) -> dict[str, Any] | None:
+    source_scope = workflow.source_scope
+    pending = source_scope.get("pending_clarification") if isinstance(source_scope, dict) else None
+    if (
+        not isinstance(pending, dict)
+        or pending.get("state") != "pending"
+        or not isinstance(pending.get("questions"), list)
+        or not pending["questions"]
+        or len(pending["questions"]) > 8
+        or any(
+            not isinstance(question, str) or not question.strip()
+            for question in pending["questions"]
+        )
+    ):
+        return None
+    return {
+        "workflow_id": workflow.id,
+        "questions": [question[:2_000] for question in pending["questions"]],
+    }
+
+
+def _pending_clarification_from_results(
+    results: Any,
+    *,
+    workflow_id: str,
+) -> dict[str, Any] | None:
+    if not isinstance(results, (list, tuple)):
+        return None
+    for result in results:
+        if (
+            not isinstance(result, dict)
+            or result.get("type") != "pending_clarification"
+            or result.get("status") != "pending"
+            or result.get("workflow_id") != workflow_id
+        ):
+            continue
+        questions = result.get("questions")
+        if (
+            not isinstance(questions, list)
+            or not questions
+            or len(questions) > 8
+            or any(
+                not isinstance(question, str) or not question.strip()
+                for question in questions
+            )
+        ):
+            return None
+        return {"workflow_id": workflow_id, "questions": [q[:2_000] for q in questions]}
+    return None
 
 
 def _message_response(message: ConversationMessage) -> dict[str, Any]:
@@ -1816,7 +1994,8 @@ def _provider_status() -> dict[str, Any]:
         "context_window_tokens": None,
     }
     try:
-        health = create_provider(settings).check_health()
+        provider = create_provider(settings)
+        health = provider.check_health()
     except ProviderError as error:
         unavailable_codes = {
             "provider_timeout",
@@ -1838,6 +2017,56 @@ def _provider_status() -> dict[str, Any]:
             "model_identity": None,
             "limits": limits,
             "runtime_version": None,
+        }
+    model_router = AgentModelRouter(settings=settings, provider=provider)
+    configured_models = {}
+    for role in ("orchestrator", "data_intelligence", "analytics_modelling", "insights_visualization"):
+        try:
+            configured_models[role] = model_router.model_for(role, warn_candidate=False)
+        except ProviderError:
+            continue
+    installed_models = None
+    loaded_models = None
+    if isinstance(provider, OllamaProvider):
+        try:
+            installed_models = provider.installed_models()
+        except ProviderError as error:
+            logger.warning("Ollama installed-model inventory failed (%s)", error.code)
+        try:
+            loaded_models = provider.loaded_models()
+        except ProviderError as error:
+            logger.warning("Ollama resident-model inventory failed (%s)", error.code)
+    model_statuses: dict[str, dict[str, str | bool | None]] = {}
+    for role in ("orchestrator", "data_intelligence", "analytics_modelling", "insights_visualization"):
+        model = configured_models.get(role)
+        if model is None:
+            model_statuses[role] = {
+                "model": None,
+                "validation_status": None,
+                "availability": "not_configured",
+                "resident": None,
+            }
+            continue
+        registry_entry = REGISTRY.get(model) if settings.provider == "ollama" else None
+        model_statuses[role] = {
+            "model": model,
+            "validation_status": (
+                registry_entry.validation_status
+                if registry_entry is not None
+                else "unverified"
+            ),
+            "availability": (
+                "provider_managed"
+                if settings.provider != "ollama"
+                else "unknown"
+                if installed_models is None
+                else "installed"
+                if model in installed_models
+                else "missing"
+            ),
+            "resident": (
+                model in loaded_models if loaded_models is not None else None
+            ),
         }
     status_value = health.status
     return {
@@ -1873,6 +2102,8 @@ def _provider_status() -> dict[str, Any]:
         ),
         "limits": limits,
         "runtime_version": health.runtime_version,
+        "configured_models": configured_models,
+        "model_statuses": model_statuses,
     }
 
 
@@ -2067,6 +2298,45 @@ def send_conversation_message(
                 }
                 for item in history_rows
             ]
+            scoped_file_id = None
+            if conversation.dataset_id is not None:
+                file_ids = (
+                    session.query(DatasetFile.id)
+                    .filter(
+                        DatasetFile.dataset_id == conversation.dataset_id,
+                        DatasetFile.status == "Ready",
+                    )
+                    .limit(2)
+                    .all()
+                )
+                if len(file_ids) == 1:
+                    scoped_file_id = file_ids[0][0]
+            pending_workflows = (
+                session.query(WorkflowExecution)
+                .filter(
+                    WorkflowExecution.conversation_id == conversation.id,
+                    WorkflowExecution.owner_user_id == owner.id,
+                )
+                .order_by(
+                    WorkflowExecution.created_at.desc(),
+                    WorkflowExecution.id.desc(),
+                )
+                .limit(MAX_MESSAGES_PER_CONVERSATION)
+                .all()
+            )
+            pending_clarification = next(
+                (
+                    pending_state
+                    for workflow_item in pending_workflows
+                    if (
+                        pending_state := _pending_clarification_for_workflow(
+                            workflow_item
+                        )
+                    )
+                    is not None
+                ),
+                None,
+            )
             next_sequence = (
                 session.query(func.max(ConversationMessage.sequence))
                 .filter(ConversationMessage.conversation_id == conversation_id)
@@ -2094,6 +2364,15 @@ def send_conversation_message(
                 source_scope={
                     "project_id": conversation.project_id,
                     "dataset_id": conversation.dataset_id,
+                    **(
+                        {
+                            "continuation_of_workflow_id": (
+                                pending_clarification["workflow_id"]
+                            )
+                        }
+                        if pending_clarification is not None
+                        else {}
+                    ),
                 },
                 started_at=now,
             )
@@ -2108,9 +2387,13 @@ def send_conversation_message(
             context = {
                 "project_id": conversation.project_id,
                 "dataset_id": conversation.dataset_id,
+                "file_id": scoped_file_id,
                 "conversation_id": conversation.id,
                 "workflow_id": workflow_id,
                 "owner_user_id": owner.id,
+                "orchestration_contract_version": 1,
+                "pending_clarification": pending_clarification,
+                **({"dashboard_context": payload.dashboard_context} if payload.dashboard_context else {}),
             }
             session.commit()
             session.refresh(user_message)
@@ -2129,7 +2412,11 @@ def send_conversation_message(
             ) from None
 
     try:
-        outcome = execute_agent_request(
+        cleaning = (
+            clean_chat_dataset(content, context["dataset_id"], context["file_id"])
+            if payload.dashboard_context is None else None
+        )
+        outcome = cleaning or execute_agent_request(
             user_message=content,
             history=history,
             context=context,
@@ -2138,6 +2425,7 @@ def send_conversation_message(
                 context["owner_user_id"],
                 context,
             ),
+            checkpointer=get_initialized_postgres_checkpoint_saver(),
         )
         metadata = public_outcome_metadata(outcome)
     except Exception as error:
@@ -2156,6 +2444,10 @@ def send_conversation_message(
             error_code="agent_execution_failed",
         )
         metadata = public_outcome_metadata(outcome)
+    pending_clarification_result = _pending_clarification_from_results(
+        outcome.structured_results,
+        workflow_id=context["workflow_id"],
+    )
     try:
         assistant_size = len(outcome.assistant_text.encode("utf-8"))
         metadata_size = len(
@@ -2170,21 +2462,43 @@ def send_conversation_message(
         assistant_size = MAX_PERSISTED_MESSAGE_BYTES + 1
         metadata_size = MAX_PERSISTED_MESSAGE_BYTES + 1
     if assistant_size + metadata_size > MAX_PERSISTED_MESSAGE_BYTES:
-        outcome_text = (
-            "The request produced results that exceeded the safe conversation storage limit. "
-            "Please retry with a narrower request."
-        )
-        metadata = {
-            "execution_status": "partial",
-            "tool_activities": [],
-            "structured_results": [],
-            "warnings": ["The conversation response exceeded its storage limit."],
-            "error_code": "response_too_large",
-            "usage": {
-                "input_tokens": outcome.usage.input_tokens,
-                "output_tokens": outcome.usage.output_tokens,
-            },
-        }
+        if pending_clarification_result is not None:
+            outcome_text = outcome.assistant_text
+            metadata = {
+                "execution_status": "blocked",
+                "tool_activities": [],
+                "structured_results": [
+                    {
+                        "type": "pending_clarification",
+                        "status": "pending",
+                        **pending_clarification_result,
+                    }
+                ],
+                "warnings": [
+                    "Some unrelated workflow results exceeded the safe conversation storage limit."
+                ],
+                "error_code": None,
+                "usage": {
+                    "input_tokens": outcome.usage.input_tokens,
+                    "output_tokens": outcome.usage.output_tokens,
+                },
+            }
+        else:
+            outcome_text = (
+                "The request produced results that exceeded the safe conversation storage limit. "
+                "Please retry with a narrower request."
+            )
+            metadata = {
+                "execution_status": "partial",
+                "tool_activities": [],
+                "structured_results": [],
+                "warnings": ["The conversation response exceeded its storage limit."],
+                "error_code": "response_too_large",
+                "usage": {
+                    "input_tokens": outcome.usage.input_tokens,
+                    "output_tokens": outcome.usage.output_tokens,
+                },
+            }
     else:
         outcome_text = outcome.assistant_text
 
@@ -2247,7 +2561,12 @@ def send_conversation_message(
                 source_identity = trace["data"].get("source_identity")
                 if isinstance(source_identity, dict):
                     fingerprint = source_identity.get("source_fingerprint")
-                    workflow.source_scope = {
+                    workflow_scope = (
+                        dict(workflow.source_scope)
+                        if isinstance(workflow.source_scope, dict)
+                        else {}
+                    )
+                    workflow_scope.update({
                         "project_id": context["project_id"],
                         "dataset_id": source_identity.get(
                             "dataset_id",
@@ -2259,7 +2578,8 @@ def send_conversation_message(
                             if isinstance(fingerprint, str) and len(fingerprint) <= 128
                             else None
                         ),
-                    }
+                    })
+                    workflow.source_scope = workflow_scope
             workflow_status = {
                 "completed": "completed",
                 "partial": "partial",
@@ -2288,10 +2608,64 @@ def send_conversation_message(
                     workflow_status = "blocked"
                 else:
                     workflow_status = "failed"
+            workflow_scope = (
+                dict(workflow.source_scope)
+                if isinstance(workflow.source_scope, dict)
+                else {}
+            )
+            if pending_clarification_result is not None:
+                workflow_status = "blocked"
+                workflow_scope["pending_clarification"] = {
+                    "state": "pending",
+                    "questions": pending_clarification_result["questions"],
+                }
+                metadata["execution_status"] = "blocked"
+                assistant_message.metadata_json = metadata
+
+            prior_pending = context.get("pending_clarification")
+            prior_workflow_id = (
+                prior_pending.get("workflow_id")
+                if isinstance(prior_pending, dict)
+                else None
+            )
+            if (
+                isinstance(prior_workflow_id, str)
+                and prior_workflow_id != workflow.id
+                and (
+                    pending_clarification_result is not None
+                    or outcome.status in {"completed", "partial"}
+                )
+            ):
+                prior_workflow = session.get(WorkflowExecution, prior_workflow_id)
+                if (
+                    prior_workflow is not None
+                    and prior_workflow.owner_user_id == context["owner_user_id"]
+                    and prior_workflow.conversation_id == conversation_id
+                ):
+                    prior_scope = (
+                        dict(prior_workflow.source_scope)
+                        if isinstance(prior_workflow.source_scope, dict)
+                        else {}
+                    )
+                    prior_clarification = prior_scope.get("pending_clarification")
+                    if (
+                        isinstance(prior_clarification, dict)
+                        and prior_clarification.get("state") == "pending"
+                    ):
+                        prior_scope["pending_clarification"] = {
+                            **prior_clarification,
+                            "state": "resolved",
+                            "resolved_by_workflow_id": workflow.id,
+                        }
+                        prior_workflow.source_scope = prior_scope
+                        prior_workflow.status = "completed"
+                        prior_workflow.completed_at = _utcnow()
+
+            workflow.source_scope = workflow_scope
             if task_statuses or workflow.error_code in {
                 "workflow_task_persistence_failed",
                 "workflow_task_execution_failed",
-            }:
+            } or pending_clarification_result is not None:
                 metadata["execution_status"] = workflow_status
                 if workflow.error_code and metadata.get("error_code") is None:
                     metadata["error_code"] = workflow.error_code
@@ -3416,6 +3790,7 @@ def execute_analytics_plan(request: AnalyticsPlanRequest):
                     raise WorkflowTaskExecutionError(
                         result.error_code or "analytics_operation_failed",
                         result.summary,
+                        retryable=result.retryable,
                     )
                 references = list(result.references)
                 references.append(
@@ -3706,20 +4081,58 @@ def recover_chat_workflow(workflow_id: str):
                 stale_before=stale_before,
                 max_steps=MAX_WORKFLOW_TASKS,
             )
-            if (
-                workflow.status == "completed"
-                and (
-                    requires_conversation_continuation
-                    or any(
-                        task.task_key in recovery["recovered"]
-                        and task.agent
-                        in {
-                            "data_intelligence",
-                            "analytics_modelling",
-                            "insights_visualization",
-                        }
-                        for task in workflow.tasks
-                    )
+            completed_engine_task_references = {
+                task.task_key
+                for task in workflow.tasks
+                if task.agent == "deterministic_bi_engine"
+                and task.status == "completed"
+            }
+            session.commit()
+            resumed_graph_state = (
+                resume_interrupted_specialist_graph(
+                    workflow_id=workflow.id,
+                    owner_user_id=owner.id,
+                    dataset_id=workflow.dataset_id,
+                    context=recovery_context,
+                    workflow_scheduler=_workflow_tool_scheduler(
+                        workflow.id,
+                        owner.id,
+                        recovery_context,
+                    ),
+                    checkpointer=get_initialized_postgres_checkpoint_saver(),
+                    completed_engine_task_references=completed_engine_task_references,
+                )
+                if workflow.dataset_id is not None
+                else None
+            )
+            specialist_graph_recovery = (
+                {
+                    "resumed": True,
+                    "execution_status": resumed_graph_state.get(
+                        "execution_status"
+                    ),
+                    "error_code": resumed_graph_state.get("error_code"),
+                }
+                if resumed_graph_state is not None
+                else None
+            )
+            session.refresh(workflow)
+            if specialist_graph_recovery is not None:
+                workflow.status = "partial"
+                workflow.error_code = "specialist_recovery_requires_continuation"
+                workflow.completed_at = _utcnow()
+                session.commit()
+            elif workflow.status == "completed" and (
+                requires_conversation_continuation
+                or any(
+                    task.task_key in recovery["recovered"]
+                    and task.agent
+                    in {
+                        "data_intelligence",
+                        "analytics_modelling",
+                        "insights_visualization",
+                    }
+                    for task in workflow.tasks
                 )
             ):
                 workflow.status = "partial"
@@ -3727,15 +4140,29 @@ def recover_chat_workflow(workflow_id: str):
                 workflow.completed_at = _utcnow()
                 session.commit()
             session.refresh(workflow)
-            return {
+            response = {
                 "workflow_id": workflow.id,
                 "status": workflow.status,
                 "error_code": workflow.error_code,
                 "recovery": recovery,
             }
+            if specialist_graph_recovery is not None:
+                response["specialist_graph"] = specialist_graph_recovery
+            return response
         except HTTPException:
             raise
-        except (SQLAlchemyError, WorkflowPlanError, LookupError) as error:
+        except ProviderError as error:
+            session.rollback()
+            logger.error(
+                "Workflow graph recovery provider failed for %s (%s)",
+                workflow_id,
+                error.code,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="The interrupted specialist workflow could not be resumed.",
+            ) from None
+        except (SQLAlchemyError, WorkflowPlanError, LookupError, ValueError) as error:
             session.rollback()
             logger.error(
                 "Workflow recovery failed for %s (%s)",

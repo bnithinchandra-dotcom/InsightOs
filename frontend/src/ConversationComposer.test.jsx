@@ -5,10 +5,26 @@ import ConversationComposer from './ConversationComposer'
 afterEach(() => cleanup())
 
 describe('conversation composer', () => {
-  it('shows dropped files as local-only and never submits them', () => {
-    const onSubmit = vi.fn((event) => event.preventDefault())
+  it('queues pasted tabular data through the source chooser', () => {
+    const onSourceChange = vi.fn()
     render(
-      <ConversationComposer draft="" sending={false} onDraftChange={vi.fn()} onSubmit={onSubmit} />,
+      <ConversationComposer draft="" sending={false} onDraftChange={vi.fn()} onSourceChange={onSourceChange}
+        onSubmit={(event) => event.preventDefault()} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Add data' }))
+    fireEvent.click(screen.getByRole('button', { name: /Paste data/ }))
+    fireEvent.change(screen.getByLabelText('Paste rows or JSON'), { target: { value: 'amount\tregion\n10\tEast' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Use pasted data' }))
+    expect(onSourceChange.mock.calls[0][0].name).toBe('pasted-data.tsv')
+    expect(screen.queryByLabelText('Data sources')).toBeNull()
+  })
+
+  it('queues dropped files without sending the message', () => {
+    const onSubmit = vi.fn((event) => event.preventDefault())
+    const onSourceChange = vi.fn()
+    render(
+      <ConversationComposer draft="" sending={false} onDraftChange={vi.fn()} onSubmit={onSubmit}
+        onSourceChange={onSourceChange} />,
     )
 
     const composer = screen.getByRole('form', { name: 'Message the assistant' })
@@ -17,10 +33,8 @@ describe('conversation composer', () => {
     expect(composer.className).toContain('is-dragging')
     fireEvent.drop(composer, { dataTransfer: { files: [file] } })
 
-    expect(screen.getByText(/selected on this device only/)).toBeTruthy()
-    expect(screen.getByRole('link', { name: 'Upload in My Data' }).getAttribute('href')).toBe('#datasets')
+    expect(onSourceChange).toHaveBeenCalledWith(file)
     expect(onSubmit).not.toHaveBeenCalled()
-    expect(screen.getByText(/has not been uploaded or attached/)).toBeTruthy()
   })
 
   it('does not present unsupported dropped files as usable data', () => {

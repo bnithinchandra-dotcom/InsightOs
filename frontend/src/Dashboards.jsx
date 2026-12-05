@@ -1,25 +1,54 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  createDashboard,
   deleteDashboard,
   generateAnalyticsReport,
   getAnalyticsWorkflowResult,
   getDashboard,
   getDashboards,
-  getDatasetFiles,
   getMonthlyForecast,
-  getProjectDatasets,
-  getProjects,
+  updateDashboardPresentation,
 } from './api'
+import DashboardWorkspace from './DashboardWorkspace'
+import { readSalesPresentation } from './salesDashboardPresentation'
 
-const palette = ['#8e9dff', '#56c594', '#e5b85c', '#e67777', '#62b7d8', '#c58de8', '#e88db5', '#a6c96a']
+const palette = ['var(--dashboard-chart-color, #2563eb)', '#14815c', '#b46b14', '#c64b53', '#087f9b', '#7952aa', '#a5447c', '#67822b']
 
-function fileColumns(file) {
-  const profileColumns = file.profile_result?.tables?.[0]?.columns
-  if (Array.isArray(profileColumns)) return profileColumns.map((column) => column.name).filter(Boolean)
-  const schema = file.normalization_result?.tables?.[0]?.schema
-  if (!Array.isArray(schema)) return []
-  return schema.map((column) => (Array.isArray(column) ? column[0] : column?.name)).filter(Boolean)
+function dashboardSources(definition) {
+  const all = [
+    ...(definition?.analysis_request?.sources ?? []),
+    ...(definition?.analytics_components ?? []).flatMap((component) => component.source_references ?? []),
+    ...(definition?.forecast_components ?? []),
+  ]
+  const sources = new Map()
+  for (const { dataset_id, file_id, table_index } of all) {
+    if (Number.isInteger(dataset_id) && Number.isInteger(file_id)) {
+      const table = table_index ?? 0
+      sources.set(`${dataset_id}/${file_id}/${table}`, { dataset_id, file_id, table_index: table })
+    }
+  }
+  return [...sources.values()]
+}
+
+function dashboardEvidence(report, forecasts, analyses) {
+  const charts = [
+    ...(report?.charts ?? []),
+    ...forecasts.flatMap(({ result }) => result?.chart ? [result.chart] : []),
+    ...analyses.flatMap(({ result }) => result?.result.charts ?? []),
+  ]
+  return {
+    charts: charts.slice(0, 8).map(({ title, chart_type, x_field, y_field, data }) => ({
+      title,
+      chart_type,
+      x_field,
+      y_field,
+      labels_sample: data?.labels?.slice(0, 8),
+      series_sample: data?.series?.slice(0, 2).map(({ name, values }) => ({ name, values: values?.slice(0, 8) })),
+    })),
+    findings: [
+      ...(report?.findings ?? []),
+      ...analyses.flatMap(({ result }) => result?.result.findings ?? []),
+    ].slice(0, 6).map(({ statement }) => statement),
+  }
 }
 
 function chartPoints(chart) {
@@ -38,7 +67,7 @@ function chartPoints(chart) {
         <line x1="36" y1="190" x2="616" y2="190" />
         <line x1="36" y1="20" x2="36" y2="190" />
         {points.map((point, index) => (
-          <circle key={`${point.x}-${point.y}-${index}`} cx={x(point.x)} cy={y(point.y)} r="4" fill={palette[index % palette.length]} />
+          <circle key={`${point.x}-${point.y}-${index}`} cx={x(point.x)} cy={y(point.y)} r="4" fill={palette[0]} />
         ))}
       </svg>
     )
@@ -279,130 +308,8 @@ function SavedAnalyticsResult({ entry }) {
   )
 }
 
-function DashboardForm({ sources, onCreate, busy }) {
-  const readySources = sources.filter((source) => source.columns.length > 0)
-  const [title, setTitle] = useState('')
-  const [leftId, setLeftId] = useState('')
-  const [rightId, setRightId] = useState('')
-  const [leftKey, setLeftKey] = useState('')
-  const [rightKey, setRightKey] = useState('')
-  const [dimension, setDimension] = useState('')
-  const [metricColumn, setMetricColumn] = useState('')
-  const [operation, setOperation] = useState('sum')
-  const [chartType, setChartType] = useState('bar')
-  const selectedLeftId = leftId || readySources[0]?.key || ''
-  const selectedRightId = rightId || readySources.find((source) => source.key !== selectedLeftId)?.key || ''
-  const left = readySources.find((source) => source.key === selectedLeftId)
-  const right = readySources.find((source) => source.key === selectedRightId)
-
-  async function submit(event) {
-    event.preventDefault()
-    if (!left || !right || left.key === right.key || !leftKey || !rightKey || !dimension || !metricColumn) return
-    const reportRequest = {
-      sources: [
-        { alias: 'left', dataset_id: left.datasetId, file_id: left.fileId, table_index: 0 },
-        { alias: 'right', dataset_id: right.datasetId, file_id: right.fileId, table_index: 0 },
-      ],
-      joins: [{
-        left_key: { alias: 'left', column: leftKey },
-        right_key: { alias: 'right', column: rightKey },
-        join_type: 'inner',
-        allow_many_to_many: false,
-      }],
-      dimensions: [{ alias: 'left', column: dimension }],
-      metrics: [{
-        name: 'metric',
-        operation,
-        column: { alias: 'right', column: metricColumn },
-      }],
-    }
-    await onCreate({
-      title,
-      analysis_request: reportRequest,
-      chart_requests: [{
-        title: `${operation} of ${metricColumn} by ${dimension}`,
-        chart_type: chartType,
-        x_field: `left.${dimension}`,
-        y_field: 'metric',
-      }],
-    })
-  }
-
-  if (readySources.length < 2) {
-    return <p className="muted">Add at least two ready, normalized dataset files before creating a dashboard.</p>
-  }
-  const sourceSelect = (label, value, onChange, excluded) => (
-    <label className="dashboard-field">{label}
-      <select value={value} onChange={(event) => onChange(event.target.value)}>
-        <option value="">Select a file</option>
-        {readySources.filter((source) => source.key !== excluded).map((source) => (
-          <option key={source.key} value={source.key}>{source.datasetName} · {source.filename}</option>
-        ))}
-      </select>
-    </label>
-  )
-  return (
-    <form className="dashboard-builder" onSubmit={submit}>
-      <label className="dashboard-field">Dashboard name
-        <input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={120} required />
-      </label>
-      <div className="dashboard-builder-grid">
-        {sourceSelect('First source', selectedLeftId, (value) => {
-          setLeftId(value)
-          setLeftKey('')
-          setDimension('')
-        }, selectedRightId)}
-        {sourceSelect('Second source', selectedRightId, (value) => {
-          setRightId(value)
-          setRightKey('')
-          setMetricColumn('')
-        }, selectedLeftId)}
-      </div>
-      <p className="muted">Choose exact join keys explicitly. Recommendations are not automatically approved.</p>
-      {left && right && (
-        <div className="dashboard-builder-grid">
-          <label className="dashboard-field">First join key
-            <select value={leftKey} onChange={(event) => setLeftKey(event.target.value)} required>
-              <option value="">Select a column</option>{left.columns.map((name) => <option key={name}>{name}</option>)}
-            </select>
-          </label>
-          <label className="dashboard-field">Second join key
-            <select value={rightKey} onChange={(event) => setRightKey(event.target.value)} required>
-              <option value="">Select a column</option>{right.columns.map((name) => <option key={name}>{name}</option>)}
-            </select>
-          </label>
-          <label className="dashboard-field">Group by
-            <select value={dimension} onChange={(event) => setDimension(event.target.value)} required>
-              <option value="">Select a dimension</option>{left.columns.map((name) => <option key={name}>{name}</option>)}
-            </select>
-          </label>
-          <label className="dashboard-field">Metric column
-            <select value={metricColumn} onChange={(event) => setMetricColumn(event.target.value)} required>
-              <option value="">Select a column</option>{right.columns.map((name) => <option key={name}>{name}</option>)}
-            </select>
-          </label>
-          <label className="dashboard-field">Aggregation
-            <select value={operation} onChange={(event) => setOperation(event.target.value)}>
-              {['sum', 'average', 'minimum', 'maximum', 'count', 'distinct_count'].map((item) => <option key={item}>{item}</option>)}
-            </select>
-          </label>
-          <label className="dashboard-field">Chart type
-            <select value={chartType} onChange={(event) => setChartType(event.target.value)}>
-              {['bar', 'line', 'scatter', 'pie'].map((item) => <option key={item}>{item}</option>)}
-            </select>
-          </label>
-        </div>
-      )}
-      <button className="button button-primary" type="submit" disabled={busy || !title.trim()}>
-        {busy ? 'Validating and saving…' : 'Create dashboard'}
-      </button>
-    </form>
-  )
-}
-
 function Dashboards() {
   const [dashboards, setDashboards] = useState([])
-  const [sources, setSources] = useState([])
   const [selectedId, setSelectedId] = useState(() => (
     new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('dashboardId') ?? ''
   ))
@@ -417,24 +324,14 @@ function Dashboards() {
 
   const loadData = useCallback(async (signal) => {
     try {
-      const [saved, projects] = await Promise.all([getDashboards(signal), getProjects(signal)])
-      const datasets = (await Promise.all(projects.map((project) => getProjectDatasets(project.id, signal))))
-        .flat()
-      const fileGroups = await Promise.all(datasets.map(async (dataset) => {
-        const files = await getDatasetFiles(dataset.id, signal)
-        return files
-          .filter((file) => file.status === 'Ready' && file.normalization_status === 'Ready')
-          .map((file) => ({
-            key: `${dataset.id}:${file.id}`,
-            datasetId: dataset.id,
-            fileId: file.id,
-            datasetName: dataset.name,
-            filename: file.filename,
-            columns: fileColumns(file),
-          }))
-      }))
+      const dashboards = await getDashboards(signal)
+      if (signal.aborted) return
+      const saved = dashboards.filter(({ definition }) => (
+        definition?.analysis_request
+        || definition?.forecast_components?.length
+        || definition?.analytics_components?.length
+      ))
       setDashboards(saved)
-      setSources(fileGroups.flat())
       setSelectedId((current) => saved.some((dashboard) => dashboard.id === current)
         ? current
         : saved[0]?.id ?? '')
@@ -456,6 +353,8 @@ function Dashboards() {
     () => dashboards.find((dashboard) => dashboard.id === selectedId),
     [dashboards, selectedId],
   )
+  const savedDashboardId = selected?.id
+  const sources = useMemo(() => dashboardSources(selected?.definition), [selected?.definition])
 
   const loadSavedForecasts = useCallback(async (dashboard, signal) => {
     const components = dashboard.definition?.forecast_components ?? []
@@ -553,9 +452,9 @@ function Dashboards() {
   }, [])
 
   useEffect(() => {
-    if (!selectedId) return undefined
+    if (!savedDashboardId) return undefined
     const controller = new AbortController()
-    getDashboard(selectedId, controller.signal)
+    getDashboard(savedDashboardId, controller.signal)
       .then((dashboard) => Promise.all([
         loadSavedForecasts(dashboard, controller.signal),
         loadSavedAnalytics(dashboard, controller.signal),
@@ -564,7 +463,23 @@ function Dashboards() {
         if (requestError.name !== 'AbortError') setError(requestError.message)
       })
     return () => controller.abort()
-  }, [loadSavedAnalytics, loadSavedForecasts, selectedId])
+  }, [loadSavedAnalytics, loadSavedForecasts, savedDashboardId])
+
+  function selectDashboard(id) {
+    if (id === selectedId) return
+    setSelectedId(id)
+    setReport(null)
+    setForecastComponents([])
+    setAnalyticsComponents([])
+    setLayout([])
+    setError('')
+    setNotice('')
+  }
+
+  async function changePresentation(patch) {
+    const dashboard = await updateDashboardPresentation(savedDashboardId, patch)
+    setDashboards((current) => current.map((item) => item.id === dashboard.id ? dashboard : item))
+  }
 
   async function refreshDashboard(dashboard = selected) {
     if (!dashboard) return
@@ -596,22 +511,6 @@ function Dashboards() {
     }
   }
 
-  async function handleCreate(payload) {
-    setBusy(true)
-    setError('')
-    setNotice('')
-    try {
-      const dashboard = await createDashboard(payload)
-      setDashboards((current) => [dashboard, ...current])
-      setSelectedId(dashboard.id)
-      await refreshDashboard(dashboard)
-    } catch (requestError) {
-      setError(requestError.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function handleDelete() {
     if (!selected) return
     setBusy(true)
@@ -636,102 +535,118 @@ function Dashboards() {
   return (
     <div className="dashboard-workspace">
       <section className="panel dashboard-panel">
-        <div className="dashboard-toolbar">
-          <div>
-            <p className="eyebrow">Saved analytical views</p>
-            <h2>Dashboards</h2>
-          </div>
-          {dashboards.length > 0 && (
-            <label className="dashboard-select-label">Dashboard
-              <select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setReport(null); setForecastComponents([]); setAnalyticsComponents([]); setNotice('') }}>
-                {dashboards.map((dashboard) => <option key={dashboard.id} value={dashboard.id}>{dashboard.title}</option>)}
-              </select>
-            </label>
-          )}
-        </div>
-        {loading && <p className="muted" role="status">Loading dashboards and available files…</p>}
-        {!loading && dashboards.length === 0 && <p className="muted">No dashboards saved yet. Build one from two authorized, normalized files below.</p>}
+        <h2>Generated dashboards</h2>
+        {loading && <p className="muted" role="status">Loading saved dashboards?</p>}
+        <ul className="dashboard-library">
+          {dashboards.map((dashboard) => (
+            <li key={dashboard.id}>
+              <button
+                className="dashboard-library-item"
+                type="button"
+                aria-pressed={dashboard.id === selectedId}
+                disabled={busy}
+                onClick={() => selectDashboard(dashboard.id)}
+              >
+                <strong>{dashboard.title}</strong>
+                {dashboard.description && <span>{dashboard.description}</span>}
+              </button>
+            </li>
+          ))}
+          <li>
+            <a className="dashboard-library-item" href="#sales-dashboard">
+              <strong>{readSalesPresentation().title ?? 'Sales Dashboard'}</strong>
+              <span>Dataset1.xlsx</span>
+            </a>
+          </li>
+        </ul>
+      </section>
+      {(selected || notice || error) && <section className="panel dashboard-panel" aria-label="Selected dashboard">
+        {selected && <h2>{selected.title}</h2>}
         {selected && (
           <div className="dashboard-actions">
-            <p className="muted">{selected.description || 'Saved analysis definition'} · refreshes on demand</p>
             <button className="button button-secondary" type="button" onClick={() => refreshDashboard()} disabled={busy}>
               {busy
                 ? 'Refreshing…'
                 : selected.definition?.analysis_request
                   ? 'Refresh report'
-                  : 'Reload saved forecasts'}
+                  : 'Reload saved results'}
             </button>
             <button className="button button-secondary" type="button" onClick={handleDelete} disabled={busy}>Delete</button>
           </div>
         )}
         {notice && <p className="dashboard-notice" role="status">{notice}</p>}
         {error && <p className="dashboard-error" role="alert">{error}</p>}
-        {report && (
-          <div className="dashboard-report">
-            <p className="muted">
-              {report.summary.joined_row_count} joined rows · {report.summary.group_count} groups ·
-              {' '}{report.summary.findings_count} measured findings · provenance {report.provenance.operation_id.slice(0, 12)}
-            </p>
-            <p className="muted">Computed findings are factual measurements; no causal interpretation is generated.</p>
-            {report.warnings.map((warning, index) => <p className="dashboard-warning" key={`${warning}-${index}`}>{warning}</p>)}
-            <div className="dashboard-chart-grid">
-              {report.charts.map((chart, index) => {
-                const item = layout.find((position) => position.chart_index === index)
-                return (
-                  <div
-                    key={`${chart.title}-${chart.chart_type}`}
-                    className="dashboard-chart-placement"
-                    style={item ? {
-                      gridColumn: `${item.x + 1} / span ${item.width}`,
-                      gridRow: `${item.y + 1} / span ${item.height}`,
-                    } : undefined}
-                  >
-                    <ChartCard chart={chart} />
-                  </div>
-                )
-              })}
+        {selected && <DashboardWorkspace
+          key={selected.id}
+          title={selected.title}
+          presentation={selected.definition?.presentation}
+          sources={sources}
+          evidence={dashboardEvidence(report, forecastComponents, analyticsComponents)}
+          onPresentationChange={changePresentation}
+          onOpen={() => {
+            if (selected.definition?.analysis_request && !report && !busy) refreshDashboard()
+          }}
+        >
+          {report && (
+            <div className="dashboard-report">
+              <p className="muted">
+                {report.summary.joined_row_count} joined rows · {report.summary.group_count} groups ·
+                {' '}{report.summary.findings_count} measured findings · provenance {report.provenance.operation_id.slice(0, 12)}
+              </p>
+              <p className="muted">Computed findings are factual measurements; no causal interpretation is generated.</p>
+              {report.warnings.map((warning, index) => <p className="dashboard-warning" key={`${warning}-${index}`}>{warning}</p>)}
+              <div className="dashboard-chart-grid">
+                {report.charts.map((chart, index) => {
+                  const item = layout.find((position) => position.chart_index === index)
+                  return (
+                    <div
+                      key={`${chart.title}-${chart.chart_type}`}
+                      className="dashboard-chart-placement"
+                      style={item ? {
+                        gridColumn: `${item.x + 1} / span ${item.width}`,
+                        gridRow: `${item.y + 1} / span ${item.height}`,
+                      } : undefined}
+                    >
+                      <ChartCard chart={chart} />
+                    </div>
+                  )
+                })}
+              </div>
+              <ul className="dashboard-findings">
+                {report.findings.map((finding) => (
+                  <li key={finding.id}>
+                    <strong>{finding.statement}</strong>
+                    <span>{finding.supporting_metric.valid_count} valid of {finding.supporting_metric.group_row_count} rows · sources {finding.source_references.map((source) => `${source.dataset_id}/${source.file_id}`).join(', ')}</span>
+                  </li>
+                ))}
+              </ul>
             </div>
-            <ul className="dashboard-findings">
-              {report.findings.map((finding) => (
-                <li key={finding.id}>
-                  <strong>{finding.statement}</strong>
-                  <span>{finding.supporting_metric.valid_count} valid of {finding.supporting_metric.group_row_count} rows · sources {finding.source_references.map((source) => `${source.dataset_id}/${source.file_id}`).join(', ')}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-        {forecastComponents.length > 0 && (
-          <section className="dashboard-report">
-            <h3>Saved forecasts · original persisted runs</h3>
-            <div className="dashboard-chart-grid">
-              {forecastComponents.map((entry) => (
-                <SavedForecast key={entry.component.workflow_id} entry={entry} />
-              ))}
-            </div>
-          </section>
-        )}
-        {analyticsComponents.length > 0 && (
-          <section className="dashboard-report">
-            <h3>Saved analytics outputs · original workflows</h3>
-            <div className="dashboard-chart-grid">
-              {analyticsComponents.map((entry) => (
-                <SavedAnalyticsResult
-                  entry={entry}
-                  key={`${entry.component.workflow_id}-${entry.component.task_id}`}
-                />
-              ))}
-            </div>
-          </section>
-        )}
-      </section>
-      <section className="panel dashboard-panel">
-        <p className="eyebrow">Definition builder</p>
-        <h2>Create a dashboard</h2>
-        {loading ? <p className="muted">Loading available sources…</p> : (
-          <DashboardForm sources={sources} onCreate={handleCreate} busy={busy} />
-        )}
-      </section>
+          )}
+          {forecastComponents.length > 0 && (
+            <section className="dashboard-report">
+              <h3>Saved forecasts · original persisted runs</h3>
+              <div className="dashboard-chart-grid">
+                {forecastComponents.map((entry) => (
+                  <SavedForecast key={entry.component.workflow_id} entry={entry} />
+                ))}
+              </div>
+            </section>
+          )}
+          {analyticsComponents.length > 0 && (
+            <section className="dashboard-report">
+              <h3>Saved analytics outputs · original workflows</h3>
+              <div className="dashboard-chart-grid">
+                {analyticsComponents.map((entry) => (
+                  <SavedAnalyticsResult
+                    entry={entry}
+                    key={`${entry.component.workflow_id}-${entry.component.task_id}`}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+        </DashboardWorkspace>}
+      </section>}
     </div>
   )
 }

@@ -28,6 +28,7 @@ FORMAT_BY_EXTENSION = {
     ".parquet": "parquet",
     ".xml": "xml",
 }
+LARGE_INTEGER_PARQUET_PROFILE_ROWS = 1_000_000
 
 
 class ParsingError(Exception):
@@ -647,7 +648,9 @@ def _read_xlsx(stream: BinaryIO, file_size: int, limits: ParseLimits) -> ParseRe
     )
 
 
-def _read_parquet(stream: BinaryIO, file_size: int, limits: ParseLimits) -> ParseResult:
+def _read_parquet(
+    stream: BinaryIO, file_size: int, limits: ParseLimits, *, compact_profile_allowed: bool
+) -> ParseResult:
     stream.seek(0)
     if stream.read(4) != b"PAR1":
         _fail("content_mismatch", "The file does not have a Parquet header.")
@@ -663,6 +666,8 @@ def _read_parquet(stream: BinaryIO, file_size: int, limits: ParseLimits) -> Pars
         metadata = parquet_file.metadata
         if metadata.num_row_groups > limits.max_parquet_row_groups:
             _fail("resource_limit", "The Parquet file exceeds the configured row-group limit.")
+        if metadata.num_rows > limits.max_rows:
+            _fail("resource_limit", "The Parquet file exceeds the configured row limit.")
         row_count = 0
         profiler = _profile_for_format("parquet", limits)
         profile_columns = [
@@ -674,16 +679,22 @@ def _read_parquet(stream: BinaryIO, file_size: int, limits: ParseLimits) -> Pars
             for index, field in enumerate(schema)
         ]
         profile_table = profiler.add_table(None, profile_columns)
+        compact_profile = (
+            compact_profile_allowed
+            and metadata.num_rows > LARGE_INTEGER_PARQUET_PROFILE_ROWS
+            and all(pa.types.is_integer(field.type) and field.type.bit_width <= 32 for field in schema)
+        )
         for batch in parquet_file.iter_batches(batch_size=8192):
             row_count += batch.num_rows
             if row_count > limits.max_rows:
                 _fail("resource_limit", "The Parquet file exceeds the configured row limit.")
+            if compact_profile:
+                profile_table.observe_large_integer_batch(batch)
+                continue
+            batch_columns = batch.columns
             for row_index in range(batch.num_rows):
                 profile_table.observe(
-                    [
-                        batch.column(column_index)[row_index].as_py()
-                        for column_index in range(batch.num_columns)
-                    ]
+                    [column[row_index].as_py() for column in batch_columns]
                 )
         if row_count != metadata.num_rows:
             _fail("corrupt_parquet", "The Parquet row count does not match its metadata.")
@@ -712,6 +723,7 @@ def _read_parquet(stream: BinaryIO, file_size: int, limits: ParseLimits) -> Pars
             "created_by": metadata.created_by,
             "schema": str(schema),
             "rows_scanned": row_count,
+            **({"profile_method": "integer_batches"} if compact_profile else {}),
         },
         profile_result=profiler.as_dict(),
     )
@@ -748,7 +760,7 @@ class _XmlNode:
     attrib: dict[str, str]
     text: str = ""
     tail: str = ""
-    children: list[_XmlNode] = field(default_factory=list)
+    children: list["_XmlNode"] = field(default_factory=list)
 
     def __iter__(self):
         return iter(self.children)
@@ -1191,7 +1203,9 @@ def _read_xml(stream: BinaryIO, file_size: int, limits: ParseLimits) -> ParseRes
     )
 
 
-def parse_dataset_file(filename: str, stream: BinaryIO, file_size: int) -> ParseResult:
+def parse_dataset_file(
+    filename: str, stream: BinaryIO, file_size: int, *, compact_parquet_profile: bool = True
+) -> ParseResult:
     extension = os.path.splitext(filename)[1].lower()
     detected_format = FORMAT_BY_EXTENSION.get(extension)
     if detected_format is None:
@@ -1206,7 +1220,9 @@ def parse_dataset_file(filename: str, stream: BinaryIO, file_size: int) -> Parse
         if detected_format == "xlsx":
             return _read_xlsx(stream, file_size, limits)
         if detected_format == "parquet":
-            return _read_parquet(stream, file_size, limits)
+            return _read_parquet(
+                stream, file_size, limits, compact_profile_allowed=compact_parquet_profile
+            )
         return _read_xml(stream, file_size, limits)
     except ParsingError:
         raise

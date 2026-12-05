@@ -30,12 +30,15 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-test.txt
 
       - name: Install dependencies
+        id: backend_dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -r requirements-test.txt
 
       - name: Compile Python files
         run: python -m compileall -q app tests
@@ -45,7 +48,16 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
 
+      - name: Run LangGraph and assistant runtime tests
+        if: ${{ !cancelled() && steps.backend_dependencies.outcome == 'success' }}
+        run: >-
+          python -m pytest -v -ra
+          tests/test_langgraph_milestone1.py
+          tests/test_langgraph_orchestrator.py
+          tests/test_agent_runtime.py
+
       - name: Build backend image
+        if: ${{ !cancelled() && steps.backend_dependencies.outcome == 'success' }}
         run: docker build -f Dockerfile -t insightos-backend:ci .
 
   backend-integration:
@@ -115,3 +127,108 @@ jobs:
 
       - name: Run real-service data-flow test
         run: python -m unittest tests.integration.test_postgres_minio -v
+
+  langgraph-postgres:
+    name: LangGraph PostgreSQL Checkpoint Recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: insightos
+          POSTGRES_PASSWORD: integration-password
+          POSTGRES_DB: insightos_langgraph_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U insightos -d insightos_langgraph_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-test.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-test.txt
+
+      - name: Run LangGraph PostgreSQL checkpoint tests
+        run: |
+          python -m pytest -v -ra \
+            --junitxml=langgraph-postgres-junit.xml \
+            tests/test_langgraph_postgres_integration.py
+        env:
+          INSIGHTOS_TEST_POSTGRES_DSN: postgresql://insightos:integration-password@localhost:5432/insightos_langgraph_test
+
+      - name: Require all PostgreSQL checkpoint tests to pass
+        if: always()
+        run: |
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("langgraph-postgres-junit.xml")
+          expected = {
+              "test_postgres_checkpoint_survives_process_restart_and_resumes",
+              "test_specialist_graph_checkpoint_survives_process_restart",
+              "test_live_specialist_presentation_recovers_without_engine_replay",
+          }
+
+          if not report.is_file():
+              print("Required PostgreSQL pytest report is missing.", file=sys.stderr)
+              raise SystemExit(1)
+
+          try:
+              root = ET.parse(report).getroot()
+          except (OSError, ET.ParseError) as error:
+              print(f"Could not read PostgreSQL pytest report: {error}", file=sys.stderr)
+              raise SystemExit(1) from error
+
+          cases = root.findall(".//testcase")
+          names = {case.get("name") for case in cases}
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          failures = [case.get("name") for case in cases if case.find("failure") is not None]
+          errors = [case.get("name") for case in cases if case.find("error") is not None]
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          reported_tests = sum(int(suite.get("tests", "0")) for suite in suites)
+
+          if (
+              len(cases) != len(expected)
+              or names != expected
+              or reported_tests != len(expected)
+              or skipped
+              or failures
+              or errors
+          ):
+              print(
+                  "PostgreSQL acceptance failed: "
+                  f"reported={reported_tests}, cases={len(cases)}, "
+                  f"names={sorted(names)}, skipped={skipped}, "
+                  f"failures={failures}, errors={errors}",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          print("All three required PostgreSQL checkpoint tests passed with no skips.")
+          PY
+
+      - name: Upload PostgreSQL checkpoint test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: langgraph-postgres-junit
+          path: backend/langgraph-postgres-junit.xml

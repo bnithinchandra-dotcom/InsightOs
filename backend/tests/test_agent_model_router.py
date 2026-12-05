@@ -3,7 +3,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from app.agent.config import AgentSettings
+from app.agent.config import AgentSettings, get_agent_settings
 from app.agent.contracts import (
     ModelRequest,
     ModelResponse,
@@ -147,9 +147,34 @@ class ModelRouterTests(unittest.TestCase):
                 task_category="routing",
             ),
         )
-        self.assertEqual(
+        self.assertAlmostEqual(
             self.provider.complete.call_args.args[0].timeout_seconds,
             20.0,
+            places=3,
+        )
+
+    def test_analytical_call_can_use_a_configured_900_second_timeout(self):
+        with patch.dict("os.environ", {
+            "INSIGHTOS_LLM_PROVIDER": "ollama",
+            "OLLAMA_MODEL": "qwen3:8b",
+            "INSIGHTOS_LLM_TIMEOUT_SECONDS": "900",
+        }):
+            settings = get_agent_settings()
+            router = AgentModelRouter(settings=settings, provider=self.provider)
+            router.complete(
+                "orchestrator",
+                ModelRequest(
+                    model="qwen3:8b",
+                    messages=(ProviderMessage(role="user", content="Analyze this data."),),
+                    tools=(),
+                    max_output_tokens=32,
+                    task_category="analytical",
+                ),
+            )
+        self.assertAlmostEqual(
+            self.provider.complete.call_args.args[0].timeout_seconds,
+            900,
+            places=3,
         )
 
     def test_workflow_budget_aggregates_actual_usage_and_reserves_final_capacity(self):
@@ -244,7 +269,7 @@ class ModelRouterTests(unittest.TestCase):
         self.provider.complete.side_effect = ProviderError(
             "provider_timeout",
             "Private provider detail must not be logged.",
-            retryable=True,
+            retryable=False,
         )
         telemetry = []
         router = AgentModelRouter(
@@ -452,8 +477,8 @@ class RegistryGateTests(unittest.TestCase):
     # keep_alive propagation to Ollama payload
     # ------------------------------------------------------------------
 
-    def test_keep_alive_propagated_to_ollama_payload(self):
-        """When ollama_keep_alive_seconds is set, keep_alive appears in POST body."""
+    def test_positive_keep_alive_setting_cannot_retain_an_inference_model(self):
+        """A stale positive setting cannot override immediate-unload policy."""
         ollama_settings = _settings_ollama(ollama_keep_alive_seconds=300)
         provider = OllamaProvider(ollama_settings)
         client = FakeHttpClient(FakeHttpResponse({
@@ -463,10 +488,10 @@ class RegistryGateTests(unittest.TestCase):
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
-        self.assertEqual(client.request[2]["keep_alive"], 300)
+        self.assertEqual(client.request[2]["keep_alive"], 0)
 
-    def test_keep_alive_absent_when_not_configured(self):
-        """When ollama_keep_alive_seconds is None, keep_alive is NOT in POST body."""
+    def test_keep_alive_defaults_to_immediate_unload(self):
+        """Unconfigured retention still sends keep_alive=0."""
         ollama_settings = _settings_ollama()  # ollama_keep_alive_seconds=None by default
         provider = OllamaProvider(ollama_settings)
         client = FakeHttpClient(FakeHttpResponse({
@@ -475,7 +500,7 @@ class RegistryGateTests(unittest.TestCase):
         }))
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
-        self.assertNotIn("keep_alive", client.request[2])
+        self.assertEqual(client.request[2]["keep_alive"], 0)
 
     def test_keep_alive_zero_is_included_in_payload(self):
         """keep_alive=0 is a valid value (unload immediately) and must appear in body."""
@@ -489,6 +514,65 @@ class RegistryGateTests(unittest.TestCase):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
         self.assertEqual(client.request[2]["keep_alive"], 0)
+
+    def test_router_retries_one_safe_transient_failure_and_reports_attempt_count(self):
+        provider = self._mock_provider()
+        success = provider.complete.return_value
+        provider.complete.side_effect = [
+            ProviderError("provider_unavailable", "unavailable", retryable=True),
+            success,
+        ]
+        telemetry = []
+        router = AgentModelRouter(
+            settings=_settings_ollama(),
+            provider=provider,
+            telemetry_callback=telemetry.append,
+        )
+        with patch("app.agent.model_router.time.sleep") as sleep:
+            result = router.complete("orchestrator", self._request())
+
+        self.assertEqual(result.response.message.content, "{}")
+        self.assertEqual(provider.complete.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(telemetry[-1].retries, 1)
+        self.assertEqual(telemetry[-1].retry_delay_duration_ms, 250.0)
+        self.assertIsNotNone(telemetry[-1].queue_wait_duration_ms)
+
+    def test_router_does_not_retry_an_ambiguous_inference_timeout(self):
+        provider = self._mock_provider()
+        provider.complete.side_effect = ProviderError(
+            "provider_timeout",
+            "timeout",
+            retryable=False,
+        )
+        telemetry = []
+        router = AgentModelRouter(
+            settings=_settings_ollama(),
+            provider=provider,
+            telemetry_callback=telemetry.append,
+        )
+        with self.assertRaises(ProviderError):
+            router.complete("orchestrator", self._request())
+
+        self.assertEqual(provider.complete.call_count, 1)
+        self.assertEqual(telemetry[-1].retries, 0)
+
+    def test_ollama_classifies_resource_exhaustion_without_retry(self):
+        provider = OllamaProvider(_settings_ollama())
+        client = FakeHttpClient(FakeHttpResponse(
+            {"error": "model load failed: not enough memory"},
+            status_code=500,
+        ))
+        with patch("app.agent.providers.httpx2.Client", return_value=client):
+            with self.assertRaises(ProviderError) as raised:
+                provider._request(
+                    "POST",
+                    "http://127.0.0.1:11434/api/chat",
+                    {},
+                    {},
+                )
+        self.assertEqual(raised.exception.code, "provider_resource_exhausted")
+        self.assertFalse(raised.exception.retryable)
 
 
 if __name__ == "__main__":

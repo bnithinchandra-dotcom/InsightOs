@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -23,6 +24,10 @@ from app.agent.contracts import (
 
 
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
+_RESOURCE_FAILURE_PATTERN = re.compile(
+    r"out of memory|memory allocation|failed to allocate|insufficient memory|not enough memory",
+    re.IGNORECASE,
+)
 
 
 class ModelProvider(Protocol):
@@ -232,6 +237,22 @@ class _HttpProvider:
                 "The selected model provider does not support the requested structured-output feature.",
             )
 
+    @staticmethod
+    def _error_response_text(response: Any) -> str:
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            remaining = 4096 - len(body)
+            if remaining <= 0:
+                break
+            body.extend(chunk[:remaining])
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, ValueError):
+            return body.decode("utf-8", errors="replace")
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            return parsed["error"]
+        return ""
+
     def _request(
         self,
         method: str,
@@ -276,6 +297,15 @@ class _HttpProvider:
                             "The configured Ollama model is unavailable.",
                         )
                     if response.status_code >= 500:
+                        error_text = self._error_response_text(response)
+                        if (
+                            self.settings.provider == "ollama"
+                            and _RESOURCE_FAILURE_PATTERN.search(error_text)
+                        ):
+                            raise ProviderError(
+                                "provider_resource_exhausted",
+                                "The configured model runtime lacks sufficient memory for this request.",
+                            )
                         if (
                             self.settings.provider == "ollama"
                             and url.endswith("/api/chat")
@@ -287,7 +317,7 @@ class _HttpProvider:
                         raise ProviderError(
                             "provider_unavailable",
                             "The configured model provider is unavailable.",
-                            retryable=True,
+                            retryable=method.upper() == "GET",
                         )
                     if not response.is_success:
                         raise ProviderError(
@@ -302,17 +332,29 @@ class _HttpProvider:
                                 "The configured model returned a response that exceeded the safe size limit.",
                             )
                         body.extend(chunk)
+        except (httpx2.ConnectTimeout, httpx2.PoolTimeout):
+            raise ProviderError(
+                "provider_unavailable",
+                "A connection to the configured model provider could not be established.",
+                retryable=True,
+            ) from None
+        except httpx2.ConnectError:
+            raise ProviderError(
+                "provider_unavailable",
+                "A connection to the configured model provider could not be established.",
+                retryable=True,
+            ) from None
         except httpx2.TimeoutException:
             raise ProviderError(
                 "provider_timeout",
                 "The configured model did not respond before the request timed out.",
-                retryable=True,
+                retryable=False,
             ) from None
         except httpx2.RequestError:
             raise ProviderError(
                 "provider_unavailable",
                 "The configured model provider is unavailable.",
-                retryable=True,
+                retryable=False,
             ) from None
         try:
             payload_result = json.loads(body)
@@ -377,22 +419,7 @@ class OllamaProvider(_HttpProvider):
                 "provider_not_configured",
                 "Configure OLLAMA_MODEL before using the local model provider.",
             )
-        payload = self._get(f"{self.settings.base_url}/api/tags", {})
-        models = payload.get("models")
-        if not isinstance(models, list):
-            raise ProviderError(
-                "provider_response_invalid",
-                "The configured model provider returned an invalid model list.",
-            )
-        model_info = next(
-            (
-                item
-                for item in models
-                if isinstance(item, dict)
-                and self.settings.model in {item.get("name"), item.get("model")}
-            ),
-            None,
-        )
+        model_info = self.installed_model_info().get(self.settings.model)
         if model_info is None:
             return ProviderHealth(status="unavailable")
         version_response = self._get(f"{self.settings.base_url}/api/version", {})
@@ -412,6 +439,26 @@ class OllamaProvider(_HttpProvider):
             capabilities=self.capabilities,
         )
 
+    def installed_model_info(self) -> dict[str, dict[str, Any]]:
+        payload = self._get(f"{self.settings.base_url}/api/tags", {})
+        models = payload.get("models")
+        if not isinstance(models, list):
+            raise ProviderError(
+                "provider_response_invalid",
+                "Ollama returned an invalid installed-model list.",
+            )
+        installed: dict[str, dict[str, Any]] = {}
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            for name in (item.get("name"), item.get("model")):
+                if isinstance(name, str) and name:
+                    installed.setdefault(name, item)
+        return installed
+
+    def installed_models(self) -> frozenset[str]:
+        return frozenset(self.installed_model_info())
+
     def loaded_models(self) -> frozenset[str]:
         payload = self._get(f"{self.settings.base_url}/api/ps", {})
         models = payload.get("models")
@@ -428,25 +475,6 @@ class OllamaProvider(_HttpProvider):
             if isinstance(name, str) and name
         }
         return frozenset(names)
-
-    def load_model(self, model: str) -> None:
-        if not isinstance(model, str) or not model.strip():
-            raise ProviderError(
-                "provider_configuration_invalid",
-                "A non-empty model identifier is required for activation.",
-            )
-        payload = self._post(
-            f"{self.settings.base_url}/api/generate",
-            {
-                "model": model,
-                "prompt": "",
-                "stream": False,
-                "keep_alive": -1,
-            },
-            {},
-            timeout_seconds=self.settings.timeout_seconds,
-        )
-        self._raise_lifecycle_error(payload, "activation")
 
     def unload_model(self, model: str) -> None:
         if not isinstance(model, str) or not model.strip():
@@ -504,14 +532,7 @@ class OllamaProvider(_HttpProvider):
         options = {"num_predict": request.max_output_tokens}
         if isinstance(num_ctx, int) and num_ctx > 0:
             options["num_ctx"] = num_ctx
-        # Pass keep_alive when configured; omit the key entirely when None
-        # so Ollama applies its own default TTL without our interference.
-        keep_alive_seconds = getattr(self.settings, "ollama_keep_alive_seconds", None)
-        keep_alive_option = (
-            {"keep_alive": keep_alive_seconds}
-            if isinstance(keep_alive_seconds, int) and keep_alive_seconds >= 0
-            else {}
-        )
+        keep_alive_option = {"keep_alive": 0}
         start = time.perf_counter()
         payload = self._post(
             f"{self.settings.base_url}/api/chat",
@@ -525,7 +546,15 @@ class OllamaProvider(_HttpProvider):
                 "options": options,
                 **thinking_option,
                 **keep_alive_option,
-                **({"format": "json"} if request.response_format == "json" else {}),
+                **(
+                    {
+                        "format": request.response_format
+                        if isinstance(request.response_format, dict)
+                        else "json"
+                    }
+                    if request.response_format is not None
+                    else {}
+                ),
             },
             {},
             timeout_seconds=request.timeout_seconds,
@@ -691,6 +720,11 @@ class OpenAICompatibleProvider(_HttpProvider):
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         self._validate_request_capabilities(request)
+        if isinstance(request.response_format, dict):
+            raise ProviderError(
+                "provider_capability_unverified",
+                "The configured OpenAI-compatible provider has not been verified for JSON Schema constrained output; use JSON-only mode instead.",
+            )
         if (
             not isinstance(request.model, str)
             or not request.model.strip()

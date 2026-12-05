@@ -1,0 +1,250 @@
+.sales-dashboard {
+  --chart-blue: var(--dashboard-chart-color, #2563eb);
+  max-width: 1440px;
+  margin-inline: auto;
+  padding: clamp(14px, 3vw, 32px);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+}
+
+.sales-dashboard-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 8px 24px;
+  padding-bottom: 20px;
+}
+
+.sales-dashboard-heading h2 {
+  margin: 0 0 4px;
+  font: 650 clamp(1.45rem, 3vw, 2rem) / 1.2 var(--font-heading);
+  overflow-wrap: anywhere;
+}
+
+.sales-dashboard-heading p,
+.sales-chart > p,
+.sales-source-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.sales-kpis,
+.sales-charts {
+  display: grid;
+  gap: 14px;
+}
+
+.sales-kpis {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0 0 18px;
+}
+
+.sales-charts {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.sales-kpi,
+.sales-chart {
+  min-width: 0;
+  padding: clamp(12px, 2vw, 20px);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+}
+
+.sales-kpi {
+  border-top: 3px solid var(--accent-primary);
+  background: var(--dashboard-card-bg, #fbfcfe);
+}
+
+.sales-kpi dt {
+  color: var(--text-secondary);
+  font-size: 0.83rem;
+  font-weight: 600;
+}
+
+.sales-kpi dd {
+  margin: 6px 0 0;
+  font: 650 clamp(1.15rem, 2.5vw, 2rem) / 1.2 var(--font-heading);
+  font-variant-numeric: tabular-nums;
+}
+
+.sales-kpi dd.sales-kpi-definition {
+  color: var(--text-secondary);
+  font: 400 0.75rem/1.4 Inter, system-ui, sans-serif;
+}
+
+.sales-chart h3 {
+  margin: 0 0 4px;
+  font-size: 1rem;
+}
+
+.sales-chart > p {
+  margin-bottom: 12px;
+}
+
+.sales-plot {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.sales-plot text {
+  fill: var(--text-secondary);
+  font-size: 12px;
+}
+
+.sales-gridline {
+  stroke: var(--border-subtle);
+}
+
+.sales-trend-line {
+  fill: none;
+  stroke: var(--chart-blue);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2.5;
+}
+
+.sales-point {
+  fill: var(--chart-blue);
+}
+
+.sales-point-partial {
+  fill: var(--bg-primary);
+  stroke: var(--chart-blue);
+  stroke-width: 2.5;
+}
+
+.sales-region-list,
+.sales-category-legend,
+.sales-chart-data ul {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.83rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sales-region-list {
+  padding-block: 10px;
+}
+
+.sales-region-list li,
+.sales-category-legend li,
+.sales-chart-data li {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+}
+
+.sales-region-list li {
+  grid-template-columns: 4rem 1fr 5rem;
+}
+
+.sales-region-list strong {
+  text-align: right;
+}
+
+.sales-bar-track {
+  height: 12px;
+  border-radius: 5px;
+  background: var(--dashboard-track-bg, #eaf1fc);
+}
+
+.sales-bar-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--chart-blue);
+}
+
+.sales-category-layout {
+  display: grid;
+  grid-template-columns: minmax(70px, 0.8fr) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(12px, 2vw, 24px);
+}
+
+.sales-donut {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  max-width: 160px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+
+.sales-donut::after {
+  width: 65%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--bg-primary);
+  content: '';
+}
+
+.sales-category-legend li {
+  grid-template-columns: 10px 1fr auto;
+  gap: 7px;
+}
+
+.sales-category-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.sales-category-legend small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+}
+
+.sales-chart-data {
+  margin-top: 8px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+.sales-chart-data summary {
+  width: fit-content;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.sales-chart-data ul {
+  gap: 0;
+  margin-top: 8px;
+}
+
+.sales-chart-data li {
+  grid-template-columns: 1fr auto;
+  padding-block: 5px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sales-source-note {
+  margin-top: 16px;
+}
+
+@media (max-width: 1040px) {
+  .sales-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 800px) {
+  .sales-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 440px) {
+  .sales-category-layout {
+    grid-template-columns: minmax(60px, 0.6fr) minmax(138px, 1fr);
+  }
+}

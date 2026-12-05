@@ -7,12 +7,16 @@ vi.mock('./ConversationWorkspace', async () => {
   const React = await import('react')
   let mountCount = 0
   return {
-    default: function ConversationWorkspaceMock({ selectedConversationId, historyOpenInitially, active }) {
+    default: function ConversationWorkspaceMock({
+      selectedConversationId,
+      newConversationRequest,
+      active,
+    }) {
       const [mountId] = React.useState(() => ++mountCount)
       return (
         <div data-testid="page-assistant" data-instance={mountId} data-active={active}>
+          <span data-testid="new-conversation-request">{newConversationRequest}</span>
           Assistant {selectedConversationId}
-          {historyOpenInitially && <span data-testid="conversation-history-open">History</span>}
         </div>
       )
     },
@@ -25,7 +29,11 @@ vi.mock('./Dashboards', () => ({ default: () => <div data-testid="page-dashboard
 vi.mock('./Overview', () => ({ default: () => <div data-testid="page-overview">Overview</div> }))
 vi.mock('./SchemaArchitect', () => ({ default: () => <div data-testid="page-schema">Schema Architect</div> }))
 vi.mock('./WorkspacePages', () => ({
-  HistoryPage: () => <div data-testid="page-history">History</div>,
+  HistoryPage: ({ onSelectConversation }) => (
+    <div data-testid="page-history">
+      <button type="button" onClick={() => onSelectConversation?.(8)}>Previous conversation</button>
+    </div>
+  ),
   ModelsAgentsPage: () => <div data-testid="page-models">Models</div>,
 }))
 
@@ -110,11 +118,47 @@ describe('application shell', () => {
     expect(screen.getByTestId('page-assistant').getAttribute('data-instance')).toBe(instance)
   })
 
-  it('opens legacy history inside the assistant workspace', () => {
+  it('keeps the history toggle available on the legacy route', () => {
     window.location.hash = '#history'
     render(<App />)
     expect(screen.getByTestId('page-assistant')).toBeTruthy()
-    expect(screen.getByTestId('conversation-history-open')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'History' })).toBeTruthy()
+  })
+
+  it('opens and closes history in the sidebar without navigating the page', () => {
+    render(<App />)
+    const historyToggle = screen.getByRole('button', { name: 'History' })
+    const originalHash = window.location.hash
+
+    expect(historyToggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(historyToggle)
+    expect(historyToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByTestId('page-history')).toBeTruthy()
+    expect(window.location.hash).toBe(originalHash)
+
+    fireEvent.click(historyToggle)
+    expect(historyToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByTestId('page-history')).toBeNull()
+    expect(window.location.hash).toBe(originalHash)
+  })
+
+  it('selects a conversation from the sidebar history', async () => {
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'History' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Previous conversation' }))
+
+    await waitFor(() => expect(window.location.hash).toBe('#chat'))
+    expect(screen.getByTestId('page-assistant').textContent).toContain('Assistant 8')
+    expect(screen.queryByTestId('page-history')).toBeNull()
+  })
+
+  it('starts a new conversation from the sidebar and returns to chat', async () => {
+    window.location.hash = '#datasets'
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+
+    await waitFor(() => expect(window.location.hash).toBe('#chat'))
+    expect(screen.getByTestId('new-conversation-request').textContent).toBe('1')
   })
 
   it('collapses and expands the desktop navigation', () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import ConversationWorkspace from './ConversationWorkspace'
 
 const conversation = {
@@ -111,24 +111,197 @@ describe('conversation workspace', () => {
     })
   })
 
-  afterEach(() => cleanup())
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+  })
+
+  it('shows long-wait progress without rendering partial responses', async () => {
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    let releaseResponse
+    globalThis.fetch.mockImplementation((input, options = {}) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === `/api/v1/chat/conversations/${conversation.id}/messages`) {
+        return new Promise((resolve) => {
+          releaseResponse = () => resolve(defaultFetch(input, options))
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    render(<ConversationWorkspace />)
+    const input = await screen.findByLabelText('Your message')
+    vi.useFakeTimers()
+    fireEvent.change(input, { target: { value: 'Explain what data means.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText('Waiting for a complete, validated response…')).toBeTruthy()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000)
+    })
+    expect(screen.getByText(
+      'Still working — the complete response will appear after validation.',
+    )).toBeTruthy()
+    expect(screen.queryByText('The stored profile is ready.')).toBeNull()
+
+    await act(async () => {
+      releaseResponse()
+      await Promise.resolve()
+    })
+  })
+
+  it('uploads a source from the plus menu and opens Visualization for verified EDA', async () => {
+    const scope = { ...conversation, project_id: 31, dataset_id: 42 }
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    const steps = []
+    globalThis.fetch.mockImplementation((input, options = {}) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === '/api/v1/projects') {
+        return jsonResponse([{ id: 31, name: 'Chat uploads' }])
+      }
+      if (pathname === '/api/v1/projects/31/datasets') {
+        if (options.method === 'POST') steps.push('dataset')
+        const dataset = { id: 42, name: 'sample-sales.json' }
+        return jsonResponse(options.method === 'POST' ? dataset : [dataset])
+      }
+      if (pathname === '/api/v1/datasets/42/files') {
+        if (options.method === 'POST') {
+          steps.push('upload')
+          expect(options.body.get('file').name).toBe('sample-sales.json')
+          return jsonResponse({ file: { id: 7, status: 'Ready' } })
+        }
+        return jsonResponse([])
+      }
+      if (pathname === '/api/v1/datasets/42/files/7/normalize') {
+        steps.push('normalize')
+        return jsonResponse({ status: 'Ready' })
+      }
+      if (pathname === '/api/v1/chat/conversations' && options.method === 'POST') {
+        steps.push('conversation')
+        expect(JSON.parse(options.body)).toEqual({ project_id: 31, dataset_id: 42 })
+        return jsonResponse(scope, 201)
+      }
+      if (pathname === '/api/v1/chat/conversations/12/messages') {
+        steps.push('prompt')
+        return jsonResponse({
+          conversation: scope,
+          user_message: { id: 21, role: 'user', content: 'Run univariate EDA on amount' },
+          assistant_message: {
+            id: 22, role: 'assistant', content: 'EDA completed.',
+            metadata: {
+              execution_status: 'completed',
+              structured_results: [{
+                tool: 'run_eda_analysis', status: 'succeeded', summary: 'EDA completed.',
+                data: { result: { status: 'completed', rows_analyzed: 4, columns: [{
+                  name: 'amount',
+                  statistics: { minimum: 10, maximum: 40, mean: 25, histogram: { edges: [10, 25, 40], counts: [2, 2] } },
+                }] } },
+              }],
+            },
+          },
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    render(<ConversationWorkspace />)
+    expect(screen.queryByLabelText('Data sources')).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: 'Add data' }))
+    const sources = within(screen.getByLabelText('Data sources'))
+    expect(sources.getByText('SQL Server').closest('[aria-disabled="true"]')).toBeTruthy()
+    fireEvent.click(sources.getByRole('button', { name: /Sample data/ }))
+    expect(screen.getByText('Ready to upload when you send')).toBeTruthy()
+    expect(steps).toEqual([])
+    fireEvent.change(screen.getByLabelText('Your message'), { target: { value: 'Run univariate EDA on amount' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    const canvas = within(await screen.findByLabelText('Visualization Canvas'))
+    expect(canvas.getByText('amount · Mean')).toBeTruthy()
+    expect(canvas.getByRole('img', { name: 'amount distribution' })).toBeTruthy()
+    expect(steps).toEqual(['dataset', 'upload', 'normalize', 'conversation', 'prompt'])
+    fireEvent.click(canvas.getByRole('button', { name: 'Conversation' }))
+    expect(screen.queryByLabelText('Visualization Canvas')).toBeNull()
+  })
+
+  it('shows configured and executed model roles for a saved workflow', async () => {
+    const models = {
+      orchestrator: 'qwen3:8b',
+      data_intelligence: 'qwen3:4b-instruct',
+      analytics_modelling: 'qwen3:4b-instruct',
+      insights_visualization: 'qwen3:0.6b',
+    }
+    const modelStatuses = Object.fromEntries(
+      Object.entries(models).map(([role, model]) => [role, {
+        model,
+        validation_status: role === 'orchestrator' ? 'validated' : 'candidate',
+        availability: 'installed',
+        resident: false,
+      }]),
+    )
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    globalThis.fetch.mockImplementation((input, options) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === '/api/v1/chat/provider-status') {
+        return jsonResponse({
+          provider: 'ollama',
+          status: 'healthy',
+          configured_models: models,
+          model_statuses: modelStatuses,
+        })
+      }
+      if (pathname === `/api/v1/chat/conversations/${conversation.id}`) {
+        return jsonResponse({
+          ...conversation,
+          total_messages: 1,
+          messages: [{
+            id: 23,
+            role: 'assistant',
+            content: 'EDA completed. Mean 25.',
+            metadata: {
+              structured_results: [{
+                tool: 'orchestration_trace',
+                summary: 'The workflow completed.',
+                data: {
+                  models,
+                  stages: ['planning', 'data_understanding', 'analytics', 'presentation']
+                    .map((phase) => ({ phase, status: 'completed' })),
+                },
+              }],
+            },
+          }],
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    render(<ConversationWorkspace selectedConversationId={conversation.id} />)
+
+    const configuration = within(await screen.findByLabelText('Configured model roles'))
+    expect(configuration.getByText('qwen3:8b')).toBeTruthy()
+    expect(configuration.getAllByText('qwen3:4b-instruct')).toHaveLength(2)
+    expect(configuration.getAllByText('candidate · validation pending')).toHaveLength(3)
+    const workflow = within(await screen.findByLabelText('Workflow model roles'))
+    expect(workflow.getByText('qwen3:0.6b')).toBeTruthy()
+    expect(workflow.getAllByText('completed')).toHaveLength(4)
+    expect(screen.getByText('EDA completed. Mean 25.')).toBeTruthy()
+  })
 
   it('creates a conversation, sends a message, and displays the persisted result', async () => {
-    render(<ConversationWorkspace />)
+    const onHistoryChanged = vi.fn()
+    render(<ConversationWorkspace onHistoryChanged={onHistoryChanged} />)
     expect(await screen.findByText('Provider is not configured.')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
-    expect(await screen.findByRole('heading', { name: "Your business has a story. Let's uncover it." })).toBeTruthy()
-
-    fireEvent.change(document.querySelector('input[type="file"]'), {
-      target: { files: [new File(['a,b'], 'sales.csv', { type: 'text/csv' })] },
-    })
-    expect(screen.getByText(/selected on this device only/)).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: "What can I help you with?" })).toBeTruthy()
 
     const input = screen.getByLabelText('Your message')
     fireEvent.change(input, { target: { value: 'Show my profile' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     expect(await screen.findByText('The stored profile is ready.')).toBeTruthy()
+    expect(onHistoryChanged).toHaveBeenCalledOnce()
     expect(screen.queryByLabelText('Visualization Canvas')).toBeNull()
     expect(screen.getByText('Reviewing a data profile')).toBeTruthy()
     const sentRequest = globalThis.fetch.mock.calls.find(([url]) => (
@@ -148,6 +321,64 @@ describe('conversation workspace', () => {
       === `/api/v1/chat/conversations/${conversation.id}`
     ))
     expect(request).toBeTruthy()
+  })
+
+  it('labels prepared, blocked, and repaired orchestrator outcomes clearly', async () => {
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    globalThis.fetch.mockImplementation(async (input, options = {}) => {
+      const url = new URL(String(input), window.location.origin)
+      if (
+        url.pathname === `/api/v1/chat/conversations/${conversation.id}`
+        && options.method !== 'POST'
+      ) {
+        return jsonResponse({
+          ...conversation,
+          total_messages: 1,
+          limit: 25,
+          offset: 0,
+          messages: [{
+            id: 23,
+            sequence: 2,
+            role: 'assistant',
+            content: 'The handoff was not dispatched.',
+            metadata: {
+              execution_status: 'partial',
+              tool_activities: [],
+              structured_results: [
+                {
+                  tool: 'specialist_handoff',
+                  status: 'proposed',
+                  summary: 'A runtime-owned specialist input contract was prepared.',
+                  data: { execution_status: 'not_dispatched' },
+                },
+                {
+                  tool: 'specialist_handoff',
+                  status: 'blocked',
+                  summary: 'No verified profile was available.',
+                  data: { reason: 'Missing trusted profile state.' },
+                },
+                {
+                  tool: 'orchestrator_contract_repair',
+                  status: 'succeeded',
+                  summary: 'The response was repaired before dispatch.',
+                  data: { repair_attempts: 1 },
+                },
+              ],
+              warnings: [],
+            },
+            created_at: '2026-10-19T10:01:01',
+          }],
+        })
+      }
+      return defaultFetch(input, options)
+    })
+
+    render(<ConversationWorkspace selectedConversationId={conversation.id} />)
+
+    expect(await screen.findByText('The handoff was not dispatched.')).toBeTruthy()
+    expect(screen.getByText('Specialist handoff prepared — not dispatched')).toBeTruthy()
+    expect(screen.getByText('Specialist handoff blocked')).toBeTruthy()
+    expect(screen.getByText('Orchestrator response repaired before dispatch')).toBeTruthy()
   })
 
   it('creates a dashboard and saves a completed Assistant report by reference', async () => {
@@ -247,8 +478,7 @@ describe('conversation workspace', () => {
     })
 
     render(<ConversationWorkspace />)
-    fireEvent.click(await screen.findByRole('button', { name: 'New conversation' }))
-    await screen.findByRole('heading', { name: "Your business has a story. Let's uncover it." })
+    await screen.findByRole('heading', { name: "What can I help you with?" })
     const input = screen.getByLabelText('Your message')
     fireEvent.change(input, { target: { value: 'Save the report' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
@@ -615,8 +845,7 @@ describe('conversation workspace', () => {
 
   it('preserves the draft and reports an API error', async () => {
     render(<ConversationWorkspace />)
-    fireEvent.click(await screen.findByRole('button', { name: 'New conversation' }))
-    await screen.findByRole('heading', { name: "Your business has a story. Let's uncover it." })
+    await screen.findByRole('heading', { name: "What can I help you with?" })
     globalThis.fetch.mockImplementation(async (input, options = {}) => {
       const url = new URL(String(input), window.location.origin)
       if (url.pathname === `/api/v1/chat/conversations/${conversation.id}/messages`) {
@@ -703,8 +932,7 @@ describe('conversation workspace', () => {
     })
 
     render(<ConversationWorkspace />)
-    fireEvent.click(await screen.findByRole('button', { name: 'New conversation' }))
-    await screen.findByRole('heading', { name: "Your business has a story. Let's uncover it." })
+    await screen.findByRole('heading', { name: "What can I help you with?" })
 
     const input = screen.getByLabelText('Your message')
     fireEvent.change(input, { target: { value: '10+10' } })
@@ -749,13 +977,16 @@ describe('conversation workspace', () => {
     })
 
     render(<ConversationWorkspace />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add data' }))
+    fireEvent.click(screen.getByRole('button', { name: /Existing dataset/ }))
     fireEvent.change(await screen.findByLabelText(/Project context/), {
       target: { value: '31' },
     })
     fireEvent.change(await screen.findByLabelText(/Dataset context/), {
       target: { value: '42' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+    expect(screen.getByRole('button', { name: 'What patterns or outliers stand out?' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'What is data, in simple terms?' })).toBeNull()
     fireEvent.change(screen.getByLabelText('Your message'), {
       target: { value: 'Summarize this dataset' },
     })
@@ -809,7 +1040,7 @@ it('displays human-readable error when analytics capabilities return 404', async
     expect(screen.getByRole('alert').textContent).toContain('No workspace profile found')
   })
 
-  it('renders example goal chips in initial state and fills draft on click', async () => {
+  it('shows general example questions before data is attached and fills the draft on click', async () => {
     globalThis.fetch.mockImplementation(async (input) => {
       const url = new URL(String(input), window.location.origin)
       if (url.pathname === '/api/v1/chat/conversations') return jsonResponse([])
@@ -824,18 +1055,19 @@ it('displays human-readable error when analytics capabilities return 404', async
     })
 
     render(<ConversationWorkspace />)
-    expect(await screen.findByRole('heading', { name: "Your business has a story. Let's uncover it." })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: "What can I help you with?" })).toBeTruthy()
     expect(screen.queryByLabelText('Saved conversations')).toBeNull()
     expect(globalThis.fetch.mock.calls.some(([input, options]) => (
       new URL(String(input), window.location.origin).pathname === '/api/v1/chat/conversations'
       && options?.method !== 'POST'
     ))).toBe(false)
-    const chip = screen.getByRole('button', { name: 'Which products generate the most revenue?' })
+    expect(screen.queryByRole('button', { name: 'Which products generate the most revenue?' })).toBeNull()
+    const chip = screen.getByRole('button', { name: 'What is data, in simple terms?' })
     expect(chip).toBeTruthy()
     fireEvent.click(chip)
 
     const textarea = screen.getByLabelText('Your message')
-    expect(textarea.value).toBe('Which products generate the most revenue?')
+    expect(textarea.value).toBe('What is data, in simple terms?')
   })
 
   it('switches to visualization mode only when the persisted assistant result contains a chart', async () => {
@@ -908,10 +1140,14 @@ it('displays human-readable error when analytics capabilities return 404', async
     expect(screen.getAllByRole('heading', { name: 'Monthly revenue' }).length).toBeGreaterThan(0)
   })
 
-  it('opens conversation history inside the assistant workspace', async () => {
-    render(<ConversationWorkspace />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Conversation history' }))
-    expect(await screen.findByRole('dialog', { name: 'Conversation history' })).toBeTruthy()
-    expect(screen.getByText('Your conversations will appear here.')).toBeTruthy()
+  it('starts a fresh conversation when requested from the application sidebar', async () => {
+    const workspace = render(
+      <ConversationWorkspace selectedConversationId={conversation.id} newConversationRequest={0} />,
+    )
+    expect(await screen.findByRole('heading', { name: 'Summarize data' })).toBeTruthy()
+
+    workspace.rerender(<ConversationWorkspace newConversationRequest={1} />)
+
+    expect(await screen.findByRole('heading', { name: 'What can I help you with?' })).toBeTruthy()
   })
 })

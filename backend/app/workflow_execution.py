@@ -24,6 +24,7 @@ MAX_TASK_RETRIES = 3
 MAX_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_RESULT_BYTES = 32 * 1024
 MAX_PLAN_BYTES = 128 * 1024
+MAX_ANALYTICS_SPECIALIST_INPUT_BYTES = 48 * 1024
 _TASK_STATUSES = {
     "pending",
     "running",
@@ -43,10 +44,17 @@ class WorkflowPlanError(ValueError):
 
 
 class WorkflowTaskExecutionError(RuntimeError):
-    def __init__(self, code: str, summary: str):
+    def __init__(
+        self,
+        code: str,
+        summary: str,
+        *,
+        retryable: bool | None = None,
+    ):
         super().__init__(summary)
         self.code = code
         self.summary = summary
+        self.retryable = retryable
 
 
 def _utcnow() -> datetime:
@@ -136,11 +144,18 @@ def validate_task_plan(plan: list[dict[str, Any]]) -> list[str]:
             raise WorkflowPlanError(f"Task {key!r} has an invalid source fingerprint.")
         for field in ("input_references", "output_references"):
             references = item.get(field, [])
+            references_limit = 8192
+            if (
+                field == "input_references"
+                and agent == "analytics_modelling"
+                and operation == "specialist_analytics_modelling"
+            ):
+                references_limit += MAX_ANALYTICS_SPECIALIST_INPUT_BYTES
             try:
                 references_size = _json_size(references)
             except (TypeError, ValueError, UnicodeError, OverflowError):
-                references_size = 8193
-            if not isinstance(references, list) or len(references) > 32 or references_size > 8192:
+                references_size = references_limit + 1
+            if not isinstance(references, list) or len(references) > 32 or references_size > references_limit:
                 raise WorkflowPlanError(f"Task {key!r} has invalid evidence references.")
         summary = item.get("summary")
         if summary is not None and (
@@ -564,6 +579,12 @@ def recover_persisted_workflow(
             if not task.idempotent or task.task_type not in handlers:
                 report["not_replayed"].append(task.task_key)
                 continue
+            if (
+                not isinstance(task.result_summary, dict)
+                or task.result_summary.get("retryable") is not True
+            ):
+                report["not_replayed"].append(task.task_key)
+                continue
             if task.retry_count >= task.max_retries:
                 report["not_replayed"].append(task.task_key)
                 continue
@@ -727,6 +748,7 @@ def run_persisted_workflow(
                 if (
                     task.idempotent
                     and not task.task_type.startswith("specialist_")
+                    and getattr(error, "retryable", True) is True
                     and task.retry_count < task.max_retries
                 ):
                     task.retry_count += 1
@@ -745,12 +767,18 @@ def run_persisted_workflow(
                     and 1 <= len(code) <= 64
                     else "task_execution_failed"
                 )
-                if isinstance(summary, str) and summary:
-                    task.result_summary = {
-                        "status": "failed",
-                        "summary": summary[:1000],
-                        "error_code": task.error_code,
-                    }
+                task.result_summary = {
+                    "status": "failed",
+                    "summary": (
+                        summary[:1000]
+                        if isinstance(summary, str) and summary
+                        else "The workflow task failed."
+                    ),
+                    "error_code": task.error_code,
+                }
+                retryable = getattr(error, "retryable", True)
+                if isinstance(retryable, bool):
+                    task.result_summary["retryable"] = retryable
                 task.completed_at = _utcnow()
                 session.flush()
                 break

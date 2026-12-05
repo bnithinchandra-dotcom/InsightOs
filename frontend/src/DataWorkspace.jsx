@@ -39,6 +39,14 @@ function statusLabel(status) {
   return status.replace(/([a-z])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
 }
 
+function libraryFileStatus(file) {
+  if (file.status !== 'Ready') return statusLabel(file.status)
+  if (file.normalization_status === 'Ready') return 'Ready for analysis'
+  if (file.normalization_status === 'Failed') return 'Preparation failed'
+  if (file.normalization_status === 'Processing') return 'Preparing'
+  return 'Uploaded'
+}
+
 function DataWorkspace({ page }) {
   const [profile, setProfile] = useState(null)
   const [profileConfigured, setProfileConfigured] = useState(false)
@@ -73,6 +81,7 @@ function DataWorkspace({ page }) {
   const [forecastDashboardId, setForecastDashboardId] = useState(CREATE_FORECAST_DASHBOARD)
   const [newForecastDashboardTitle, setNewForecastDashboardTitle] = useState('')
   const [loading, setLoading] = useState(true)
+  const [showTools, setShowTools] = useState(false)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -163,7 +172,7 @@ function DataWorkspace({ page }) {
   }, [datasetId])
 
   useEffect(() => {
-    if (!datasetId || loadedFilesDatasetId !== datasetId) return undefined
+    if (!showTools || !datasetId || loadedFilesDatasetId !== datasetId) return undefined
     const controller = new AbortController()
     const readyFiles = files.filter(
       (file) => file.status === 'Ready' && file.normalization_status === 'Ready',
@@ -193,7 +202,7 @@ function DataWorkspace({ page }) {
       }
     }))
     return () => controller.abort()
-  }, [datasetId, files, loadedFilesDatasetId])
+  }, [datasetId, files, loadedFilesDatasetId, showTools])
 
   async function refreshDatasetFiles(targetDatasetId, action) {
     try {
@@ -725,6 +734,69 @@ function DataWorkspace({ page }) {
     return <section className="panel data-workspace"><p role="status">Loading workspace data…</p></section>
   }
 
+  if (page === 'datasets' && !showTools) {
+    return (
+      <section className="panel data-panel">
+        <div className="data-panel-heading">
+          <div>
+            <h2>Dataset library</h2>
+            <p className="muted">Attach a file in chat to ask questions, clean it, or download the results.</p>
+          </div>
+          <a className="button button-primary" href="#chat">Open chat</a>
+        </div>
+        {(error || profileMessage) && <p className="data-alert data-alert-error" role="alert">{error || profileMessage}</p>}
+        {!profileConfigured && <a className="text-link" href="#projects">Set up the local workspace</a>}
+        {projects.length > 0 && (
+          <label className="data-field">
+            Project
+            <select value={projectId} onChange={(event) => {
+              setError('')
+              selectedDatasetId.current = ''
+              setDatasets([])
+              setDatasetId('')
+              setFiles([])
+              setFilesError('')
+              setProjectId(event.target.value)
+            }}>
+              {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+            </select>
+          </label>
+        )}
+        {datasets.length > 0 && (
+          <label className="data-field">
+            Dataset
+            <select value={datasetId} onChange={(event) => {
+              setError('')
+              selectedDatasetId.current = event.target.value
+              setFiles([])
+              setFilesError('')
+              setDatasetId(event.target.value)
+            }}>
+              {datasets.map((dataset) => <option key={dataset.id} value={dataset.id}>{dataset.name}</option>)}
+            </select>
+          </label>
+        )}
+        {filesLoading && <p className="muted" role="status">Loading files…</p>}
+        {!filesLoading && !filesError && files.length === 0 && <p className="muted">No files to show.</p>}
+        <ul className="data-list">
+          {files.map((file) => (
+            <li key={file.id}>
+              <strong>{file.filename}</strong>
+              <span>
+                {file.detected_format?.toUpperCase() ?? 'Format pending'}
+                {Number.isInteger(file.parsing_result?.row_count) && ` · ${file.parsing_result.row_count.toLocaleString()} rows`}
+                {' · '}{libraryFileStatus(file)}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <button className="button button-secondary" type="button" onClick={() => setShowTools(true)}>
+          Advanced dataset tools
+        </button>
+      </section>
+    )
+  }
+
   const journey = deriveJourney({
     hasProject: projects.length > 0,
     files,
@@ -789,6 +861,11 @@ function DataWorkspace({ page }) {
         </p>
       )}
 
+      {page === 'datasets' && (
+        <button className="button button-secondary" type="button" onClick={() => setShowTools(false)}>
+          Back to dataset library
+        </button>
+      )}
       {page === 'datasets' && profileConfigured && <DataJourney journey={journey} />}
 
       {page === 'projects' ? (

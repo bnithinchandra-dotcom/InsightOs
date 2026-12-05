@@ -98,6 +98,22 @@ not authentication or complete tenant isolation. In particular, analysis,
 preprocessing, and dataset-deletion routes do not all apply the same ownership
 guard.
 
+### Larger Parquet datasets
+
+Uploads are bounded independently by `MAX_DATASET_SIZE_MB` and `MAX_DATASET_ROWS`.
+The default row allowance is one million. Set `MAX_DATASET_ROWS=2000000` in
+the backend environment to allow a two-million-row dataset.
+Above one million rows, Parquet files made entirely of integers up to 32 bits
+use batch profiling. Row count, null count, minimum, maximum, and mean remain
+available. Profile medians, distinct counts, and duplicate-row counts are marked
+unavailable on this path.
+
+Exact univariate EDA for a single integer or floating-point column supports up to
+five million rows, subject to upload, artifact, and scan-size limits. It computes
+percentiles and histogram counts on the full selected column using a bounded
+binary64 array. Multicolumn EDA and anomaly detection retain their separate
+limits.
+
 ## Evidence-backed reports and dashboards
 
 `POST /api/v1/analytics/forecasts/monthly` trains a bounded CPU linear-trend

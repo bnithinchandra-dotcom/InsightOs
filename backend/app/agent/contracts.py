@@ -39,7 +39,7 @@ class ModelRequest:
     messages: tuple[ProviderMessage, ...]
     tools: tuple[dict[str, Any], ...]
     max_output_tokens: int
-    response_format: Literal["json"] | None = None
+    response_format: Literal["json"] | dict[str, Any] | None = None
     task_category: str | None = None
     workflow_id: str | None = None
     timeout_seconds: float | None = None
@@ -73,6 +73,9 @@ class RequestTelemetry:
     output_tokens: int | None = None
     thinking_tokens: int | None = None
     model_load_duration_ms: float | None = None
+    queue_wait_duration_ms: float | None = None
+    retry_delay_duration_ms: float | None = None
+    time_to_first_token_ms: float | None = None
     prompt_eval_duration_ms: float | None = None
     generation_duration_ms: float | None = None
     request_duration_ms: float | None = None
@@ -104,6 +107,9 @@ class RequestTelemetry:
             "output_tokens": self.output_tokens,
             "thinking_tokens": self.thinking_tokens,
             "model_load_duration_ms": self.model_load_duration_ms,
+            "queue_wait_duration_ms": self.queue_wait_duration_ms,
+            "retry_delay_duration_ms": self.retry_delay_duration_ms,
+            "time_to_first_token_ms": self.time_to_first_token_ms,
             "prompt_eval_duration_ms": self.prompt_eval_duration_ms,
             "generation_duration_ms": self.generation_duration_ms,
             "request_duration_ms": self.request_duration_ms,
@@ -196,6 +202,12 @@ class ToolResult:
     references: tuple[dict[str, Any], ...] = ()
     limitations: tuple[str, ...] = ()
     error_code: str | None = None
+    retryable: bool | None = None
+    scheduler_attempts: int | None = None
+    scheduler_max_retries: int | None = None
+    scheduler_task_id: str | None = None
+    scheduler_workflow_id: str | None = None
+    retry_identity: str | None = None
 
 
 @dataclass(frozen=True)

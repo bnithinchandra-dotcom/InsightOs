@@ -463,6 +463,25 @@ def _read_json_tables(path: Path, parsed: dict):
     )
 
 
+def _compact_integer_batch(batch: pa.RecordBatch) -> bool:
+    return (
+        batch.num_rows * batch.num_columns <= 250_000
+        and all(pa.types.is_integer(field.type) and field.type.bit_width <= 32 for field in batch.schema)
+    )
+
+
+def _parquet_batch_rows(batch: pa.RecordBatch):
+    columns = batch.columns
+    if _compact_integer_batch(batch):
+        # Fixed-width integers keep this batch conversion bounded while
+        # avoiding Python-to-Arrow scalar calls for every cell.
+        for row in zip(*(column.to_pylist() for column in columns), strict=True):
+            yield list(row)
+    else:
+        for index in range(batch.num_rows):
+            yield [column[index].as_py() for column in columns]
+
+
 def _read_parquet_tables(path: Path, parsed: dict):
     parquet_file = pq.ParquetFile(path)
     columns = parsed["columns"]
@@ -470,11 +489,7 @@ def _read_parquet_tables(path: Path, parsed: dict):
     def rows():
         try:
             for batch in parquet_file.iter_batches(batch_size=8192):
-                for index in range(batch.num_rows):
-                    yield [
-                        batch.column(column_index)[index].as_py()
-                        for column_index in range(batch.num_columns)
-                    ]
+                yield from _parquet_batch_rows(batch)
         finally:
             parquet_file.close()
 
@@ -768,6 +783,25 @@ def _row_digest_update(digest, values: Sequence) -> None:
     digest.update(b"\n")
 
 
+def _observe_normalized_batch(batch, digest, null_counts, empty_counts) -> None:
+    if batch.num_rows and _compact_integer_batch(batch):
+        # Integer and null rows have the same canonical encoding as the
+        # per-row verifier. Batch encoding avoids millions of JSON calls.
+        encoded = json.dumps(list(_parquet_batch_rows(batch)), separators=(",", ":"))
+        digest.update(encoded[1:-1].replace("],[", "]\n[").encode("ascii"))
+        digest.update(b"\n")
+        for index, column in enumerate(batch.columns):
+            null_counts[index] += column.null_count
+        return
+    for row in _parquet_batch_rows(batch):
+        _row_digest_update(digest, row)
+        for index, value in enumerate(row):
+            if value is None:
+                null_counts[index] += 1
+            elif value == "":
+                empty_counts[index] += 1
+
+
 def _validate_parquet(
     path: Path,
     expected_schema: pa.Schema,
@@ -799,17 +833,7 @@ def _validate_parquet(
         digest = hashlib.sha256()
         for batch in parquet_file.iter_batches(batch_size=DEFAULT_BATCH_SIZE):
             rows += batch.num_rows
-            for row_index in range(batch.num_rows):
-                values = [
-                    batch.column(column_index)[row_index].as_py()
-                    for column_index in range(batch.num_columns)
-                ]
-                _row_digest_update(digest, values)
-                for column_index, value in enumerate(values):
-                    if value is None:
-                        null_counts[column_index] += 1
-                    elif value == "":
-                        empty_counts[column_index] += 1
+            _observe_normalized_batch(batch, digest, null_counts, empty_counts)
         if (
             rows != expected_rows
             or digest.hexdigest() != expected_digest
@@ -892,6 +916,7 @@ def _normalize_table(
     arrow_schema = arrow_schema.with_metadata(
         {**(arrow_schema.metadata or {}), **metadata}
     )
+    row_limit = _positive_env("MAX_DATASET_ROWS", 1_000_000)
     output_temp = tempfile.NamedTemporaryFile(
         prefix="insightos-normalized-",
         suffix=".parquet",
@@ -949,9 +974,7 @@ def _normalize_table(
                             output_budget,
                         )
                         current_rows.clear()
-                    if row_count + len(current_rows) > _positive_env(
-                        "MAX_DATASET_ROWS", 1_000_000
-                    ):
+                    if row_count + len(current_rows) > row_limit:
                         raise NormalizationError(
                             "resource_limit",
                             "The normalized output exceeds the configured dataset row limit.",
@@ -1094,17 +1117,7 @@ def _write_batch(
             "resource_limit",
             "The next normalized batch is estimated to exceed MAX_NORMALIZED_OUTPUT_MB.",
         )
-    for row_index in range(batch.num_rows):
-        values = [
-            batch.column(column_index)[row_index].as_py()
-            for column_index in range(batch.num_columns)
-        ]
-        _row_digest_update(digest, values)
-        for column_index, value in enumerate(values):
-            if value is None:
-                null_counts[column_index] += 1
-            elif value == "":
-                empty_counts[column_index] += 1
+    _observe_normalized_batch(batch, digest, null_counts, empty_counts)
     writer.write_batch(batch)
     return batch.num_rows
 
@@ -1739,10 +1752,19 @@ def normalize_file(
                 "The local source bytes do not match the supplied source checksum.",
             )
         with source_path.open("rb") as source:
+            parser_options = {}
+            if parsed_result.get("detected_format") == "parquet":
+                # Preserve the verification behavior of older stored profiles.
+                metadata = parsed_result.get("metadata")
+                parser_options["compact_parquet_profile"] = (
+                    isinstance(metadata, dict)
+                    and metadata.get("profile_method") == "integer_batches"
+                )
             actual_parsed = parse_dataset_file(
                 source_filename,
                 source,
                 source_size,
+                **parser_options,
             ).as_dict()
     except NormalizationError:
         raise

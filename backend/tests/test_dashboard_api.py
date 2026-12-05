@@ -301,6 +301,32 @@ class DashboardApiTests(unittest.TestCase):
             response = self.client.get(f"/api/v1/dashboards/{dashboard_id}")
         self.assertEqual(response.status_code, 404)
 
+    def test_presentation_edits_preserve_evidence_and_require_dashboard_access(self):
+        dashboard = self.client.post("/api/v1/dashboards", json=self.definition).json()
+        url = f"/api/v1/dashboards/{dashboard['id']}"
+        edit = self.client.patch(f"{url}/presentation", json={
+            "title": "  Regional sales  ",
+            "chart_color": "#FF6700",
+        })
+        self.assertEqual(edit.status_code, 200, edit.text)
+        current = edit.json()
+        self.assertEqual(current["title"], "Regional sales")
+        self.assertEqual(current["definition"], {
+            **dashboard["definition"],
+            "presentation": {"chart_color": "#ff6700"},
+        })
+        self.assertEqual(self.client.get(url).json(), current)
+        self.assertEqual(self.client.patch(f"{url}/presentation", json={
+            "chart_color": "red",
+        }).status_code, 422)
+        with patch.object(main, "_require_workspace_user", return_value=self.other_owner):
+            self.assertEqual(self.client.patch(f"{url}/presentation", json={
+                "title": "Foreign change",
+            }).status_code, 404)
+        put = self.client.put(url, json={**self.definition, "title": "Another title"})
+        self.assertEqual(put.status_code, 200, put.text)
+        self.assertEqual(put.json()["definition"]["presentation"], current["definition"]["presentation"])
+
     def _create_completed_analytics_workflow(self):
         request_payload = {
             **self.definition["analysis_request"],
@@ -965,8 +991,9 @@ class DashboardApiTests(unittest.TestCase):
                     "",
                     ToolResult(
                         status="failed",
-                        summary="Synthetic deterministic failure.",
+                        summary="Synthetic transient failure.",
                         error_code="synthetic_failure",
+                        retryable=True,
                     ),
                     "Evidence report",
                 )

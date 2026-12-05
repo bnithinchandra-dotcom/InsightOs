@@ -39,13 +39,15 @@ class AgentSettings:
     max_model_turns: int
     max_tool_calls: int
     max_history_messages: int
-    # Optional Ollama keep_alive value in seconds. None uses Ollama default TTL.
-    # Configure via INSIGHTOS_OLLAMA_KEEP_ALIVE. Only relevant for ollama provider.
+    # Ollama retention is constrained to zero for immediate post-inference unload.
     ollama_keep_alive_seconds: int | None = None
     num_ctx: int | None = None
     reasoning_enabled: bool = False
     workflow_token_budget: int = 24_576
     workflow_final_reserve_tokens: int = 3_072
+    max_provider_attempts: int = 2
+    retry_initial_delay_seconds: float = 0.25
+    retry_max_delay_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=12,
         max_model_turns=4,
         max_tool_calls=5,
-        timeout_seconds=45.0,
+        timeout_seconds=900.0,
         reasoning_allowed=False,
     ),
     "complex_reasoning": TaskBudgetProfile(
@@ -202,6 +204,23 @@ def _positive_int(name: str, default: int, maximum: int) -> int:
     return parsed
 
 
+def _positive_float(name: str, default: float, maximum: float) -> float:
+    value = getenv(name, str(default))
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            f"{name} must be a positive finite number no greater than {maximum}.",
+        ) from None
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > maximum:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            f"{name} must be a positive finite number no greater than {maximum}.",
+        )
+    return parsed
+
+
 def _base_url(name: str, value: str | None) -> str:
     if not value:
         raise ProviderError(
@@ -231,10 +250,10 @@ def get_agent_settings() -> AgentSettings:
             "provider_configuration_invalid",
             "INSIGHTOS_LLM_TIMEOUT_SECONDS must be a positive finite number.",
         ) from None
-    if not math.isfinite(timeout) or timeout <= 0 or timeout > 300:
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 900:
         raise ProviderError(
             "provider_configuration_invalid",
-            "INSIGHTOS_LLM_TIMEOUT_SECONDS must be greater than 0 and at most 300.",
+            "INSIGHTOS_LLM_TIMEOUT_SECONDS must be greater than 0 and at most 900.",
         )
 
     max_tool_calls = _positive_int(
@@ -267,6 +286,26 @@ def get_agent_settings() -> AgentSettings:
         min(3_072, workflow_token_budget),
         workflow_token_budget,
     )
+    max_provider_attempts = _positive_int(
+        "INSIGHTOS_LLM_RETRY_MAX_ATTEMPTS",
+        2,
+        3,
+    )
+    retry_initial_delay_seconds = _positive_float(
+        "INSIGHTOS_LLM_RETRY_INITIAL_DELAY_SECONDS",
+        0.25,
+        5.0,
+    )
+    retry_max_delay_seconds = _positive_float(
+        "INSIGHTOS_LLM_RETRY_MAX_DELAY_SECONDS",
+        2.0,
+        10.0,
+    )
+    if retry_max_delay_seconds < retry_initial_delay_seconds:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "INSIGHTOS_LLM_RETRY_MAX_DELAY_SECONDS must be at least the initial retry delay.",
+        )
     num_ctx = None
     _raw_num_ctx = getenv("INSIGHTOS_OLLAMA_NUM_CTX", "").strip()
     if _raw_num_ctx:
@@ -295,7 +334,7 @@ def get_agent_settings() -> AgentSettings:
             )
 
     if provider == "ollama":
-        keep_alive_seconds = None
+        keep_alive_seconds = 0
         _raw_keep_alive = getenv("INSIGHTOS_OLLAMA_KEEP_ALIVE", "").strip()
         if _raw_keep_alive:
             try:
@@ -310,7 +349,11 @@ def get_agent_settings() -> AgentSettings:
                     "provider_configuration_invalid",
                     "INSIGHTOS_OLLAMA_KEEP_ALIVE must be zero or a positive number of seconds.",
                 )
-            keep_alive_seconds = _ka
+            if _ka != 0:
+                raise ProviderError(
+                    "provider_configuration_invalid",
+                    "INSIGHTOS_OLLAMA_KEEP_ALIVE must be 0 to enforce immediate model unload.",
+                )
         return AgentSettings(
             provider=provider,
             base_url=_base_url(
@@ -329,6 +372,9 @@ def get_agent_settings() -> AgentSettings:
             reasoning_enabled=reasoning_enabled,
             workflow_token_budget=workflow_token_budget,
             workflow_final_reserve_tokens=workflow_final_reserve_tokens,
+            max_provider_attempts=max_provider_attempts,
+            retry_initial_delay_seconds=retry_initial_delay_seconds,
+            retry_max_delay_seconds=retry_max_delay_seconds,
         )
     if provider == "openai_compatible":
         return AgentSettings(
@@ -348,6 +394,9 @@ def get_agent_settings() -> AgentSettings:
             reasoning_enabled=reasoning_enabled,
             workflow_token_budget=workflow_token_budget,
             workflow_final_reserve_tokens=workflow_final_reserve_tokens,
+            max_provider_attempts=max_provider_attempts,
+            retry_initial_delay_seconds=retry_initial_delay_seconds,
+            retry_max_delay_seconds=retry_max_delay_seconds,
         )
     return AgentSettings(
         provider="none",
@@ -363,4 +412,7 @@ def get_agent_settings() -> AgentSettings:
         reasoning_enabled=reasoning_enabled,
         workflow_token_budget=workflow_token_budget,
         workflow_final_reserve_tokens=workflow_final_reserve_tokens,
+        max_provider_attempts=max_provider_attempts,
+        retry_initial_delay_seconds=retry_initial_delay_seconds,
+        retry_max_delay_seconds=retry_max_delay_seconds,
     )

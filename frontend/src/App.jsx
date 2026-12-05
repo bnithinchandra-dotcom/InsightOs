@@ -5,8 +5,9 @@ import ConversationWorkspace from './ConversationWorkspace'
 import DataWorkspace from './DataWorkspace'
 import Dashboards from './Dashboards'
 import Overview from './Overview'
+import SalesDashboard from './SalesDashboard'
 import SchemaArchitect from './SchemaArchitect'
-import { ModelsAgentsPage } from './WorkspacePages'
+import { HistoryPage, ModelsAgentsPage } from './WorkspacePages'
 import { applyTheme, getThemePreference, resolveTheme, saveThemePreference } from './theme'
 import './App.css'
 import './redesign.css'
@@ -58,7 +59,11 @@ const pageDetails = {
   },
   dashboards: {
     title: 'Dashboards & Reports',
-    description: 'Review saved reports and evidence-backed analytical views.',
+    description: 'Open dashboards and reports saved from chat or completed analyses.',
+  },
+  'sales-dashboard': {
+    title: 'Sales Dashboard',
+    description: 'Sales performance from Dataset1.xlsx.',
   },
   system: {
     title: 'System',
@@ -82,7 +87,7 @@ function getCurrentHash() {
 function getNavigationPage(page) {
   if (['overview', 'assistant', 'chat', 'history'].includes(page)) return 'assistant'
   if (['projects', 'datasets', 'data'].includes(page)) return 'datasets'
-  if (['dashboards', 'reports'].includes(page)) return 'dashboards'
+  if (['dashboards', 'reports', 'sales-dashboard'].includes(page)) return 'dashboards'
   if (['models', 'agents', 'models-agents', 'settings'].includes(page)) return 'settings'
   return page
 }
@@ -332,6 +337,7 @@ function PageContent({ page, props }) {
     return <SchemaArchitect />
   }
   if (page === 'dashboards') return <Dashboards />
+  if (page === 'sales-dashboard') return <SalesDashboard />
   if (page === 'system') return <SystemPage {...props} />
   return (
     <SettingsPage
@@ -347,6 +353,9 @@ function App() {
   const page = pageDetails[currentHash] ? currentHash : 'chat'
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true)
+  const [sidebarHistoryOpen, setSidebarHistoryOpen] = useState(false)
+  const [sidebarHistoryRevision, setSidebarHistoryRevision] = useState(0)
+  const [newConversationRequest, setNewConversationRequest] = useState(0)
   const [themePreference, setThemePreference] = useState(getThemePreference)
   const [selectedConversationId, setSelectedConversationId] = useState(null)
   const [health, setHealth] = useState('loading')
@@ -411,6 +420,19 @@ function App() {
     setMobileNavOpen(false)
   }
 
+  const beginNewConversation = () => {
+    setSelectedConversationId(null)
+    setSidebarHistoryOpen(false)
+    setNewConversationRequest((request) => request + 1)
+    window.location.hash = '#chat'
+    navigate()
+  }
+  const clearConversationSelection = useCallback(() => setSelectedConversationId(null), [])
+  const refreshSidebarHistory = useCallback(
+    () => setSidebarHistoryRevision((revision) => revision + 1),
+    [],
+  )
+
   const details = pageDetails[page] ?? pageDetails.overview
   const activeNavigationPage = getNavigationPage(page)
   const assistantPage = ['chat', 'history', 'overview', 'assistant'].includes(page)
@@ -431,7 +453,8 @@ function App() {
     onThemeChange: setThemePreference,
     selectedConversationId,
     setSelectedConversationId,
-    onNewConversation: () => setSelectedConversationId(null),
+    onNewConversation: clearConversationSelection,
+    onHistoryChanged: refreshSidebarHistory,
     onSelectConversation: (id) => {
       setSelectedConversationId(id)
       window.location.hash = '#chat'
@@ -474,6 +497,50 @@ function App() {
             </a>
           ))}
         </nav>
+        <button
+          className="sidebar-new-conversation"
+          type="button"
+          aria-label="New conversation"
+          title={sidebarCollapsed ? 'New conversation' : undefined}
+          onClick={beginNewConversation}
+        >
+          <span className="sidebar-new-conversation-icon" aria-hidden="true">＋</span>
+          <span>New conversation</span>
+        </button>
+        <div className={`sidebar-history-section${sidebarHistoryOpen ? ' is-open' : ''}`}>
+          <button
+            className="sidebar-history-toggle"
+            type="button"
+            aria-label="History"
+            aria-expanded={sidebarHistoryOpen}
+            aria-controls="sidebar-history-content"
+            title={sidebarCollapsed ? 'History' : undefined}
+            onClick={() => setSidebarHistoryOpen((open) => !open)}
+          >
+            <Icon name="history" />
+            <span>History</span>
+            <span className="sidebar-history-chevron" aria-hidden="true">⌄</span>
+          </button>
+          <div
+            id="sidebar-history-content"
+            className="sidebar-history-content"
+            hidden={!sidebarHistoryOpen}
+          >
+            {sidebarHistoryOpen && (
+              <HistoryPage
+                key={sidebarHistoryRevision}
+                compact
+                showHeading={false}
+                selectedConversationId={selectedConversationId}
+                onSelectConversation={(id) => {
+                  pageProps.onSelectConversation(id)
+                  setSidebarHistoryOpen(false)
+                  navigate()
+                }}
+              />
+            )}
+          </div>
+        </div>
         <details className="sidebar-settings-menu">
           <summary>
             <Icon name="settings" />
@@ -514,9 +581,8 @@ function App() {
             <ConversationWorkspace
               selectedConversationId={selectedConversationId}
               onNewConversation={pageProps.onNewConversation}
-              onSelectConversation={pageProps.onSelectConversation}
-              onCloseHistory={() => { window.location.hash = '#chat' }}
-              historyOpenInitially={page === 'history'}
+              newConversationRequest={newConversationRequest}
+              onHistoryChanged={pageProps.onHistoryChanged}
               active={assistantPage}
             />
           </div>

@@ -3,16 +3,18 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import Dashboards from './Dashboards'
 
 const api = vi.hoisted(() => ({
-  createDashboard: vi.fn(),
+  createConversation: vi.fn(),
   deleteDashboard: vi.fn(),
   generateAnalyticsReport: vi.fn(),
   getAnalyticsWorkflowResult: vi.fn(),
   getDashboard: vi.fn(),
   getDashboards: vi.fn(),
-  getDatasetFiles: vi.fn(),
+  getDatasetFile: vi.fn(),
   getMonthlyForecast: vi.fn(),
-  getProjectDatasets: vi.fn(),
   getProjects: vi.fn(),
+  sendConversationMessage: vi.fn(),
+  sendDashboardMessage: vi.fn(),
+  updateDashboardPresentation: vi.fn(),
 }))
 
 vi.mock('./api', () => api)
@@ -86,14 +88,14 @@ describe('dashboards', () => {
 
     render(<Dashboards />)
 
-    const selector = await screen.findByLabelText('Dashboard')
-    expect(selector.value).toBe(pinnedDashboard.id)
-    expect(await screen.findByText('Pinned evidence')).toBeTruthy()
+    const card = await screen.findByRole('button', { name: 'Pinned evidence' })
+    expect(card.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByRole('heading', { name: 'Pinned evidence' })).toBeTruthy()
   })
 
   it('loads saved dashboards and renders an on-demand evidence-backed report', async () => {
     render(<Dashboards />)
-    expect(await screen.findByText('Sales overview')).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'Sales overview' })).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh report' }))
 
@@ -107,6 +109,95 @@ describe('dashboards', () => {
       metrics: [],
       charts: [],
     }))
+  })
+
+  it('lists generated dashboards and omits empty drafts and the builder', async () => {
+    api.getDashboards.mockResolvedValue([dashboard, {
+      id: 'b'.repeat(32),
+      title: 'Empty draft',
+      definition: { analysis_request: null, analytics_components: [], forecast_components: [] },
+    }])
+    render(<Dashboards />)
+
+    expect(await screen.findByRole('button', { name: 'Sales overview' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: /Sales Dashboard/ })).toBeTruthy()
+    expect(screen.queryByText('Empty draft')).toBeNull()
+    expect(screen.queryByText('Create a dashboard')).toBeNull()
+    expect(api.getProjects).not.toHaveBeenCalled()
+  })
+
+  it('opens source tables and applies a chat edit to the selected dashboard', async () => {
+    const saved = {
+      ...dashboard,
+      definition: {
+        ...dashboard.definition,
+        analysis_request: { ...dashboard.definition.analysis_request, sources: [{ dataset_id: 1, file_id: 2 }] },
+      },
+    }
+    api.getDashboards.mockResolvedValue([saved])
+    api.getDashboard.mockResolvedValue(saved)
+    api.getDatasetFile.mockResolvedValue({
+      id: 2,
+      filename: 'sales.csv',
+      normalization_result: { tables: [{ table_name: 'Sales', row_count: 3, columns: ['Revenue'] }] },
+    })
+    api.updateDashboardPresentation.mockResolvedValue({ ...saved, title: 'Regional sales' })
+    api.createConversation.mockResolvedValue({ id: 15 })
+    api.sendDashboardMessage.mockResolvedValue({
+      assistant_message: { content: 'The chart shows revenue by region.' },
+    })
+    render(<Dashboards />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit with chat' }))
+    expect(screen.queryByRole('complementary', { name: 'Dashboard data' })).toBeNull()
+    expect(api.getDatasetFile).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Show data' }))
+    expect(await screen.findByText('sales.csv · 3 rows')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Hide data' }))
+    expect(screen.queryByRole('complementary', { name: 'Dashboard data' })).toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Revenue by region' })).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('Dashboard message'), { target: { value: 'Rename this dashboard to "Regional sales"' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+
+    expect(await screen.findByText(/Renamed the dashboard to/)).toBeTruthy()
+    expect(api.updateDashboardPresentation).toHaveBeenCalledWith(saved.id, { title: 'Regional sales' })
+    expect(screen.getByRole('heading', { name: 'Regional sales' })).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('Dashboard message'), {
+      target: { value: 'Change the color into black as the dashboard background and labels into white and grey' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    expect(await screen.findByText('Changed the background to black and labels to white and grey.')).toBeTruthy()
+    expect(api.updateDashboardPresentation).toHaveBeenLastCalledWith(saved.id, {
+      background_color: '#000000',
+      label_color: '#ffffff',
+      muted_label_color: '#a3a3a3',
+    })
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(api.sendDashboardMessage).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('Dashboard message'), {
+      target: { value: 'yes i asking you to use black as dashbaord background color where white as labels' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    expect(await screen.findByText('Changed the background to black and labels to white.')).toBeTruthy()
+    expect(api.updateDashboardPresentation).toHaveBeenLastCalledWith(saved.id, {
+      background_color: '#000000',
+      label_color: '#ffffff',
+      muted_label_color: '#ffffff',
+    })
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(api.sendDashboardMessage).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('Dashboard message'), { target: { value: 'What does this chart show?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    expect(await screen.findByText('The chart shows revenue by region.')).toBeTruthy()
+    expect(api.createConversation).toHaveBeenCalledWith({ title: 'Dashboard · Regional sales', dataset_id: 1 })
+    expect(api.sendDashboardMessage).toHaveBeenCalledWith(
+      15,
+      'What does this chart show?',
+      expect.stringContaining('Revenue by region'),
+    )
   })
 
   it('shows an actionable error when dashboard loading fails', async () => {

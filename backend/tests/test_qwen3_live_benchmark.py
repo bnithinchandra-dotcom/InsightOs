@@ -13,12 +13,15 @@ from scripts.benchmarks.qwen3_live_benchmark import (
     MODEL_TARGETS,
     DEFAULT_MODEL_TARGET,
     _apply_quality_scores,
-    _load_model_resident,
     _mark_truncated_result,
     _memory_pressure_is_severe,
     _new_case_result,
     _number_tokens,
+    _ollama_loaded_models,
     _only_model_is_loaded,
+    _parse_linux_memory,
+    _performance_summary,
+    _percentile,
     _required_free_gb,
     _role_recommendations,
     _route_completion,
@@ -39,6 +42,17 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
         model = {"size_bytes": 5 * 1024**3}
         self.assertEqual(_required_free_gb(model, already_loaded=False), 7.0)
         self.assertEqual(_required_free_gb(model, already_loaded=True), 0.5)
+
+    def test_linux_memory_metrics_respect_container_limits(self):
+        memory = _parse_linux_memory(
+            "MemTotal:       1048576 kB\nMemAvailable:    786432 kB\n",
+            cgroup_limit_bytes=512 * 1024**2,
+            cgroup_current_bytes=256 * 1024**2,
+        )
+        self.assertEqual(memory["total_gb"], 0.5)
+        self.assertEqual(memory["free_gb"], 0.25)
+        self.assertEqual(memory["memory_load_percent"], 50.0)
+        self.assertIsNone(_parse_linux_memory("MemFree: invalid kB\n"))
 
     def test_commit_and_pagefile_pressure_are_treated_as_severe(self):
         self.assertTrue(
@@ -130,35 +144,21 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
         )
 
     def test_mocked_specialist_workflow_validates_under_both_prompt_variants(self):
-        evidence = [{"type": "benchmark_fixture", "id": "synthetic-inspection-01"}]
-        arguments = {
-            "dataset_id": 501,
-            "file_id": 601,
-            "rules": "default",
-        }
         responses = {
             "data_intelligence": {
                 "contract_version": 1,
                 "status": "completed",
-                "summary": "Inspected the verified synthetic fields.",
                 "observed_fields": ["month", "revenue", "expenses"],
-                "recommended_operation": "run_quality_analysis",
-                "evidence_references": evidence,
             },
             "analytics_modelling": {
                 "contract_version": 1,
                 "status": "approved",
-                "tool_name": "run_quality_analysis",
-                "arguments": arguments,
                 "summary": "Approved the requested deterministic quality operation.",
-                "evidence_references": evidence,
             },
             "insights_visualization": {
                 "contract_version": 1,
                 "status": "completed",
                 "summary": "The synthetic engine result is presented with its limitation.",
-                "evidence_references": evidence,
-                "visualization_specification": None,
             },
         }
         fixture = next(
@@ -241,24 +241,153 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
             )
         )
 
-    @patch(
-        "scripts.benchmarks.qwen3_live_benchmark._local_json",
-        return_value={"load_duration": 1_250_000_000, "total_duration": 1_300_000_000},
-    )
-    def test_resident_load_requests_indefinite_keep_alive(self, local_json):
-        result = _load_model_resident("qwen3:8b")
-        self.assertTrue(result["loaded"])
-        self.assertEqual(result["load_duration_ms"], 1250)
-        local_json.assert_called_once_with(
-            "/api/generate",
+    def test_percentiles_use_nearest_rank_and_withhold_p95_without_30_samples(self):
+        self.assertEqual(_percentile([4.0, 1.0, 3.0, 2.0], 0.50), 2.0)
+        fewer_than_30 = [
             {
                 "model": "qwen3:8b",
-                "prompt": "",
-                "stream": False,
-                "keep_alive": -1,
+                "workload": "business_summary",
+                "status": "completed",
+                "measurements": {"request_latency_ms": float(index)},
+            }
+            for index in range(29)
+        ]
+        summary = _performance_summary(fewer_than_30)[0]
+        self.assertEqual(summary["completed_samples"], 29)
+        self.assertIsNone(summary["p95_request_latency_ms"])
+        self.assertEqual(summary["p50_request_latency_ms"], 14.0)
+
+    def test_p95_is_reported_after_30_completed_samples(self):
+        results = [
+            {
+                "model": "qwen3:8b",
+                "workload": "business_summary",
+                "status": "completed",
+                "measurements": {
+                    "request_latency_ms": float(index + 1),
+                    "queue_wait_duration_ms": 2.0,
+                    "retry_delay_duration_ms": 0.0,
+                    "model_calls": 1,
+                    "system_memory_minimum_during_gb": 4.0,
+                },
+            }
+            for index in range(30)
+        ]
+        summary = _performance_summary(results)[0]
+        self.assertEqual(summary["completed_samples"], 30)
+        self.assertEqual(summary["p95_request_latency_ms"], 29.0)
+        self.assertEqual(summary["mean_queue_wait_duration_ms"], 2.0)
+        self.assertEqual(summary["model_calls"], 30)
+
+    def test_benchmark_uses_on_demand_immediate_unload_policy(self):
+        memory = {"free_gb": 8.0, "memory_load_percent": 40.0}
+        environment = {
+            "captured_at": "2026-01-01T00:00:00+00:00",
+            "git_commit_sha": None,
+            "operating_system": "test",
+            "processor_name": "test CPU",
+            "processor": "test CPU",
+            "logical_cpu_count": 8,
+            "system_memory": memory,
+            "ollama_version": {"stdout": "test"},
+            "ollama_api_initial_state": {
+                "available": True,
+                "models": [{"tag": "qwen3:8b", "size_bytes": 1}],
+                "loaded_models": [],
             },
-            timeout_seconds=300,
-        )
+            "fixtures_sha256": "test",
+            "ollama_ps_initial": {"stdout": ""},
+            "ollama_processes_initial": [],
+        }
+
+        def fake_run(model, workload, repetition, *args):
+            result = _new_case_result(model, workload, repetition, "completed")
+            result["response"] = {"ok": True}
+            result["validation"] = {
+                "factual_accuracy": True,
+                "schema_valid": True,
+                "instruction_following": True,
+                "completeness": True,
+                "hallucination_control": True,
+            }
+            result["inference_settings"] = {"timeout_seconds": 10}
+            result["measurements"].update(
+                {
+                    "request_latency_ms": 100.0,
+                    "loaded_model_state_after": [],
+                    "system_memory_minimum_during_gb": 5.0,
+                    "queue_wait_duration_ms": 0.0,
+                    "retry_delay_duration_ms": 0.0,
+                    "model_calls": 1,
+                }
+            )
+            return result
+
+        with TemporaryDirectory() as tmpdir:
+            with patch.object(qwen3_live_benchmark, "RESULTS_ROOT", Path(tmpdir)):
+                with patch.object(
+                    qwen3_live_benchmark, "capture_environment", return_value=environment
+                ):
+                    with patch.object(
+                        qwen3_live_benchmark, "_ollama_loaded_models", return_value=[]
+                    ):
+                        with patch.object(
+                            qwen3_live_benchmark, "_read_memory", return_value=memory
+                        ):
+                            with patch.object(
+                                qwen3_live_benchmark,
+                                "_powershell_top_processes",
+                                return_value=[],
+                            ):
+                                with patch.object(
+                                    qwen3_live_benchmark,
+                                    "_powershell_ollama_processes",
+                                    return_value=[],
+                                ):
+                                    with patch.object(
+                                        qwen3_live_benchmark,
+                                        "_command_output",
+                                        return_value={"stdout": "", "available": True},
+                                    ):
+                                        with patch.object(
+                                            qwen3_live_benchmark, "create_provider"
+                                        ):
+                                            with patch.object(
+                                                qwen3_live_benchmark, "AgentModelRouter"
+                                            ) as router_type:
+                                                with patch.object(
+                                                    qwen3_live_benchmark,
+                                                    "_run_one",
+                                                    side_effect=fake_run,
+                                                ):
+                                                    output_dir = (
+                                                        qwen3_live_benchmark.run_benchmark(
+                                                            repetitions=1,
+                                                            screening=True,
+                                                        )
+                                                    )
+                                                    payload = json.loads(
+                                                        (
+                                                            output_dir
+                                                            / "benchmark_results.json"
+                                                        ).read_text(encoding="utf-8")
+                                                    )
+
+        router_kwargs = router_type.call_args.kwargs
+        self.assertEqual(router_kwargs["settings"].ollama_keep_alive_seconds, 0)
+        self.assertTrue(router_kwargs["manage_model_lifecycle"])
+        self.assertTrue(payload["model_ready_for_inference"])
+        self.assertFalse(payload["selected_model_resident_before_inference"])
+        self.assertEqual(payload["schema_version"], 4)
+
+    @patch(
+        "scripts.benchmarks.qwen3_live_benchmark._local_json",
+        side_effect=OSError("Ollama is unavailable"),
+    )
+    def test_unavailable_ollama_inventory_is_not_treated_as_empty(self, local_json):
+        with self.assertRaisesRegex(OSError, "Ollama is unavailable"):
+            _ollama_loaded_models()
+        local_json.assert_called_once_with("/api/ps")
 
     def test_route_answer_key_rejects_wrong_category(self):
         fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
