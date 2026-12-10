@@ -26,6 +26,7 @@ TaskCategory = Literal[
     "live_test",
 ]
 MAX_OUTPUT_TOKENS = 16_384
+DEFAULT_WORKFLOW_TOKEN_BUDGET = 32_768
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,7 @@ class AgentSettings:
     ollama_keep_alive_seconds: int | None = None
     num_ctx: int | None = None
     reasoning_enabled: bool = False
-    workflow_token_budget: int = 24_576
+    workflow_token_budget: int = DEFAULT_WORKFLOW_TOKEN_BUDGET
     workflow_final_reserve_tokens: int = 3_072
     max_provider_attempts: int = 2
     retry_initial_delay_seconds: float = 0.25
@@ -238,10 +239,10 @@ def _base_url(name: str, value: str | None) -> str:
 
 def get_agent_settings() -> AgentSettings:
     provider = getenv("INSIGHTOS_LLM_PROVIDER", "none").strip().lower()
-    if provider not in {"none", "ollama", "openai_compatible"}:
+    if provider not in {"none", "ollama"}:
         raise ProviderError(
             "provider_configuration_invalid",
-            "INSIGHTOS_LLM_PROVIDER must be none, ollama, or openai_compatible.",
+            "INSIGHTOS_LLM_PROVIDER must be none or ollama.",
         )
     try:
         timeout = float(getenv("INSIGHTOS_LLM_TIMEOUT_SECONDS", "30"))
@@ -278,7 +279,7 @@ def get_agent_settings() -> AgentSettings:
     )
     workflow_token_budget = _positive_int(
         "INSIGHTOS_AGENT_WORKFLOW_TOKEN_BUDGET",
-        24_576,
+        DEFAULT_WORKFLOW_TOKEN_BUDGET,
         100_000,
     )
     workflow_final_reserve_tokens = _positive_int(
@@ -368,28 +369,6 @@ def get_agent_settings() -> AgentSettings:
             max_tool_calls=max_tool_calls,
             max_history_messages=max_history_messages,
             ollama_keep_alive_seconds=keep_alive_seconds,
-            num_ctx=num_ctx,
-            reasoning_enabled=reasoning_enabled,
-            workflow_token_budget=workflow_token_budget,
-            workflow_final_reserve_tokens=workflow_final_reserve_tokens,
-            max_provider_attempts=max_provider_attempts,
-            retry_initial_delay_seconds=retry_initial_delay_seconds,
-            retry_max_delay_seconds=retry_max_delay_seconds,
-        )
-    if provider == "openai_compatible":
-        return AgentSettings(
-            provider=provider,
-            base_url=_base_url(
-                "OPENAI_COMPATIBLE_BASE_URL",
-                getenv("OPENAI_COMPATIBLE_BASE_URL"),
-            ),
-            model=(getenv("OPENAI_COMPATIBLE_MODEL", "").strip() or None),
-            api_key=(getenv("OPENAI_COMPATIBLE_API_KEY", "").strip() or None),
-            timeout_seconds=timeout,
-            max_output_tokens=max_output_tokens,
-            max_model_turns=max_model_turns,
-            max_tool_calls=max_tool_calls,
-            max_history_messages=max_history_messages,
             num_ctx=num_ctx,
             reasoning_enabled=reasoning_enabled,
             workflow_token_budget=workflow_token_budget,

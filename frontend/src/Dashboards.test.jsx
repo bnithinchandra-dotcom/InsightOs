@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   getAnalyticsWorkflowResult: vi.fn(),
   getDashboard: vi.fn(),
   getDashboards: vi.fn(),
+  getDashboardQuota: vi.fn(),
   getDatasetFile: vi.fn(),
   getMonthlyForecast: vi.fn(),
   getProjects: vi.fn(),
@@ -18,6 +19,8 @@ const api = vi.hoisted(() => ({
 }))
 
 vi.mock('./api', () => api)
+const exportDashboardPdf = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+vi.mock('./dashboardPdf', () => ({ exportDashboardPdf }))
 
 const dashboard = {
   id: 'a'.repeat(32),
@@ -39,6 +42,14 @@ describe('dashboards', () => {
   beforeEach(() => {
     api.getDashboards.mockResolvedValue([dashboard])
     api.getProjects.mockResolvedValue([])
+    api.getDashboardQuota.mockResolvedValue({
+      limit: 5,
+      window_days: 7,
+      used: 1,
+      reserved: 0,
+      remaining: 4,
+      next_reset_at: '2026-12-08T12:00:00+00:00',
+    })
     api.getDashboard.mockResolvedValue(dashboard)
     api.getAnalyticsWorkflowResult.mockResolvedValue(null)
     api.getMonthlyForecast.mockResolvedValue(null)
@@ -81,6 +92,12 @@ describe('dashboards', () => {
       ...dashboard,
       id: 'b'.repeat(32),
       title: 'Pinned evidence',
+      definition: { automatic_snapshot: {
+        summary: 'Automatically generated report',
+        metrics: [{ label: 'Rows', value: 10 }],
+        charts: [],
+        provenance: { dataset_id: 1, file_id: 2 },
+      } },
     }
     api.getDashboards.mockResolvedValue([dashboard, pinnedDashboard])
     api.getDashboard.mockResolvedValue(pinnedDashboard)
@@ -91,6 +108,122 @@ describe('dashboards', () => {
     const card = await screen.findByRole('button', { name: 'Pinned evidence' })
     expect(card.getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByRole('heading', { name: 'Pinned evidence' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }))
+    await waitFor(() => expect(exportDashboardPdf).toHaveBeenCalledWith(
+      screen.getByLabelText('Dashboard canvas'),
+      'Pinned evidence',
+    ))
+  })
+
+  it('orders generated dashboards from KPI overview through chart details', async () => {
+    const generated = {
+      ...dashboard,
+      definition: { automatic_snapshot: {
+        summary: 'Overview of verified payment data.',
+        metrics: [
+          {
+            label: 'Latest month fees',
+            value: 30,
+            comparison_percent: 46.3,
+            comparison_label: 'vs previous month',
+            sparkline: [20.5, 30],
+          },
+          {
+            label: 'Sales target progress',
+            value: 150,
+            target_value: 100,
+            progress_percent: 150,
+          },
+        ],
+        charts: [
+          {
+            title: 'Monthly fees',
+            chart_type: 'line',
+            x_field: 'Month',
+            y_field: 'Fees',
+            data: { labels: ['2026-01', '2026-02'], x_values: ['2026-01', '2026-02'], series: [{ name: 'Fees', values: [20.5, 30] }] },
+          },
+          {
+            title: 'Fees by region',
+            chart_type: 'horizontal_bar',
+            x_field: 'Region',
+            y_field: 'Fees',
+            data: { labels: ['North'], series: [{ name: 'Fees', values: [30] }] },
+          },
+          {
+            title: 'Monthly sales by region',
+            chart_type: 'stacked_bar',
+            x_field: 'Month',
+            y_field: 'Sales',
+            data: {
+              labels: ['Jan', 'Feb'],
+              series: [
+                { name: 'North', values: [10, 15] },
+                { name: 'South', values: [8, 12] },
+              ],
+            },
+          },
+          {
+            title: 'Monthly sales and order volume',
+            chart_type: 'combo',
+            x_field: 'Month',
+            y_field: 'Sales',
+            data: {
+              labels: ['2026-01', '2026-02'],
+              series: [
+                { name: 'Sales', display_type: 'bar', axis: 'left', values: [100, 150] },
+                { name: 'Orders', display_type: 'line', axis: 'right', values: [12, 18] },
+              ],
+            },
+          },
+          {
+            title: 'Payment status',
+            chart_type: 'donut',
+            x_field: 'Status',
+            y_field: 'Rows',
+            data: { labels: ['Paid', 'Failed'], series: [{ name: 'Rows', values: [3, 1] }] },
+          },
+          {
+            title: 'Sales by region and channel',
+            chart_type: 'heatmap',
+            x_field: 'Region',
+            y_field: 'Sales',
+            series_field: 'Channel',
+            data: {
+              labels: ['North', 'South'],
+              series: [
+                { name: 'Store', values: [10, 20] },
+                { name: 'Web', values: [30, 40] },
+              ],
+            },
+          },
+        ],
+        provenance: { dataset_id: 1, file_id: 2, table_index: 0 },
+      } },
+    }
+    api.getDashboards.mockResolvedValue([generated])
+    api.getDashboard.mockResolvedValue(generated)
+    render(<Dashboards />)
+
+    expect(await screen.findByRole('heading', { name: 'Overview' })).toBeTruthy()
+    expect(document.querySelector('.dashboard-kpi-comparison').textContent).toContain('46.3')
+    expect(document.querySelector('.dashboard-kpi-comparison').textContent).toContain('vs previous month')
+    expect(screen.getByRole('img', { name: 'Latest month fees recent trend' })).toBeTruthy()
+    expect(screen.getByRole('progressbar', { name: 'Sales target progress' }).getAttribute('value')).toBe('100')
+    expect(screen.getByText('150.0% of 100 target')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Core trends and comparisons' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Composition, flows and geography' })).toBeTruthy()
+    expect(screen.getByRole('img', { name: 'Monthly sales by region' })).toBeTruthy()
+    expect(screen.getByRole('img', { name: 'Monthly sales and order volume' })).toBeTruthy()
+    expect(screen.getByRole('img', { name: 'Sales by region and channel' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Detailed values' })).toBeTruthy()
+    expect(screen.getByRole('table', { name: 'Aggregated chart data' })).toBeTruthy()
+    expect(Array.from(document.querySelectorAll('.dashboard-report-section')).map((section) => section.getAttribute('aria-label'))).toEqual([
+      'Top summary metrics',
+      'Core trends and comparisons',
+      'Composition, flows and geography',
+      'Detailed chart values',
+    ])
   })
 
   it('loads saved dashboards and renders an on-demand evidence-backed report', async () => {
@@ -126,6 +259,14 @@ describe('dashboards', () => {
     expect(api.getProjects).not.toHaveBeenCalled()
   })
 
+  it('shows remaining rolling dashboard generations and the next reset time', async () => {
+    render(<Dashboards />)
+
+    expect(await screen.findByText(/4 of 5 dashboard generations available in this rolling 7-day period/)).toBeTruthy()
+    expect(screen.getByText(/Next slot:/)).toBeTruthy()
+    expect(api.getDashboardQuota).toHaveBeenCalled()
+  })
+
   it('opens source tables and applies a chat edit to the selected dashboard', async () => {
     const saved = {
       ...dashboard,
@@ -148,7 +289,7 @@ describe('dashboards', () => {
     })
     render(<Dashboards />)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit with chat' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Design dashboard' }))
     expect(screen.queryByRole('complementary', { name: 'Dashboard data' })).toBeNull()
     expect(api.getDatasetFile).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Show data' }))
@@ -156,17 +297,17 @@ describe('dashboards', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide data' }))
     expect(screen.queryByRole('complementary', { name: 'Dashboard data' })).toBeNull()
     expect(await screen.findByRole('heading', { name: 'Revenue by region' })).toBeTruthy()
-    fireEvent.change(screen.getByLabelText('Dashboard message'), { target: { value: 'Rename this dashboard to "Regional sales"' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    fireEvent.change(screen.getByLabelText('Dashboard design prompt'), { target: { value: 'Rename this dashboard to "Regional sales"' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply prompt' }))
 
     expect(await screen.findByText(/Renamed the dashboard to/)).toBeTruthy()
     expect(api.updateDashboardPresentation).toHaveBeenCalledWith(saved.id, { title: 'Regional sales' })
     expect(screen.getByRole('heading', { name: 'Regional sales' })).toBeTruthy()
 
-    fireEvent.change(screen.getByLabelText('Dashboard message'), {
+    fireEvent.change(screen.getByLabelText('Dashboard design prompt'), {
       target: { value: 'Change the color into black as the dashboard background and labels into white and grey' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply prompt' }))
     expect(await screen.findByText('Changed the background to black and labels to white and grey.')).toBeTruthy()
     expect(api.updateDashboardPresentation).toHaveBeenLastCalledWith(saved.id, {
       background_color: '#000000',
@@ -176,10 +317,10 @@ describe('dashboards', () => {
     expect(api.createConversation).not.toHaveBeenCalled()
     expect(api.sendDashboardMessage).not.toHaveBeenCalled()
 
-    fireEvent.change(screen.getByLabelText('Dashboard message'), {
+    fireEvent.change(screen.getByLabelText('Dashboard design prompt'), {
       target: { value: 'yes i asking you to use black as dashbaord background color where white as labels' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply prompt' }))
     expect(await screen.findByText('Changed the background to black and labels to white.')).toBeTruthy()
     expect(api.updateDashboardPresentation).toHaveBeenLastCalledWith(saved.id, {
       background_color: '#000000',
@@ -189,8 +330,8 @@ describe('dashboards', () => {
     expect(api.createConversation).not.toHaveBeenCalled()
     expect(api.sendDashboardMessage).not.toHaveBeenCalled()
 
-    fireEvent.change(screen.getByLabelText('Dashboard message'), { target: { value: 'What does this chart show?' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    fireEvent.change(screen.getByLabelText('Dashboard design prompt'), { target: { value: 'What does this chart show?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply prompt' }))
     expect(await screen.findByText('The chart shows revenue by region.')).toBeTruthy()
     expect(api.createConversation).toHaveBeenCalledWith({ title: 'Dashboard · Regional sales', dataset_id: 1 })
     expect(api.sendDashboardMessage).toHaveBeenCalledWith(

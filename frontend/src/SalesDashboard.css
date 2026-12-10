@@ -46,6 +46,18 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.sales-chart-slot {
+  min-width: 0;
+}
+
+.sales-charts[data-layout="wide"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.sales-charts[data-layout="stacked"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .sales-kpi,
 .sales-chart {
   min-width: 0;
@@ -118,6 +130,10 @@
   stroke-width: 2.5;
 }
 
+.sales-histogram-bar {
+  fill: var(--chart-blue);
+}
+
 .sales-region-list,
 .sales-category-legend,
 .sales-chart-data ul {
@@ -187,6 +203,13 @@
   content: '';
 }
 
+.sales-pie {
+  display: block;
+  width: 100%;
+  max-width: 160px;
+  height: auto;
+}
+
 .sales-category-legend li {
   grid-template-columns: 10px 1fr auto;
   gap: 7px;
@@ -240,6 +263,12 @@
 @media (max-width: 800px) {
   .sales-charts {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 801px) and (max-width: 1040px) {
+  .sales-charts[data-layout="wide"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

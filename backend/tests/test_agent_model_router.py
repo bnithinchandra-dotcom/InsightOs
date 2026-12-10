@@ -320,7 +320,8 @@ class ModelRouterTests(unittest.TestCase):
             with self.assertRaises(ProviderError) as raised:
                 router.complete("orchestrator", request)
 
-        self.assertEqual(raised.exception.code, "provider_timeout")
+        self.assertEqual(raised.exception.code, "provider_queue_timeout")
+        self.assertEqual(raised.exception.telemetry.failure_reason, "provider_queue_timeout")
         self.assertTrue(raised.exception.retryable)
         self.provider.complete.assert_not_called()
         lock.release()

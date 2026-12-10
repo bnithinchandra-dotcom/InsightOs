@@ -9,9 +9,23 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from anyio import CancelScope
+
 from app.agent.contracts import ProviderError
 
 logger = logging.getLogger(__name__)
+
+
+async def wait_for_owned_worker(worker: asyncio.Task) -> asyncio.CancelledError | None:
+    cancellation = None
+    # A thread operation cannot be cancelled. Keep ownership until it finishes.
+    with CancelScope(shield=True):
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError as error:
+                cancellation = error
+    return cancellation
 
 
 ModelLifecycleState = Literal[
@@ -56,6 +70,7 @@ class ModelLifecycleManager:
         self._condition = threading.Condition(threading.RLock())
         self._state: ModelLifecycleState = "inactive"
         self._active_model: str | None = None
+        self._uncertain_model: str | None = None
         self._leases = 0
         self._activation_duration_ms: float | None = None
         self._release_duration_ms: float | None = None
@@ -64,7 +79,7 @@ class ModelLifecycleManager:
     @property
     def active_model(self) -> str | None:
         with self._condition:
-            return self._active_model
+            return self._uncertain_model or self._active_model
 
     def snapshot(self) -> ModelLifecycleSnapshot:
         with self._condition:
@@ -144,7 +159,7 @@ class ModelLifecycleManager:
                 self._condition.notify_all()
                 if release_after:
                     try:
-                        self.release()
+                        self.release(require_acknowledgement=True)
                     except BaseException as cleanup_error:
                         logger.error(
                             "Model release failed after generation error (code=%s)",
@@ -168,11 +183,28 @@ class ModelLifecycleManager:
         release_after: bool = True,
     ) -> AsyncGenerator[None, None, None]:
         lease = self.generation_lease(model, release_after=release_after)
-        await asyncio.to_thread(lease.__enter__)
+        enter = asyncio.create_task(asyncio.to_thread(lease.__enter__))
+        try:
+            await asyncio.shield(enter)
+        except asyncio.CancelledError as error:
+            # Entry can still succeed after cancellation. In that case this
+            # request owns the lease and must exit it before returning.
+            try:
+                await wait_for_owned_worker(enter)
+                enter.result()
+            except Exception:
+                logger.exception("Model lease entry failed during stream cancellation")
+            else:
+                exit_worker = asyncio.create_task(
+                    asyncio.to_thread(lease.__exit__, type(error), error, error.__traceback__)
+                )
+                await wait_for_owned_worker(exit_worker)
+                exit_worker.result()
+            raise
         try:
             yield
         except BaseException as error:
-            await asyncio.shield(
+            exit_worker = asyncio.create_task(
                 asyncio.to_thread(
                     lease.__exit__,
                     type(error),
@@ -180,15 +212,23 @@ class ModelLifecycleManager:
                     error.__traceback__,
                 )
             )
+            cancellation = await wait_for_owned_worker(exit_worker)
+            exit_worker.result()
+            if cancellation is not None:
+                raise cancellation
             raise
         else:
-            await asyncio.shield(
+            exit_worker = asyncio.create_task(
                 asyncio.to_thread(lease.__exit__, None, None, None)
             )
+            cancellation = await wait_for_owned_worker(exit_worker)
+            exit_worker.result()
+            if cancellation is not None:
+                raise cancellation
 
-    def release(self) -> ModelLifecycleSnapshot:
+    def release(self, *, require_acknowledgement: bool = False) -> ModelLifecycleSnapshot:
         with self._condition:
-            model = self._active_model
+            model = self._uncertain_model or self._active_model
             if model is None:
                 self._state = "inactive"
                 return self.snapshot()
@@ -206,7 +246,7 @@ class ModelLifecycleManager:
             started = time.perf_counter()
             try:
                 loaded = self._provider.loaded_models()
-                if model in loaded:
+                if model in loaded or self._uncertain_model is not None or require_acknowledgement:
                     self._provider.unload_model(model)
                     loaded = self._provider.loaded_models()
                     if model in loaded:
@@ -215,6 +255,7 @@ class ModelLifecycleManager:
                             f"Ollama still reports {model!r} as resident after release.",
                         )
             except BaseException as error:
+                self._uncertain_model = model
                 self._state = (
                     "failed" if isinstance(error, Exception) else "cancelled"
                 )
@@ -223,9 +264,11 @@ class ModelLifecycleManager:
                 raise
             self._release_duration_ms = (time.perf_counter() - started) * 1000
             self._active_model = None
+            self._uncertain_model = None
             self._state = "inactive"
             self._last_error = None
-            return self.snapshot()
+            return ModelLifecycleSnapshot("inactive", None, loaded, self._activation_duration_ms,
+                                          self._release_duration_ms, None)
 
     def _activate_locked(self, model: str) -> None:
         deadline = time.monotonic() + self._transition_timeout_seconds
@@ -239,6 +282,15 @@ class ModelLifecycleManager:
                 )
             self._condition.wait(remaining)
 
+        if self._uncertain_model is not None:
+            try:
+                self.release(require_acknowledgement=True)
+            except Exception:
+                raise ProviderError(
+                    "provider_model_release_unverified",
+                    "The previous model release could not be verified. Inference is temporarily unavailable.",
+                ) from None
+
         previous = self._active_model
         started = time.perf_counter()
         self._state = "activating"
@@ -246,6 +298,7 @@ class ModelLifecycleManager:
             loaded = self._provider.loaded_models()
             if previous is not None and previous != model and previous in loaded:
                 self._state = "releasing"
+                self._uncertain_model = previous
                 self._provider.unload_model(previous)
                 if previous in self._provider.loaded_models():
                     raise ProviderError(
@@ -253,6 +306,7 @@ class ModelLifecycleManager:
                         f"Ollama still reports {previous!r} as resident during model switching.",
                     )
                 self._active_model = None
+                self._uncertain_model = None
         except BaseException as error:
             self._state = "failed" if isinstance(error, Exception) else "cancelled"
             self._last_error = str(error) if isinstance(error, Exception) else None

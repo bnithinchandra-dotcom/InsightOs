@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import ConversationWorkspace from './ConversationWorkspace'
+import ConversationWorkspace, { CleaningArtifactCard } from './ConversationWorkspace'
 
 const conversation = {
   id: 12,
@@ -131,6 +131,11 @@ describe('conversation workspace', () => {
 
     render(<ConversationWorkspace />)
     const input = await screen.findByLabelText('Your message')
+    const viewport = input.closest('.conversation-main').querySelector('.conversation-messages')
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 600, configurable: true },
+      clientHeight: { value: 200, configurable: true },
+    })
     vi.useFakeTimers()
     fireEvent.change(input, { target: { value: 'Explain what data means.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
@@ -147,11 +152,20 @@ describe('conversation workspace', () => {
       'Still working — the complete response will appear after validation.',
     )).toBeTruthy()
     expect(screen.queryByText('The stored profile is ready.')).toBeNull()
+    expect(within(viewport).getByText('Explain what data means.')).toBeTruthy()
+    expect(viewport.scrollTop).toBe(600)
+
+    viewport.scrollTop = 20
+    fireEvent.scroll(viewport)
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeTruthy()
 
     await act(async () => {
       releaseResponse()
       await Promise.resolve()
     })
+    expect(viewport.scrollTop).toBe(20)
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to latest' }))
+    expect(viewport.scrollTop).toBe(600)
   })
 
   it('uploads a source from the plus menu and opens Visualization for verified EDA', async () => {
@@ -223,11 +237,11 @@ describe('conversation workspace', () => {
     expect(canvas.getByText('amount · Mean')).toBeTruthy()
     expect(canvas.getByRole('img', { name: 'amount distribution' })).toBeTruthy()
     expect(steps).toEqual(['dataset', 'upload', 'normalize', 'conversation', 'prompt'])
-    fireEvent.click(canvas.getByRole('button', { name: 'Conversation' }))
+    fireEvent.click(canvas.getByRole('button', { name: 'Close workspace' }))
     expect(screen.queryByLabelText('Visualization Canvas')).toBeNull()
   })
 
-  it('shows configured and executed model roles for a saved workflow', async () => {
+  it('keeps model configuration available and hides saved execution traces', async () => {
     const models = {
       orchestrator: 'qwen3:8b',
       data_intelligence: 'qwen3:4b-instruct',
@@ -256,7 +270,7 @@ describe('conversation workspace', () => {
       if (pathname === `/api/v1/chat/conversations/${conversation.id}`) {
         return jsonResponse({
           ...conversation,
-          total_messages: 1,
+          total_messages: 3,
           messages: [{
             id: 23,
             role: 'assistant',
@@ -272,6 +286,31 @@ describe('conversation workspace', () => {
                 },
               }],
             },
+          }, {
+            id: 24,
+            role: 'assistant',
+            content: 'This chat path cannot compute totals.',
+            metadata: {
+              execution_status: 'failed',
+              warnings: ['No registered chat tool computes the requested metric.'],
+              structured_results: [{
+                tool: 'orchestration_trace',
+                summary: 'Internal run summary',
+                data: { outcome: 'unsupported', contract_version: 1, task_id: 'private-task-id' },
+              }],
+            },
+          }, {
+            id: 25,
+            role: 'assistant',
+            content: 'Timed out after the report attempt.',
+            metadata: {
+              execution_status: 'partial',
+              error_code: 'provider_timeout',
+              structured_results: [
+                { tool: 'list_files', status: 'succeeded', summary: 'Found 1 dataset file.' },
+                { tool: 'generate_evidence_report', status: 'failed', error_code: 'invalid_join_order' },
+              ],
+            },
           }],
         })
       }
@@ -284,10 +323,14 @@ describe('conversation workspace', () => {
     expect(configuration.getByText('qwen3:8b')).toBeTruthy()
     expect(configuration.getAllByText('qwen3:4b-instruct')).toHaveLength(2)
     expect(configuration.getAllByText('candidate · validation pending')).toHaveLength(3)
-    const workflow = within(await screen.findByLabelText('Workflow model roles'))
-    expect(workflow.getByText('qwen3:0.6b')).toBeTruthy()
-    expect(workflow.getAllByText('completed')).toHaveLength(4)
-    expect(screen.getByText('EDA completed. Mean 25.')).toBeTruthy()
+    expect(await screen.findByText('EDA completed. Mean 25.')).toBeTruthy()
+    expect(screen.queryByLabelText('Workflow model roles')).toBeNull()
+    expect(screen.queryByText('The workflow completed.')).toBeNull()
+    expect(screen.getByText('I couldn’t complete that analysis in chat. Try asking for a dataset summary or a data quality check.')).toBeTruthy()
+    expect(screen.queryByText(/No registered chat tool|private-task-id|This chat path cannot compute/)).toBeNull()
+    expect(screen.getByText(/Specify the starting table and the matching columns/)).toBeTruthy()
+    expect(screen.queryByText('Found 1 dataset file.')).toBeNull()
+    expect(screen.queryByText('Partial result')).toBeNull()
   })
 
   it('creates a conversation, sends a message, and displays the persisted result', async () => {
@@ -323,7 +366,7 @@ describe('conversation workspace', () => {
     expect(request).toBeTruthy()
   })
 
-  it('labels prepared, blocked, and repaired orchestrator outcomes clearly', async () => {
+  it('hides internal workflow results and renders dashboard clarification', async () => {
     const defaultFetch = globalThis.fetch.getMockImplementation()
     globalThis.fetch.mockImplementation(async (input, options = {}) => {
       const url = new URL(String(input), window.location.origin)
@@ -363,6 +406,14 @@ describe('conversation workspace', () => {
                   summary: 'The response was repaired before dispatch.',
                   data: { repair_attempts: 1 },
                 },
+                {
+                  type: 'pending_clarification',
+                  status: 'pending',
+                  workflow_id: 'dashboard-workflow',
+                  questions: ['Which column should measure student performance?'],
+                },
+                { status: 'pending', summary: 'An older unlabelled result.' },
+                null,
               ],
               warnings: [],
             },
@@ -375,10 +426,15 @@ describe('conversation workspace', () => {
 
     render(<ConversationWorkspace selectedConversationId={conversation.id} />)
 
-    expect(await screen.findByText('The handoff was not dispatched.')).toBeTruthy()
-    expect(screen.getByText('Specialist handoff prepared — not dispatched')).toBeTruthy()
-    expect(screen.getByText('Specialist handoff blocked')).toBeTruthy()
-    expect(screen.getByText('Orchestrator response repaired before dispatch')).toBeTruthy()
+    expect(await screen.findByText('I need one more detail before I can continue.')).toBeTruthy()
+    expect(screen.queryByText('Specialist handoff prepared — not dispatched')).toBeNull()
+    expect(screen.queryByText('Specialist handoff blocked')).toBeNull()
+    expect(screen.queryByText('Orchestrator response repaired before dispatch')).toBeNull()
+    expect(screen.queryByText('Show technical details')).toBeNull()
+    expect(screen.getByText('Clarification needed')).toBeTruthy()
+    expect(screen.getByText('Which column should measure student performance?')).toBeTruthy()
+    expect(screen.getByText('Assistant result')).toBeTruthy()
+    expect(screen.getByLabelText('Your message')).toBeTruthy()
   })
 
   it('creates a dashboard and saves a completed Assistant report by reference', async () => {
@@ -484,7 +540,7 @@ describe('conversation workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     expect(await screen.findByText('The verified report is ready.')).toBeTruthy()
-    fireEvent.click(screen.getByText('generate evidence report result'))
+    expect(screen.getByText('Analysis report')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Save verified report to dashboard' }))
     fireEvent.change(await screen.findByLabelText('Save this report to dashboard'), {
       target: { value: '__create_dashboard__' },
@@ -939,7 +995,7 @@ describe('conversation workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     const failure = await screen.findByRole('alert')
-    expect(failure.textContent).toContain('returned an empty response')
+    expect(failure.textContent).toBe('I couldn’t complete this request. Please try again.')
     expect(input.value).toBe('')
     expect(screen.getByRole('button', { name: 'Send message' }).disabled).toBe(true)
 
@@ -1133,7 +1189,19 @@ it('displays human-readable error when analytics capabilities return 404', async
 
     expect(await screen.findByLabelText('Visualization Canvas')).toBeTruthy()
     expect(screen.getAllByRole('heading', { name: 'Monthly revenue' }).length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation' }))
+    const workspace = screen.getByLabelText('InsightOS assistant')
+    fireEvent.change(screen.getByLabelText('Your message'), { target: { value: 'Unsaved follow-up' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Close Assistant' }))
+    expect(workspace.dataset.assistantHidden).toBe('true')
+    expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Close Data Explorer' }))
+    expect(workspace.dataset.dataHidden).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: 'Open Data Explorer' }))
+    expect(workspace.dataset.dataHidden).toBe('false')
+    fireEvent.click(screen.getByRole('button', { name: 'Open Assistant' }))
+    expect(workspace.dataset.assistantHidden).toBe('false')
+    expect(screen.getByLabelText('Your message').value).toBe('Unsaved follow-up')
+    fireEvent.click(screen.getByRole('button', { name: 'Close workspace' }))
     expect(screen.queryByLabelText('Visualization Canvas')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Open workspace' }))
     expect(screen.getByLabelText('Visualization Canvas')).toBeTruthy()
@@ -1149,5 +1217,80 @@ it('displays human-readable error when analytics capabilities return 404', async
     workspace.rerender(<ConversationWorkspace newConversationRequest={1} />)
 
     expect(await screen.findByRole('heading', { name: 'What can I help you with?' })).toBeTruthy()
+  })
+
+  it('renders cleaning comparison missing values, numeric summaries, and unavailable states', async () => {
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = new URL(String(input), window.location.origin)
+      if (url.pathname.endsWith('/comparison')) {
+        return jsonResponse({
+          original: {
+            row_count: 0,
+            column_count: 2,
+            duplicate_row_count: 0,
+            numeric: {
+              amount: { status: 'unavailable', valid_count: 0 },
+              mixed: { status: 'available', valid_count: 2, min: 1, max: 3, mean: 2, median: 2 },
+            },
+          },
+          cleaned: {
+            row_count: 0,
+            column_count: 2,
+            duplicate_row_count: 0,
+            numeric: {
+              amount: { status: 'unavailable', valid_count: 0 },
+              mixed: { status: 'available', valid_count: 2, min: 1, max: 2, mean: 1.5, median: 1.5 },
+            },
+          },
+          differences: {
+            columns_removed: [],
+            columns_added: [],
+            missing_value_changes: {
+              amount: { before: 0, after: 0 },
+              status: { before: 2, after: 1 },
+            },
+            type_changes: [],
+          },
+          operations: [{ operation_id: 'da.missing_value_handling' }],
+        })
+      }
+      return jsonResponse({}, 404)
+    })
+
+    render(<CleaningArtifactCard artifact={{
+      dataset_id: 7,
+      file_id: 11,
+      execution_id: 21,
+      cleaned_file_id: 12,
+      table_name: 'Cleaned dataset',
+      rows: 0,
+      csv_available: false,
+    }} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare with original' }))
+    expect(await screen.findByText(/Missing values:/)).toBeTruthy()
+    expect(screen.getByText(/status: 2 → 1/)).toBeTruthy()
+    expect(screen.getByText(/amount: unavailable/)).toBeTruthy()
+    expect(screen.getByText(/mixed: min 1 → 1/)).toBeTruthy()
+  })
+
+  it('renders cleaning comparison errors', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ detail: { message: 'Cleaning provenance is unavailable.' } }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    render(<CleaningArtifactCard artifact={{
+      dataset_id: 7,
+      file_id: 11,
+      execution_id: 21,
+      cleaned_file_id: 12,
+      table_name: 'Cleaned dataset',
+      rows: 2,
+      csv_available: false,
+    }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Compare with original' }))
+    expect(await screen.findByText('Cleaning provenance is unavailable.')).toBeTruthy()
   })
 })

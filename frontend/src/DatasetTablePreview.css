@@ -1,0 +1,41 @@
+﻿.dataset-table-preview {
+  max-width: 100%;
+  min-width: 0;
+  margin-block: 1rem;
+}
+
+.dataset-table-scroll {
+  overflow: auto;
+  max-height: 26rem;
+  border: 1px solid var(--border);
+  border-radius: .6rem;
+}
+
+.dataset-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: .875rem;
+}
+
+.dataset-table-scroll :is(th, td) {
+  min-width: 7rem;
+  max-width: 20rem;
+  padding: .65rem .8rem;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.dataset-table-scroll th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-secondary, var(--bg-primary));
+}
+
+.dataset-table-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .65rem;
+  margin-top: .8rem;
+}

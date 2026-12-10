@@ -21,6 +21,7 @@ MAX_ANALYTICS_DECODED_BYTES = 32 * 1024 * 1024
 MAX_ANALYTICS_JOIN_BYTES = 64 * 1024 * 1024
 MAX_RECOMMENDATIONS = 50
 MAX_PROFILE_ROWS = 1_000
+MAX_SINGLE_SOURCE_TOP_N = 100
 _ALIAS_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
 
 
@@ -80,11 +81,16 @@ class _Frame:
     estimated_bytes: int
 
 
-def _validate_sources(sources: list[AnalyticsSource]) -> None:
-    if not isinstance(sources, list) or not 2 <= len(sources) <= MAX_ANALYTICS_SOURCES:
+def _validate_sources(
+    sources: list[AnalyticsSource],
+    *,
+    allow_single_source: bool = False,
+) -> None:
+    minimum_sources = 1 if allow_single_source else 2
+    if not isinstance(sources, list) or not minimum_sources <= len(sources) <= MAX_ANALYTICS_SOURCES:
         raise MultiDatasetAnalyticsError(
             "invalid_source_count",
-            f"Select 2 to {MAX_ANALYTICS_SOURCES} dataset files.",
+            f"Select {minimum_sources} to {MAX_ANALYTICS_SOURCES} dataset files.",
         )
     aliases: set[str] = set()
     total_rows = 0
@@ -709,7 +715,11 @@ def _aggregate(
             if metric.operation == "count":
                 value = state["count"]
             elif metric.operation == "sum":
-                value = _json_value(state.get("sum", Decimal(0)))
+                value = (
+                    _json_value(state["sum"])
+                    if state["count"]
+                    else None
+                )
             elif metric.operation == "average":
                 if state["count"]:
                     with localcontext() as context:
@@ -749,7 +759,7 @@ def execute_join_aggregation(
     dimensions: list[JoinKey],
     metrics: list[Metric],
 ) -> dict[str, Any]:
-    _validate_sources(sources)
+    _validate_sources(sources, allow_single_source=True)
     if not isinstance(joins, list) or len(joins) != len(sources) - 1:
         raise MultiDatasetAnalyticsError(
             "invalid_join_plan",
@@ -899,4 +909,136 @@ def execute_join_aggregation(
     result["execution_fingerprint"] = hashlib.sha256(
         identity.encode("utf-8")
     ).hexdigest()
+    return result
+
+
+def execute_single_source_analysis(
+    source: AnalyticsSource,
+    operation: str,
+    *,
+    column: str | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Run bounded, read-only analysis on one verified normalized table."""
+    _validate_sources([source], allow_single_source=True)
+    supported = {
+        "overview", "missing", "duplicates", "sum", "average",
+        "minimum", "maximum", "distribution", "date_range", "monthly_count",
+    }
+    if operation not in supported:
+        raise MultiDatasetAnalyticsError("invalid_operation", "Unsupported single-source operation.")
+    table = source.table
+    needs_column = operation in {
+        "sum", "average", "minimum", "maximum", "distribution",
+        "date_range", "monthly_count",
+    }
+    if needs_column != (column is not None):
+        raise MultiDatasetAnalyticsError("invalid_column", "This operation requires exactly one column when applicable.")
+    if column is not None and column not in table.column_names:
+        raise MultiDatasetAnalyticsError("missing_column", "The selected column does not exist.")
+    if operation == "distribution":
+        if type(limit) is not int or not 1 <= limit <= MAX_SINGLE_SOURCE_TOP_N:
+            raise MultiDatasetAnalyticsError("invalid_limit", "Top-N must be between 1 and 100.")
+    elif limit is not None:
+        raise MultiDatasetAnalyticsError("invalid_limit", "A limit applies only to distributions.")
+
+    row_count = table.num_rows
+    if operation in {"sum", "average", "minimum", "maximum"}:
+        family = _type_family(table.schema.field(column).type)
+        if family not in {"integer", "float", "decimal"}:
+            raise MultiDatasetAnalyticsError("invalid_metric_type", "A numeric column is required.")
+        result = execute_join_aggregation(
+            [source], [], [],
+            [Metric("value", operation, JoinKey(source.alias, column))],
+        )
+        value = result["results"][0]["value"]
+        details = {
+            "value": value,
+            "valid_count": result["result_evidence"][0]["metrics"][0]["valid_count"],
+            "missing_count": result["result_evidence"][0]["metrics"][0]["missing_count"],
+        }
+    elif operation == "overview":
+        details = {
+            "column_count": table.num_columns,
+            "columns": [
+                {"name": field.name, "detected_type": str(field.type),
+                 "classification": (
+                     "numeric" if _type_family(field.type) in {"integer", "float", "decimal"}
+                     else "date-like" if _type_family(field.type) == "datetime"
+                     else "categorical" if _type_family(field.type) in {"string", "boolean"}
+                     else "other"
+                 )}
+                for field in table.schema
+            ],
+        }
+    elif operation == "missing":
+        counts = [
+            {"column": name, "count": table[name].null_count,
+             "percentage": 100 * table[name].null_count / row_count if row_count else 0.0}
+            for name in table.column_names
+        ]
+        details = {"columns": counts}
+    elif operation == "duplicates":
+        seen: set[Any] = set()
+        repeated = 0
+        for row in zip(*(table[name].to_pylist() for name in table.column_names)):
+            key = tuple(_hashable_key(value) for value in row)
+            if key in seen:
+                repeated += 1
+            else:
+                seen.add(key)
+        details = {
+            "count": repeated,
+            "percentage": 100 * repeated / row_count if row_count else 0.0,
+            "definition": "rows beyond the first occurrence",
+        }
+    elif operation == "distribution":
+        values = table[column].to_pylist()
+        counts = Counter(_hashable_key(value) for value in values if value is not None)
+        null_count = sum(value is None for value in values)
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], repr(item[0])))
+        details = {
+            "values": [
+                {"value": _json_value(value), "count": count,
+                 "percentage": 100 * count / row_count if row_count else 0.0}
+                for value, count in ordered[:limit]
+            ],
+            "null_count": null_count,
+            "denominator": row_count,
+            "null_treatment": "excluded from ranking; included in percentage denominator",
+        }
+    else:
+        data_type = table.schema.field(column).type
+        if _type_family(data_type) != "datetime":
+            raise MultiDatasetAnalyticsError("invalid_date_type", "A verified date or timestamp column is required.")
+        values = table[column].to_pylist()
+        valid = [value for value in values if value is not None]
+        if operation == "date_range":
+            details = {
+                "earliest": _json_value(min(valid)) if valid else None,
+                "latest": _json_value(max(valid)) if valid else None,
+                "valid_count": len(valid),
+                "null_count": row_count - len(valid),
+            }
+        else:
+            counts = Counter(value.strftime("%Y-%m") for value in valid)
+            details = {
+                "months": [{"month": month, "count": counts[month]} for month in sorted(counts)],
+                "valid_count": len(valid),
+                "null_count": row_count - len(valid),
+            }
+
+    result = {
+        "operation": operation,
+        "column": column,
+        "limit": limit,
+        "input_sources": [{
+            "alias": source.alias, "dataset_id": source.dataset_id,
+            "file_id": source.file_id, "table_index": source.table_index,
+            "source_sha256": source.checksum, "row_count": row_count,
+        }],
+        "result": details,
+    }
+    identity = json.dumps(result, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    result["execution_fingerprint"] = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return result

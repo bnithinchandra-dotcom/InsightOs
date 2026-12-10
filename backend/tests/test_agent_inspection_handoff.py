@@ -453,9 +453,9 @@ class InspectionHandoffTests(unittest.TestCase):
         file_record, profile, quality, _operations = inspection_inputs()
 
         class FakeMain:
-            get_dataset_file = staticmethod(lambda *_args: file_record)
-            get_dataset_file_profile = staticmethod(lambda *_args: profile)
-            get_dataset_file_quality_analysis = staticmethod(lambda *_args: quality)
+            get_dataset_file = staticmethod(lambda *_args, **_kwargs: file_record)
+            get_dataset_file_profile = staticmethod(lambda *_args, **_kwargs: profile)
+            get_dataset_file_quality_analysis = staticmethod(lambda *_args, **_kwargs: quality)
             list_dataset_schema_analyses = staticmethod(
                 lambda *_args, **_kwargs: {
                     "items": [
@@ -468,10 +468,10 @@ class InspectionHandoffTests(unittest.TestCase):
                 }
             )
             get_dataset_schema_analysis = staticmethod(
-                lambda *_args: schema_record()
+                lambda *_args, **_kwargs: schema_record()
             )
             list_preprocessing_operations = staticmethod(
-                lambda: {
+                lambda **_kwargs: {
                     "operations": inspection_inputs()[3],
                     "total": 1,
                 }
@@ -481,6 +481,7 @@ class InspectionHandoffTests(unittest.TestCase):
             _output, result, _label = ToolRegistry().execute(
                 "get_inspection_handoff",
                 {"dataset_id": 7, "file_id": 11},
+                context={"owner_user_id": 1},
             )
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(result.data["schema_version"], 1)

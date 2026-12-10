@@ -27,6 +27,7 @@ from app.parsing import (
     _iter_xml_records,
     _check_json_source_depth,
     get_parse_limits,
+    iter_delimited_rows,
     parse_dataset_file,
 )
 
@@ -363,9 +364,8 @@ def _read_csv_table(path: Path, detected_format: str, parsed_columns: list[dict]
             ) as source:
                 reader = csv.reader(source, delimiter=delimiter, strict=True)
                 next(reader, None)
-                for row in reader:
-                    yield row
-        except (OSError, UnicodeError, csv.Error):
+                yield from iter_delimited_rows(reader, len(parsed_columns))
+        except (OSError, UnicodeError, csv.Error, ParsingError):
             raise NormalizationError(
                 "invalid_source",
                 "Delimited source could not be reread consistently for normalization.",

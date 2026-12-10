@@ -391,6 +391,27 @@ def _read_non_whitespace_prefix(stream: BinaryIO) -> bytes:
         stream.seek(position)
 
 
+def iter_delimited_rows(reader, width: int):
+    """Ignore trailing blank lines while rejecting blank lines inside data."""
+    first_blank = None
+    for row in reader:
+        if not row:
+            if first_blank is None:
+                first_blank = reader.line_num
+            continue
+        if first_blank is not None:
+            _fail(
+                "malformed_delimited_text",
+                f"Record {first_blank} has 0 fields; the header has {width}.",
+            )
+        if len(row) != width:
+            _fail(
+                "malformed_delimited_text",
+                f"Record {reader.line_num} has {len(row)} fields; the header has {width}.",
+            )
+        yield row
+
+
 def _read_delimited(
     filename: str,
     stream: BinaryIO,
@@ -452,13 +473,7 @@ def _read_delimited(
         )
         profile_table = profiler.add_table(None, [column.as_dict() for column in stats])
         row_count = 0
-        for row in reader:
-            if len(row) != len(headers):
-                _fail(
-                    "malformed_delimited_text",
-                    f"Record {reader.line_num} has {len(row)} fields; "
-                    f"the header has {len(headers)}.",
-                )
+        for row in iter_delimited_rows(reader, len(headers)):
             row_count += 1
             if row_count > limits.max_rows:
                 _fail(

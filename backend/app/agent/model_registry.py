@@ -75,7 +75,7 @@ class ModelEntry:
     model_id: str
 
     # Provider runtime that hosts this model.
-    provider: Literal["ollama", "openai_compatible"]
+    provider: Literal["ollama"]
 
     # Human-readable description of model purpose.
     description: str

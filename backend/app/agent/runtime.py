@@ -5,6 +5,7 @@ import logging
 import math
 import re
 from dataclasses import replace
+from time import perf_counter
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -50,6 +51,7 @@ from app.agent.specialist_agents import SpecialistInputContract
 from app.agent.slim_orchestrator import (
     ENGINE_OPERATION_TOOLS,
     SLIM_ORCHESTRATOR_INSTRUCTIONS,
+    PlainChatTurn,
     SlimOrchestratorTurn,
     build_tool_retry_state,
     final_response_length_issue,
@@ -104,6 +106,7 @@ Safety and evidence rules:
 - Plan each workspace operation from its requested outcome and prerequisites. Inspect the selected file when its schema or readiness is unknown. Use normalization to prepare a file when the user requests it. Run EDA against verified normalized data with the requested columns. If an explicit EDA request needs normalization first, explain that dependency and ask before scheduling the write. A request to clean or transform values requires an available preprocessing operation and its required approvals; normalization alone does not apply those transformations.
 - EDA supports only the configured univariate, bivariate, and multivariate descriptions. Monthly forecasting is a separate deterministic engine operation; report its predictions and measured holdout metrics only from an actual persisted forecast result.
 - For dataset understanding, prefer the structured inspection handoff when a dataset file is identified. Preserve its unknown, stale, and inferred states; do not describe relationship hypotheses as confirmed joins.
+  - For explicit single-file overview, missing-value, duplicate, numeric sum/average/minimum/maximum, categorical top-N, and verified date requests, use the deterministic single-source analytics tool with the selected dataset and file. For explicit count or sum grouped by a category, use the existing deterministic grouped analytics tool with exactly one source and no joins. For multi-source analysis, use only user-approved exact join keys. Report numeric values only from validated deterministic results.
 - Revenue is income before costs; expenses are outflows; profit equals revenue minus expenses, not an outflow. Profit margin (%) equals profit divided by revenue, multiplied by 100. If revenue is missing or zero, do not calculate a margin.
 - When planning a financial analysis, identify required date, revenue, and expense/cost fields. If no file or schema is available, say the actual columns cannot be confirmed and describe field roles conditionally. Check date parsing and numeric values; flag missing, invalid, or nonnumeric inputs rather than inventing or silently imputing data. Group valid records by calendar month, calculate profit as revenue minus expenses, and calculate margin only for valid positive revenue. Zero revenue makes margin mathematically undefined; zero profit with positive revenue gives 0%. Flag negative revenue for validation or business-policy review and defer its treatment until the applicable policy is known; do not automatically classify it as invalid or exclude it without that policy. Do not claim division by a negative number is mathematically undefined. Negative profit with positive revenue yields a negative margin.
 - For a churn-rate request, identify missing customer count, churn count, and time period separately; never invent a rate.
@@ -139,6 +142,7 @@ def _slim_contract_prompt(
     focused_eda: bool = False,
     plain_chat: bool = False,
     dashboard_chat: bool = False,
+    compact_chat: bool = False,
 ) -> str:
     if plain_chat:
         scope = (
@@ -148,6 +152,15 @@ def _slim_contract_prompt(
             if dashboard_chat
             else "You have no workspace data or tools in this conversation."
         )
+        if compact_chat:
+            return (
+                "Answer directly in one to three sentences in the JSON response field. "
+                "Use the conversation history to understand follow-up questions. "
+                "Prefer decision answer when the question can be answered. "
+                "If essential information is missing, use clarify, address the user directly, "
+                "and include your clarification questions. "
+                "You may abstain if you cannot answer. " + scope
+            )
         return (
             "Answer the user's question directly. Return one JSON object matching "
             "the supplied response schema. Use decision 'answer', a short intent, and "
@@ -666,13 +679,36 @@ def _bounded_history(
     settings: AgentSettings,
     *,
     max_messages: int | None = None,
+    history_class: str = "normal",
 ) -> tuple[tuple[ProviderMessage, ...], bool]:
+    if history_class != "normal":
+        return (), bool(messages)
     message_limit = min(
         settings.max_history_messages,
         MAX_HISTORY_MESSAGES,
         max_messages or MAX_HISTORY_MESSAGES,
     )
     selected = messages[-message_limit:]
+    # Marked legacy streaming-test replies are quarantined together with their
+    # immediately preceding user turn. This prevents a completed test prompt
+    # and reply pair from entering ordinary provider context.
+    quarantined_indexes: set[int] = set()
+    for index, item in enumerate(selected):
+        metadata = item.get("metadata")
+        if (
+            item.get("role") == "assistant"
+            and isinstance(metadata, dict)
+            and metadata.get("stream_test") is True
+        ):
+            quarantined_indexes.add(index)
+            if index > 0 and selected[index - 1].get("role") == "user":
+                quarantined_indexes.add(index - 1)
+    if quarantined_indexes:
+        selected = [
+            item
+            for index, item in enumerate(selected)
+            if index not in quarantined_indexes
+        ]
     bounded: list[ProviderMessage] = []
     retained_bytes = 0
     truncated = len(selected) < len(messages)
@@ -1007,6 +1043,7 @@ def resume_interrupted_specialist_graph(
     workflow_scheduler: WorkflowToolScheduler,
     checkpointer: Any | None,
     completed_engine_task_references: set[str],
+    account_owner_id: int | None = None,
 ) -> dict[str, Any] | None:
     if checkpointer is None:
         return None
@@ -1021,6 +1058,7 @@ def resume_interrupted_specialist_graph(
             settings.workflow_final_reserve_tokens,
         ),
         manage_model_lifecycle=True,
+        account_owner_id=account_owner_id,
     )
     registry = ToolRegistry()
     services = SpecialistGraphServices(
@@ -1096,8 +1134,11 @@ def _complete_slim_orchestrator_turn(
     request_context: dict[str, Any],
     runtime_state: dict[str, Any],
     remaining_tool_calls: int,
+    compact_chat: bool = False,
+    short_context_chat: bool = False,
+    stage_timings: dict[str, float] | None = None,
 ) -> tuple[Any, SlimOrchestratorTurn, int]:
-    schema = response_json_schema(available_tools)
+    schema = PlainChatTurn.model_json_schema() if compact_chat else response_json_schema(available_tools)
     available_tool_names = {
         tool["function"]["name"]
         for tool in available_tools
@@ -1112,6 +1153,13 @@ def _complete_slim_orchestrator_turn(
     last_response = None
 
     for repair_count in range(3):
+        context_limit = None
+        if short_context_chat and task_category in {"conversation", "lightweight"}:
+            # Count UTF-8 bytes as a conservative input bound for the local
+            # tokenizer, with room for the schema, chat framing and full output.
+            input_bytes = sum(len(message.content.encode("utf-8")) + 32 for message in repair_messages)
+            if input_bytes + min(task_profile.max_output_tokens, settings.max_output_tokens) + 2048 <= 8192:
+                context_limit = 8192
         completion = model_router.complete(
             "orchestrator",
             ModelRequest(
@@ -1127,6 +1175,7 @@ def _complete_slim_orchestrator_turn(
                     and settings.reasoning_enabled
                 ),
                 context_truncated=context_truncated,
+                context_token_limit=context_limit,
                 is_final=is_final,
             ),
         )
@@ -1138,14 +1187,20 @@ def _complete_slim_orchestrator_turn(
         reasoning_tokens += response.usage.reasoning_tokens or 0
 
         validation_error: Exception | None = None
+        validation_started = perf_counter()
         try:
             if response.finish_reason.lower() in {"length", "max_tokens"}:
                 raise ValueError("The response was truncated.")
             if response.message.tool_calls:
                 raise ValueError("Native provider tool calls are not part of this contract.")
-            parsed = SlimOrchestratorTurn.model_validate(
-                json.loads(response.message.content)
-            ).with_pending_tool_response()
+            raw_turn = json.loads(response.message.content)
+            if compact_chat and isinstance(raw_turn, dict) and "intent" not in raw_turn:
+                parsed = PlainChatTurn.model_validate(raw_turn).as_orchestrator_turn()
+            else:
+                parsed = SlimOrchestratorTurn.model_validate(raw_turn)
+            if compact_chat and (parsed.tool_calls or parsed.handoff_request):
+                raise ValueError("Plain chat cannot propose a tool or specialist handoff.")
+            parsed = parsed.with_pending_tool_response()
             if any(proposal.name not in available_tool_names for proposal in parsed.tool_calls):
                 raise ValueError("The proposed tool was not offered in this turn.")
             (
@@ -1255,6 +1310,11 @@ def _complete_slim_orchestrator_turn(
                 ),
             )
             return replace(completion, response=response), parsed, repair_count
+        finally:
+            if stage_timings is not None:
+                stage_timings["model_validate"] = stage_timings.get("model_validate", 0) + (
+                    perf_counter() - validation_started
+                ) * 1000
 
         if repair_count == 2:
             raise ProviderError(
@@ -1309,6 +1369,8 @@ def _execute_agent_request_impl(
     workflow_scheduler: WorkflowToolScheduler | None = None,
     checkpointer: Any | None = None,
     orchestrator_turn_observer: Callable[[SlimOrchestratorTurn], None] | None = None,
+    account_owner_id: int | None = None,
+    stage_timings: dict[str, float] | None = None,
 ) -> AgentOutcome:
     if not user_message.strip() or len(user_message) > MAX_USER_MESSAGE_CHARS:
         return AgentOutcome(
@@ -1405,6 +1467,7 @@ def _execute_agent_request_impl(
         workflow_budget=workflow_budget,
         telemetry_callback=model_telemetry.append,
         manage_model_lifecycle=True,
+        account_owner_id=account_owner_id,
     )
 
     orchestrator_model = model_router.model_for("orchestrator")
@@ -1422,9 +1485,11 @@ def _execute_agent_request_impl(
             for item in history
         )
     )
+    short_context_chat = plain_chat and not dashboard_context and selected_settings.provider == "ollama"
+    compact_chat = short_context_chat and not history
     slim_tool_schemas = (
         selected_registry.provider_schemas(context=request_context)
-        if slim_orchestrator_enabled
+        if slim_orchestrator_enabled and not plain_chat
         else ()
     )
     focused_eda_schemas = tuple(
@@ -1473,6 +1538,9 @@ def _execute_agent_request_impl(
                     content=_slim_contract_prompt(
                         slim_tool_schemas,
                         initial_runtime_state,
+                        plain_chat=plain_chat,
+                        dashboard_chat=bool(dashboard_context),
+                        compact_chat=compact_chat,
                     ),
                 )
             )
@@ -1509,6 +1577,7 @@ def _execute_agent_request_impl(
             history,
             selected_settings,
             max_messages=task_profile.max_history_messages,
+            history_class=(context or {}).get("history_class", "normal"),
         )
     except ProviderError as error:
         return AgentOutcome(
@@ -1595,10 +1664,14 @@ def _execute_agent_request_impl(
             request_context=request_context,
             pause_before_presentation=checkpointer is not None,
         )
+        graph_started = perf_counter()
         graph = build_specialist_graph(
             services=services,
             checkpointer=checkpointer,
         )
+        graph_initialized = perf_counter()
+        if stage_timings is not None:
+            stage_timings["graph_init"] = stage_timings.get("graph_init", 0) + (graph_initialized - graph_started) * 1000
         state = graph.invoke(
             {
                 "workflow_id": workflow_id,
@@ -1625,6 +1698,8 @@ def _execute_agent_request_impl(
                 Command(resume="continue"),
                 workflow_checkpoint_config(workflow_id),
             )
+        if stage_timings is not None:
+            stage_timings["graph"] = stage_timings.get("graph", 0) + (perf_counter() - graph_initialized) * 1000
         specialist_graph_runs.append(state)
         return state
 
@@ -1668,6 +1743,7 @@ def _execute_agent_request_impl(
                         focused_eda=focused_eda,
                         plain_chat=plain_chat,
                         dashboard_chat=bool(dashboard_context),
+                        compact_chat=compact_chat,
                     ),
                 )
                 turn_messages = messages
@@ -1697,6 +1773,9 @@ def _execute_agent_request_impl(
                     request_context=request_context,
                     runtime_state=runtime_state,
                     remaining_tool_calls=max_tool_calls - tool_calls_used,
+                    compact_chat=compact_chat,
+                    short_context_chat=short_context_chat,
+                    stage_timings=stage_timings,
                 )
                 if repair_count:
                     structured_results.append(
@@ -1818,7 +1897,13 @@ def _execute_agent_request_impl(
                 )
             response = routed_completion.response
         except ProviderError as error:
-            logger.warning("Agent provider request failed (%s)", error.code)
+            timing = error.telemetry
+            logger.warning(
+                "Model call failed (workflow=%s code=%s category=%s elapsed_ms=%s queue_ms=%s)",
+                workflow_id, error.code, turn_category,
+                timing.request_duration_ms if timing else None,
+                timing.queue_wait_duration_ms if timing else None,
+            )
             warnings.append(error.message)
             if any(activity.status == "succeeded" for activity in activities):
                 status = "partial"
@@ -2299,6 +2384,24 @@ def _execute_agent_request_impl(
                     name=call.name,
                 )
             )
+        if any(
+            result.get("tool") in {"generate_evidence_report", "analyze_multiple_datasets"}
+            and result.get("error_code") == "invalid_join_order"
+            for result in structured_results
+        ):
+            return AgentOutcome(
+                status="blocked",
+                assistant_text=(
+                    "I couldn’t build the report because the tables could not be joined in the requested order. "
+                    "Specify the starting table and the matching columns, then try again."
+                ),
+                activities=tuple(activities),
+                structured_results=tuple(structured_results),
+                warnings=tuple(dict.fromkeys(warnings)),
+                usage=UsageMetadata(input_tokens or None, output_tokens or None),
+                error_code="invalid_join_order",
+                telemetry=tuple(model_telemetry),
+            )
         engine_results = [
             result
             for result in structured_results
@@ -2731,6 +2834,8 @@ def execute_agent_request(
     workflow_scheduler: WorkflowToolScheduler | None = None,
     checkpointer: Any | None = None,
     orchestrator_turn_observer: Callable[[SlimOrchestratorTurn], None] | None = None,
+    account_owner_id: int | None = None,
+    stage_timings: dict[str, float] | None = None,
 ) -> AgentOutcome:
     outcome = _execute_agent_request_impl(
         user_message=user_message,
@@ -2742,6 +2847,8 @@ def execute_agent_request(
         workflow_scheduler=workflow_scheduler,
         checkpointer=checkpointer,
         orchestrator_turn_observer=orchestrator_turn_observer,
+        account_owner_id=account_owner_id,
+        stage_timings=stage_timings,
     )
     return _enforce_final_response_policy(outcome)
 

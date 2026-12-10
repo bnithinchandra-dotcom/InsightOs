@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticated_client
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -104,23 +104,16 @@ class MonthlyForecastApiTests(unittest.TestCase):
         ]
         self.source = self._source(self.targets)
         self.session_patch = patch.object(main, "SessionLocal", self.session_factory)
-        self.owner_patch = patch.object(
-            main,
-            "_require_workspace_user",
-            return_value=self.owner,
-        )
         self.source_patch = patch.object(
             main,
             "_load_multi_dataset_sources",
             return_value=[self.source],
         )
         self.session_patch.start()
-        self.owner_mock = self.owner_patch.start()
         self.source_loader_mock = self.source_patch.start()
         self.addCleanup(self.source_patch.stop)
-        self.addCleanup(self.owner_patch.stop)
         self.addCleanup(self.session_patch.stop)
-        self.client = TestClient(main.app)
+        self.client = authenticated_client(self, main.app)
 
     def tearDown(self):
         Base.metadata.drop_all(self.engine)
@@ -255,7 +248,7 @@ class MonthlyForecastApiTests(unittest.TestCase):
             json=self._request(),
         )
         self.assertEqual(created.status_code, 200, created.text)
-        self.owner_mock.return_value = self.other_owner
+        self.owner = self.other_owner
 
         response = self.client.get(
             f"/api/v1/analytics/forecasts/monthly/{created.json()['workflow_id']}"
@@ -342,17 +335,18 @@ class MonthlyForecastApiTests(unittest.TestCase):
         self.assertEqual(forecast.status_code, 200, forecast.text)
         dashboard = self._create_forecast_dashboard()
         payload = {"workflow_id": forecast.json()["workflow_id"]}
+        original_owner = self.owner
 
-        self.owner_mock.return_value = self.other_owner
+        self.owner = self.other_owner
         unauthorized_dashboard = self.client.post(
             f"/api/v1/dashboards/{dashboard['id']}/forecasts",
             json=payload,
         )
         self.assertEqual(unauthorized_dashboard.status_code, 404)
 
-        self.owner_mock.return_value = self.owner
+        self.owner = original_owner
         another_dashboard = self._create_forecast_dashboard()
-        self.owner_mock.return_value = self.other_owner
+        self.owner = self.other_owner
         unauthorized_forecast = self.client.post(
             f"/api/v1/dashboards/{another_dashboard['id']}/forecasts",
             json=payload,

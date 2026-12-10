@@ -5,7 +5,7 @@ import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticated_client
 
 from app import main
 from app.quality_catalog import (
@@ -28,7 +28,7 @@ from app.quality_rules import (
 
 class QualityRuleCatalogTests(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(main.app)
+        self.client = authenticated_client(self, main.app)
 
     def test_catalog_entries_have_required_fields_unique_ids_and_stable_order(self):
         first = list_quality_rule_catalog()

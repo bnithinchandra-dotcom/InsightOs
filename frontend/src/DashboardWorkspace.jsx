@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createConversation, getDatasetFile, sendDashboardMessage } from './api'
+import { parseSalesDesignPrompt } from './dashboardDesign'
 import { fileTables } from './datasetTables'
 import './DashboardWorkspace.css'
 
@@ -25,6 +26,9 @@ function colorValue(name) {
 }
 
 function requestedPresentation(prompt) {
+  if (/^(?:change|set|update)\s+(?:the\s+)?labels?\s+(?:of|for)\s+(?:the\s+)?(?:chart|graph)\b/i.test(prompt)) {
+    return null
+  }
   const rename = /^(?:please\s+)?(?:rename (?:(?:this|the) )?dashboard|(?:change|set) (?:(?:this|the) )?(?:dashboard )?title) to\s+(.+)$/i.exec(prompt)
   if (rename) {
     const rawTitle = rename[1].trim()
@@ -126,7 +130,8 @@ function DashboardData({ id, open, sources, snapshot }) {
 }
 
 export default function DashboardWorkspace({
-  title, presentation = {}, sources = noSources, snapshot, evidence, onPresentationChange, onOpen, children,
+  title, presentation = {}, sources = noSources, snapshot, evidence, onPresentationChange, onOpen,
+  design, onDesignChange, exportReady = true, children,
 }) {
   const [editing, setEditing] = useState(false)
   const [dataOpen, setDataOpen] = useState(false)
@@ -134,6 +139,9 @@ export default function DashboardWorkspace({
   const [messages, setMessages] = useState([])
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const canvas = useRef(null)
   const conversationId = useRef(null)
   const transcript = useRef(null)
   const dataId = useId()
@@ -157,6 +165,20 @@ export default function DashboardWorkspace({
     })
   }
 
+  async function downloadPdf() {
+    setExporting(true)
+    setExportError('')
+    const dashboard = canvas.current
+    try {
+      const { exportDashboardPdf } = await import('./dashboardPdf')
+      await exportDashboardPdf(dashboard, title)
+    } catch {
+      setExportError('The PDF could not be created. Try downloading it again.')
+    } finally {
+      setExporting(false)
+    }
+  }
+
   async function submit(event) {
     event.preventDefault()
     const prompt = draft.trim()
@@ -166,25 +188,37 @@ export default function DashboardWorkspace({
     setMessages((current) => [...current, { role: 'user', text: prompt }])
     let text
     try {
-      const edit = requestedPresentation(prompt)
-      if (edit) {
-        await onPresentationChange(edit.patch)
-        text = edit.answer
-      } else if (/^(?:i(?:'m| am) (?:speaking|talking) about|i mean) (?:this |the )?dashboard[.!]?$/i.test(prompt)) {
-        text = `You’re editing “${title}”. You can change its title, background, label colors, or chart color here.`
-      } else {
-        if (!conversationId.current) {
-          const datasets = new Set(sources.map((source) => source.dataset_id))
-          const scope = datasets.size === 1 ? { dataset_id: [...datasets][0] } : {}
-          const conversation = await createConversation({ title: `Dashboard · ${title}`.slice(0, 160), ...scope })
-          conversationId.current = conversation.id
+      const designEdit = parseSalesDesignPrompt(prompt, design)
+      if (designEdit) {
+        if (designEdit.error) {
+          text = designEdit.error
+        } else if (!onDesignChange) {
+          text = 'Chart type, creation, labels, and layout editing are not enabled for this dashboard.'
+        } else {
+          await onDesignChange(designEdit.design)
+          text = designEdit.answer
         }
-        const context = JSON.stringify({ title, ...evidence })
-        const dashboard = context.length <= 4000 ? context : JSON.stringify({ title, sources: sources.slice(0, 12) })
-        const response = await sendDashboardMessage(conversationId.current, prompt, dashboard)
-        text = response.assistant_message.content
-        const warning = response.assistant_message.metadata?.warnings?.[0]
-        if (warning) text += `\n\n${warning}`
+      } else {
+        const edit = requestedPresentation(prompt)
+        if (edit) {
+          await onPresentationChange(edit.patch)
+          text = edit.answer
+        } else if (/^(?:i(?:'m| am) (?:speaking|talking) about|i mean) (?:this |the )?dashboard[.!]?$/i.test(prompt)) {
+          text = `You’re editing “${title}”. You can change its title, background, label colors, or chart color here.`
+        } else {
+          if (!conversationId.current) {
+            const datasets = new Set(sources.map((source) => source.dataset_id))
+            const scope = datasets.size === 1 ? { dataset_id: [...datasets][0] } : {}
+            const conversation = await createConversation({ title: `Dashboard · ${title}`.slice(0, 160), ...scope })
+            conversationId.current = conversation.id
+          }
+          const context = JSON.stringify({ title, ...evidence })
+          const dashboard = context.length <= 4000 ? context : JSON.stringify({ title, sources: sources.slice(0, 12) })
+          const response = await sendDashboardMessage(conversationId.current, prompt, dashboard)
+          text = response.assistant_message.content
+          const warning = response.assistant_message.metadata?.warnings?.[0]
+          if (warning) text += `\n\n${warning}`
+        }
       }
     } catch (error) {
       text = error.message || 'The dashboard assistant could not complete this request.'
@@ -219,16 +253,23 @@ export default function DashboardWorkspace({
             ))}
           </div>
         )}
+        {exportReady && (
+          <button className="button button-secondary" type="button" disabled={exporting} onClick={downloadPdf}>
+            {exporting ? 'Preparing PDF…' : 'Download PDF'}
+          </button>
+        )}
         <button className="button button-secondary" type="button" aria-expanded={editing} onClick={() => {
           setEditing(!editing)
           if (!editing) onOpen?.()
         }}>
-          {editing ? 'Close editor' : 'Edit with chat'}
+          {editing ? 'Close designer' : 'Design dashboard'}
         </button>
       </div>
+      {exportError && <p className="dashboard-error" role="alert">{exportError}</p>}
       <div className="dashboard-studio-layout" data-panel={mobilePanel} data-data-open={dataOpen}>
         {editing && <DashboardData id={dataId} open={dataOpen} sources={sources} snapshot={snapshot} />}
         <div
+          ref={canvas}
           className={`dashboard-studio-canvas ${editing || customized ? 'visualization-surface' : ''} ${customized ? 'has-custom-palette' : ''}`}
           aria-label="Dashboard canvas"
           data-dark-surface={isDarkColor(presentation.background_color)}
@@ -237,13 +278,21 @@ export default function DashboardWorkspace({
           {children}
         </div>
         {editing && (
-          <aside className="dashboard-studio-chat" aria-label="Dashboard assistant">
+          <aside className="dashboard-studio-chat" aria-label="Dashboard designer">
             <div>
-              <h3>Dashboard chat</h3>
+              <h3>Dashboard designer</h3>
               <p className="muted">{title}</p>
             </div>
             <div className="dashboard-studio-transcript" ref={transcript} role="log" aria-label="Dashboard messages">
-              {messages.length === 0 && <p className="muted">Ask about this dashboard or change its title, background, labels, or chart color.</p>}
+              {messages.length === 0 && (
+                <p className="muted">
+                  Try “Add a cumulative sales line chart”, “Add a histogram of monthly sales”,
+                  “Change labels of chart Monthly sales to Jan, Feb, Mar, Apr”,
+                  “Move chart Sales by region before chart Monthly sales”, or “Use stacked layout”.
+                  You can also rename charts and change the dashboard title, colors, and background.
+                  {onDesignChange && ' To change the category mix, try “Change Sales mix by category to a pie chart.”'}
+                </p>
+              )}
               {messages.map(({ role, text }, index) => (
                 <p key={index} className={`dashboard-studio-message is-${role}`}>
                   <strong>{role === 'user' ? 'You' : 'InsightOS'}</strong>
@@ -253,13 +302,13 @@ export default function DashboardWorkspace({
               {sending && <p className="muted" role="status">Working on your request…</p>}
             </div>
             <form onSubmit={submit} className="dashboard-studio-composer">
-              <label htmlFor="dashboard-chat-input" className="visually-hidden">Dashboard message</label>
+              <label htmlFor="dashboard-chat-input" className="visually-hidden">Dashboard design prompt</label>
               <textarea
                 id="dashboard-chat-input"
                 rows={3}
                 maxLength={3600}
                 value={draft}
-                placeholder="Ask about this dashboard…"
+                placeholder="Describe a dashboard change…"
                 disabled={sending}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
@@ -269,7 +318,9 @@ export default function DashboardWorkspace({
                   }
                 }}
               />
-              <button className="button button-primary" type="submit" disabled={sending || !draft.trim()}>Send</button>
+              <button className="button button-primary" type="submit" disabled={sending || !draft.trim()}>
+                Apply prompt
+              </button>
             </form>
           </aside>
         )}

@@ -3,19 +3,26 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import asyncio
+from threading import Event
 from contextlib import ExitStack
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
 from typing import Annotated, Literal
 from datetime import datetime, timedelta, timezone
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from anyio import CancelScope, create_task_group, fail_after
+from anyio.lowlevel import checkpoint
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import object_session
+from sqlalchemy.orm import Session, object_session
 
 from app.agent.config import (
     MAX_HISTORY_MESSAGES,
@@ -24,15 +31,32 @@ from app.agent.config import (
 )
 from app.agent.slim_orchestrator import tool_operation_identity
 from app.agent.checkpointer import get_initialized_postgres_checkpoint_saver
-from app.agent.data_cleaning import clean_chat_dataset
+from app.agent.data_cleaning import clean_chat_dataset, discover_cleaned_file_id
+from app.agent.automatic_dashboard import automatic_chat_dashboard
+from app.agent.automatic_dashboard import is_dashboard_generation_request
+from app.agent.dashboard_quota import (
+    DashboardQuotaExceeded,
+    DashboardQuotaUnavailable,
+    finish_dashboard_generation,
+    reserve_dashboard_generation,
+)
 from app.agent.contracts import (
     AgentOutcome,
+    AssistantStreamEventEmitter,
     CapabilityStatus,
+    ModelRequest,
+    ProviderMessage,
     ProviderError,
     ToolResult,
     UsageMetadata,
 )
 from app.agent.providers import OllamaProvider, create_provider
+from app.agent.model_lifecycle import process_model_lifecycle, wait_for_owned_worker
+from app.agent.account_budget import (
+    bound_stream_db_waits,
+    reserve_stream_generation,
+    settle_stream_generation,
+)
 from app.agent.model_router import AgentModelRouter
 from app.agent.model_registry import REGISTRY
 from app.agent.preparation import SpecialistPreparationArtifact
@@ -51,16 +75,22 @@ from app.agent.runtime import (
     resume_interrupted_specialist_graph,
 )
 from app.agent.tools import ToolRegistry
+from app.auth import AuthenticatedUser, Principal
+from app.authorization import (
+    require_dataset_access as _require_dataset_access,
+    require_project_access as _require_project_access,
+)
 from app.database import SessionLocal
 from app.provenance import canonical_sha256, validate_provenance
 from app.models import (
+    Dashboard,
     Conversation,
     ConversationMessage,
     Dataset,
     DatasetFile,
     EDAAnalysis,
+    PreprocessingExecution,
     Project,
-    User,
     WorkflowExecution,
     WorkflowTask,
     WorkflowTaskDependency,
@@ -86,6 +116,36 @@ MAX_RECOVERY_AGE_SECONDS = PROCESSING_LEASE_SECONDS
 MAX_ANALYTICS_PLAN_OPERATIONS = 5
 MAX_ANALYTICS_PLAN_DEPTH = 4
 MAX_ANALYTICS_PLAN_BYTES = 32 * 1024
+
+_FIRST_TURN_REPLIES = {
+    **dict.fromkeys(("hi", "hello", "hey", "hi there", "hello there"), "Hi! How can I help?"),
+    **{greeting: f"{greeting.capitalize()}! How can I help?"
+       for greeting in ("good morning", "good afternoon", "good evening")},
+    "how are you": "I'm ready to help. What would you like to work on?",
+    "hola": "¡Hola! ¿En qué puedo ayudarte?",
+    "buenos días": "¡Buenos días! ¿En qué puedo ayudarte?",
+    "namaste": "Namaste! How can I help?",
+    "नमस्ते": "नमस्ते! मैं आपकी कैसे मदद कर सकता हूँ?",
+}
+
+_DATASET_READY_GREETING = re.compile(
+    r"hello[,.!?]?\s+insightos[,.!?]?\s+"
+    r"i(?:['’]m| am)\s+ready\s+to\s+analyze\s+my\s+student\s+dataset\s+today",
+    re.IGNORECASE,
+)
+
+
+def _first_turn_reply(content: str) -> str | None:
+    # Match the full message. Punctuation and spacing can vary, but added words
+    # may be a data request or a question that belongs with the normal assistant.
+    if len(content) > 96:
+        return None
+    text = " ".join(content.casefold().split()).strip("¡¿").rstrip("!?.").rstrip()
+    if _DATASET_READY_GREETING.fullmatch(text):
+        return "Hi! How can I help?"
+    if len(content) > 64:
+        return None
+    return _FIRST_TURN_REPLIES.get(text)
 
 
 def _fingerprint_json(value: Any) -> str:
@@ -397,7 +457,7 @@ def _workflow_task_input_is_current(
 
 def get_verified_analytics_workflow_result(
     session: SessionLocal,
-    owner: User,
+    owner: Principal,
     workflow_id: str,
     task_key: str,
 ) -> dict[str, Any]:
@@ -413,7 +473,7 @@ def get_verified_analytics_workflow_result(
         raise HTTPException(status_code=404, detail="Workflow not found.")
     if workflow.conversation_id is not None:
         conversation = session.get(Conversation, workflow.conversation_id)
-        if conversation is None:
+        if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
             raise HTTPException(status_code=404, detail="Workflow not found.")
         if conversation.project_id is not None:
             _require_project_access(session, conversation.project_id, owner)
@@ -1214,6 +1274,7 @@ def _specialist_recovery_handlers(
             settings=settings,
             provider=create_provider(settings),
             manage_model_lifecycle=True,
+            account_owner_id=workflow.owner_user_id,
         )
     except ProviderError:
         return {}
@@ -1608,45 +1669,6 @@ def _specialist_recovery_handlers(
     return handlers
 
 
-def _require_workspace_owner(session: SessionLocal) -> User:
-    """Resolve the single trusted local workspace user for protected operations."""
-    users = session.query(User).order_by(User.id.asc()).limit(2).all()
-    if not users:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "workspace_profile_required",
-                "message": "Create a local workspace profile before using protected workspace data.",
-            },
-        )
-    if len(users) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "authentication_required",
-                "message": "Authentication is required to choose a project owner.",
-            },
-        )
-    return users[0]
-
-
-def _require_project_access(session, project_id: int, owner: User) -> Project | None:
-    project = session.get(Project, project_id)
-    if project is None or project.user_id != owner.id:
-        raise HTTPException(status_code=404, detail="Project not found.")
-    return project
-
-
-def _require_dataset_access(session, dataset_id: int, owner: User) -> Dataset | None:
-    dataset = session.get(Dataset, dataset_id)
-    if dataset is None:
-        raise HTTPException(status_code=404, detail="Dataset not found.")
-    project = session.get(Project, dataset.project_id)
-    if project is None or project.user_id != owner.id:
-        raise HTTPException(status_code=404, detail="Dataset not found.")
-    return dataset
-
-
 class StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -1917,6 +1939,61 @@ def _message_response(message: ConversationMessage) -> dict[str, Any]:
     }
 
 
+def _chat_turn_response(
+    conversation: Conversation,
+    user_message: ConversationMessage,
+    assistant_message: ConversationMessage,
+    workflow_id: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "conversation": _conversation_summary(conversation),
+        "user_message": _message_response(user_message),
+        "assistant_message": _message_response(assistant_message),
+        "workflow_id": workflow_id,
+        **{key: metadata[key] for key in (
+            "execution_status", "tool_activities", "structured_results", "warnings", "error_code"
+        )},
+    }
+
+
+def _record_first_greeting(
+    session: Session, conversation: Conversation, content: str, reply: str, now: datetime,
+) -> dict[str, Any]:
+    metadata = public_outcome_metadata(AgentOutcome(
+        status="completed", assistant_text=reply, activities=(), structured_results=(),
+        warnings=(), usage=UsageMetadata(input_tokens=0, output_tokens=0),
+    ))
+    user_message = ConversationMessage(
+        conversation_id=conversation.id, sequence=1, role="user", content=content,
+    )
+    assistant_message = ConversationMessage(
+        conversation_id=conversation.id, sequence=2, role="assistant",
+        content=reply, metadata_json=metadata,
+    )
+    workflow_id = uuid4().hex
+    session.add_all([
+        user_message, assistant_message,
+        WorkflowExecution(
+            id=workflow_id, owner_user_id=conversation.owner_user_id,
+            conversation_id=conversation.id, dataset_id=conversation.dataset_id,
+            idempotency_key=workflow_id, objective=content, status="completed",
+            source_scope={"project_id": conversation.project_id, "dataset_id": conversation.dataset_id},
+            final_response=reply, final_artifact_references=[], started_at=now, completed_at=now,
+        ),
+    ])
+    if conversation.title == "New conversation":
+        conversation.title = content
+    conversation.status = "Active"
+    conversation.processing_started_at = None
+    conversation.processing_token = None
+    conversation.updated_at = now
+    session.flush()
+    result = _chat_turn_response(conversation, user_message, assistant_message, workflow_id, metadata)
+    session.commit()
+    return result
+
+
 def _safe_title(value: str | None) -> str:
     if value is None or not value.strip():
         return "New conversation"
@@ -1925,6 +2002,476 @@ def _safe_title(value: str | None) -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _ndjson_event(event) -> bytes:
+    return (
+        json.dumps(
+            event.as_dict(),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+async def _acquire_stream_generation_lock(lock, timeout: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        # No worker can acquire after cancellation. A successful try and the
+        # caller's ownership assignment have no intervening suspension point.
+        if lock.acquire(blocking=False):
+            return True
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.02, remaining))
+        if loop.time() >= deadline:
+            return False
+
+
+class _IsolatedStreamResponse(StreamingResponse):
+    send_timeout = 15.0
+
+    def __init__(self, events: AsyncGenerator[bytes, None], disconnected: Event, on_close, is_terminal, **kwargs):
+        super().__init__(events, **kwargs)
+        self._events = events
+        self._disconnected = disconnected
+        self._on_close = on_close
+        self._is_terminal = is_terminal
+
+    async def __call__(self, scope, receive, send) -> None:
+        async def bounded_send(message):
+            if self._disconnected.is_set():
+                raise OSError("Stream delivery ended")
+            try:
+                with fail_after(self.send_timeout):
+                    await send(message)
+            except (OSError, TimeoutError):
+                self._disconnected.set()
+                raise OSError("Stream delivery ended") from None
+
+        try:
+            # Also listen during silent provider waits, including on ASGI
+            # servers that report disconnects from send().
+            async with create_task_group() as tasks:
+                async def send_events() -> None:
+                    try:
+                        await bounded_send({
+                            "type": "http.response.start", "status": self.status_code, "headers": self.raw_headers,
+                        })
+                        async for body in self._events:
+                            try:
+                                with CancelScope(shield=self._is_terminal()):
+                                    await bounded_send({"type": "http.response.body", "body": body, "more_body": True})
+                            except asyncio.CancelledError as error:
+                                if self._disconnected.is_set():
+                                    raise
+                                # Cancel a suspended generator as well as its progress send.
+                                with CancelScope(shield=True):
+                                    try:
+                                        terminal = await self._events.athrow(error)
+                                    except StopAsyncIteration:
+                                        pass
+                                    else:
+                                        await bounded_send({
+                                            "type": "http.response.body", "body": terminal, "more_body": True,
+                                        })
+                                break
+                        await bounded_send({"type": "http.response.body", "body": b"", "more_body": False})
+                    except OSError:
+                        pass  # ASGI send reports a closed client transport.
+                    finally:
+                        with CancelScope(shield=True):
+                            try:
+                                await self._events.aclose()
+                            finally:
+                                tasks.cancel_scope.cancel()
+
+                tasks.start_soon(send_events)
+                await self.listen_for_disconnect(receive)
+                self._disconnected.set()
+                tasks.cancel_scope.cancel()
+        finally:
+            # A disconnect can interrupt ASGI send while the generator is
+            # suspended at a yield, or before iteration starts.
+            with CancelScope(shield=True):
+                try:
+                    await self._events.aclose()
+                finally:
+                    cleanup = asyncio.create_task(self._on_close())
+                    await wait_for_owned_worker(cleanup)
+                    try:
+                        cleanup.result()
+                    except Exception as error:
+                        logger.warning(
+                            "Stream disconnect cleanup failed (%s)",
+                            type(error).__name__,
+                        )
+
+
+async def _stream_db(operation, *args, on_cancel=None, **kwargs):
+    """Keep ownership of a short synchronous transaction through cancellation."""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if on_cancel is not None:
+            on_cancel()
+        try:
+            await wait_for_owned_worker(worker)
+            worker.result()
+        except Exception as error:
+            logger.warning("Stream database work failed during cancellation (%s)", type(error).__name__)
+        raise
+
+
+def _clear_stream_processing(record: Conversation) -> None:
+    record.status = "Active"
+    record.processing_started_at = None
+    record.processing_token = None
+    record.updated_at = _utcnow()
+
+
+@router.post("/stream-test/conversations/{conversation_id}")
+async def stream_test_conversation(
+    conversation_id: Annotated[int, Path(gt=0)], payload: UserMessageRequest, *, owner: AuthenticatedUser,
+):
+    """Stream diagnostics for dedicated test conversations."""
+    content = payload.content.strip()
+    if not content or payload.dashboard_context is not None:
+        raise HTTPException(status_code=422, detail="Send a non-empty plain message to the streaming test.")
+
+    processing_token = str(uuid4())
+    workflow_id = uuid4().hex
+    started = perf_counter()
+    disconnected = Event()
+    persistence_cancelled = Event()
+    committed = False
+    terminal_recorded = False
+    unfinished_outcome = ("cancelled", "stream_test_cancelled")
+    dispatched = False
+    reservation_possible = False
+    accounted = False
+    usage = UsageMetadata()
+    settlement_basis: str | None = None
+
+    def next_sequence(session):
+        return (session.query(func.max(ConversationMessage.sequence)).filter_by(
+            conversation_id=conversation_id,
+        ).scalar() or 0) + 1
+
+    def admit() -> None:
+        with SessionLocal.begin() as session:
+            bound_stream_db_waits(session)
+            record = session.query(Conversation).filter(
+                Conversation.id == conversation_id, Conversation.owner_user_id == owner.id,
+                or_(
+                    Conversation.history_class == "stream_test",
+                    Conversation.is_stream_test.is_(True),
+                ),
+            ).with_for_update().one_or_none()
+            if record is None:
+                raise HTTPException(status_code=404, detail="Streaming test conversation not found.")
+            if record.project_id is not None:
+                _require_project_access(session, record.project_id, owner)
+            if record.dataset_id is not None:
+                _require_dataset_access(session, record.dataset_id, owner)
+            now = _utcnow()
+            if record.status == "Processing" and record.processing_started_at > now - timedelta(seconds=PROCESSING_LEASE_SECONDS):
+                raise HTTPException(status_code=409, detail="A response is already being generated for this conversation.")
+            session.add_all([
+                ConversationMessage(conversation_id=conversation_id, sequence=next_sequence(session), role="user", content=content),
+                WorkflowExecution(
+                    id=workflow_id, owner_user_id=owner.id, conversation_id=conversation_id, dataset_id=record.dataset_id,
+                    idempotency_key=processing_token, objective=content, status="running", current_step=0, started_at=now,
+                    source_scope={"stream_test": True, "project_id": record.project_id, "dataset_id": record.dataset_id},
+                    stream_usage_receipt_id=workflow_id,
+                    stream_dispatch_state="reserved",
+                    stream_settlement_status="pending",
+                    stream_finalization_status="pending",
+                    stream_finalization_attempt_count=0,
+                ),
+            ])
+            record.status = "Processing"
+            record.processing_started_at = record.updated_at = now
+            record.processing_token = processing_token
+
+    def clear_lease(record):
+        if (
+            record is not None and record.owner_user_id == owner.id
+            and record.history_class == "stream_test" and record.processing_token == processing_token
+        ):
+            _clear_stream_processing(record)
+
+    def locked_records(session):
+        # Stream finalization and stream recovery lock conversation first.
+        record = session.get(Conversation, conversation_id, with_for_update=True)
+        workflow = session.get(WorkflowExecution, workflow_id, with_for_update=True)
+        if workflow is not None and (workflow.owner_user_id != owner.id or workflow.conversation_id != conversation_id):
+            workflow = None
+        return record, workflow
+
+    def finish_unpersisted(status, code):
+        nonlocal terminal_recorded
+        try:
+            with SessionLocal.begin() as session:
+                bound_stream_db_waits(session)
+                record, workflow = locked_records(session)
+                if workflow is not None and workflow.status == "running":
+                    workflow.status = status
+                    workflow.error_code = code
+                    workflow.completed_at = _utcnow()
+                    workflow.stream_finalization_status = "completed"
+                    workflow.stream_finalization_attempt_count = (workflow.stream_finalization_attempt_count or 0) + 1
+                    workflow.stream_finalization_completed_at = _utcnow()
+                clear_lease(record)
+            terminal_recorded = True
+        except SQLAlchemyError:
+            logger.error("Isolated stream terminal status could not be saved")
+
+    def persist_reply(final_text):
+        nonlocal committed, terminal_recorded
+        with SessionLocal() as session:
+            bound_stream_db_waits(session)
+            record, workflow = locked_records(session)
+            if (
+                record is None or record.owner_user_id != owner.id or record.history_class != "stream_test"
+                or record.processing_token != processing_token or workflow is None or workflow.status != "running"
+            ):
+                return False
+            if disconnected.is_set() or persistence_cancelled.is_set():
+                return False
+            session.add(ConversationMessage(
+                conversation_id=conversation_id, sequence=next_sequence(session), role="assistant", content=final_text,
+                metadata_json={
+                    "execution_status": "completed", "stream_test": True,
+                    "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens},
+                },
+            ))
+            workflow.status = "completed"
+            workflow.completed_at = _utcnow()
+            workflow.final_response = final_text[:MAX_USER_MESSAGE_CHARS * 4]
+            workflow.stream_finalization_status = "completed"
+            workflow.stream_finalization_attempt_count = (workflow.stream_finalization_attempt_count or 0) + 1
+            workflow.stream_finalization_completed_at = _utcnow()
+            clear_lease(record)
+            session.flush()
+            # Cancellation can stop a prepared transaction. The synchronous
+            # commit itself is the authoritative point of no return.
+            if disconnected.is_set() or persistence_cancelled.is_set():
+                session.rollback()
+                return False
+            session.commit()
+            committed = terminal_recorded = True
+            return True
+
+    async def finish(status, code):
+        nonlocal unfinished_outcome
+        unfinished_outcome = (status, code)
+        if not terminal_recorded:
+            await _stream_db(finish_unpersisted, status, code)
+
+    async def settle():
+        nonlocal accounted
+        if reservation_possible and not accounted:
+            await _stream_db(
+                settle_stream_generation,
+                owner.id,
+                workflow_id,
+                usage,
+                dispatched=dispatched,
+                basis_override=settlement_basis,
+                dispatch_state=(
+                    "rejected_before_dispatch" if not dispatched
+                    else "dispatch_unknown" if settlement_basis == "estimated_allowance"
+                    else "dispatched"
+                ),
+            )
+            accounted = True
+
+    async def on_close():
+        # A failed settlement leaves the durable reservation debited.
+        try:
+            await settle()
+        except ProviderError as error:
+            logger.warning("Stream usage settlement deferred (%s)", error.code)
+        if not terminal_recorded:
+            await finish(*unfinished_outcome)
+
+    try:
+        await _stream_db(admit)
+    except asyncio.CancelledError:
+        with CancelScope(shield=True):
+            await finish(*unfinished_outcome)
+        raise
+    except SQLAlchemyError as error:
+        logger.warning("Stream admission failed (%s)", type(error).__name__)
+        raise HTTPException(status_code=500, detail="The streaming test request could not be started.") from None
+
+    emitter = AssistantStreamEventEmitter(conversation_id=conversation_id, workflow_id=workflow_id)
+
+    async def generate():
+        nonlocal dispatched, reservation_possible, usage, settlement_basis
+
+        def event(event_type, **values):
+            return _ndjson_event(emitter.emit(event_type, values))
+
+        try:
+            try:
+                yield event("status", stage="request_accepted", status="accepted")
+                settings = get_agent_settings()
+                if settings.provider != "ollama" or not settings.model:
+                    raise ProviderError("provider_not_configured", "Configure Ollama for the streaming test.")
+                provider = create_provider(settings)
+                if not isinstance(provider, OllamaProvider):
+                    raise ProviderError("provider_not_configured", "Configure Ollama for the streaming test.")
+
+                yield event("progress", stage="waiting_for_inference")
+                lock = AgentModelRouter._generation_lock
+                queue_started = perf_counter()
+                if not await _acquire_stream_generation_lock(lock, settings.timeout_seconds):
+                    raise ProviderError("provider_queue_timeout", "The inference slot is unavailable.")
+                final_parts = []
+                done = False
+                first_chunk = True
+                try:
+                    yield event("progress", stage="model_execution_started",
+                                duration_ms=round((perf_counter() - queue_started) * 1000, 3))
+                    lifecycle = process_model_lifecycle(provider, settings.base_url.rstrip("/"))
+                    model_request = ModelRequest(
+                        model=settings.model, messages=(ProviderMessage(role="user", content=content),),
+                        tools=(), max_output_tokens=min(settings.max_output_tokens, 4096), task_category="conversation",
+                        workflow_id=workflow_id, timeout_seconds=settings.timeout_seconds, reasoning_enabled=False,
+                    )
+                    async with lifecycle.async_generation_lease(settings.model):
+                        reservation_possible = True
+                        reserved = await _stream_db(
+                            reserve_stream_generation, owner.id, workflow_id,
+                            input_allowance=len(content.encode("utf-8")) + 64,
+                            output_limit=model_request.max_output_tokens,
+                            expires_in=max(PROCESSING_LEASE_SECONDS, settings.timeout_seconds * 4 + 60),
+                        )
+                        if not reserved:
+                            raise ProviderError("stream_test_cancelled", "The generation has already been reserved.")
+                        await checkpoint()
+                        if disconnected.is_set():
+                            raise asyncio.CancelledError
+                        stream = provider.stream_complete(model_request)
+                        dispatched = True
+                        try:
+                            async for chunk in stream:
+                                usage = UsageMetadata(
+                                    input_tokens=chunk.usage.input_tokens if chunk.usage.input_tokens is not None else usage.input_tokens,
+                                    output_tokens=chunk.usage.output_tokens if chunk.usage.output_tokens is not None else usage.output_tokens,
+                                )
+                                if first_chunk:
+                                    first_chunk = False
+                                    yield event("progress", stage="first_provider_chunk",
+                                                duration_ms=round((perf_counter() - started) * 1000, 3))
+                                if chunk.content:
+                                    final_parts.append(chunk.content)
+                                if chunk.done:
+                                    if chunk.done_reason in {"length", "max_tokens"}:
+                                        raise ProviderError("response_truncated", "The generation reached its output limit.")
+                                    done = True
+                        except ProviderError as error:
+                            if error.code in {
+                                "provider_not_dispatched",
+                                "provider_model_unavailable",
+                                "provider_authentication_failed",
+                                "provider_rate_limited",
+                                "provider_request_rejected",
+                                "provider_not_configured",
+                            }:
+                                dispatched = False
+                                settlement_basis = "no_dispatch"
+                            elif error.code == "provider_response_invalid":
+                                if error.telemetry is not None:
+                                    reported = error.telemetry
+                                    usage = UsageMetadata(
+                                        input_tokens=reported.input_tokens if reported.input_tokens is not None else usage.input_tokens,
+                                        output_tokens=reported.output_tokens if reported.output_tokens is not None else usage.output_tokens,
+                                    )
+                                settlement_basis = (
+                                    "partially_measured"
+                                    if usage.input_tokens is not None or usage.output_tokens is not None
+                                    else "estimated_allowance"
+                                )
+                            elif error.telemetry is not None:
+                                reported = error.telemetry
+                                usage = UsageMetadata(
+                                    input_tokens=reported.input_tokens if reported.input_tokens is not None else usage.input_tokens,
+                                    output_tokens=reported.output_tokens if reported.output_tokens is not None else usage.output_tokens,
+                                )
+                            raise
+                        finally:
+                            with CancelScope(shield=True):
+                                await stream.aclose()
+                finally:
+                    lock.release()
+
+                await settle()
+                final_text = "".join(final_parts).strip()
+                if not done or not final_text:
+                    raise ProviderError("provider_response_invalid", "The provider did not return a complete non-empty reply.")
+                yield event("progress", stage="provider_complete")
+                if len(final_text.encode("utf-8")) > MAX_PERSISTED_MESSAGE_BYTES:
+                    raise ProviderError("provider_response_too_large", "The reply exceeded the persistence limit.")
+                yield event("progress", stage="output_checks_passed")
+                await checkpoint()
+                try:
+                    saved = await _stream_db(persist_reply, final_text, on_cancel=persistence_cancelled.set)
+                except SQLAlchemyError:
+                    await finish("failed", "persistence_failed")
+                    yield event("error", code="persistence_failed", message="The test reply could not be saved.")
+                    return
+                if not saved:
+                    if disconnected.is_set() or persistence_cancelled.is_set():
+                        raise asyncio.CancelledError
+                    await finish("cancelled", "response_superseded")
+                    yield event("cancelled", status="superseded")
+                    return
+                yield event("completed", status="persisted")
+            except ProviderError as error:
+                await reconcile_after_failure()
+                await finish("failed", error.code)
+                yield event("error", code=error.code, message="The isolated streaming test could not complete.")
+            except Exception:
+                await reconcile_after_failure()
+                await finish("failed", "stream_test_failed")
+                yield event("error", code="stream_test_failed", message="The isolated streaming test failed.")
+        except asyncio.CancelledError:
+            if disconnected.is_set():
+                raise
+
+            async def record_cancellation():
+                if not committed:
+                    await finish("cancelled", "stream_test_cancelled")
+                await reconcile_after_failure()
+
+            cleanup = asyncio.create_task(record_cancellation())
+            await wait_for_owned_worker(cleanup)
+            cleanup.result()
+            if not disconnected.is_set() and not emitter.terminal_emitted:
+                if committed:
+                    yield event("completed", status="persisted")
+                else:
+                    yield event("cancelled", status="generation_cancelled")
+
+    async def reconcile_after_failure():
+        try:
+            await settle()
+        except ProviderError as error:
+            logger.warning("Stream usage settlement deferred (%s)", error.code)
+
+    return _IsolatedStreamResponse(
+        generate(), disconnected, on_close, lambda: emitter.terminal_emitted,
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 def _provider_status() -> dict[str, Any]:
@@ -1954,7 +2501,7 @@ def _provider_status() -> dict[str, Any]:
             "provider": "none",
             "status": "not_configured",
             "model": None,
-            "message": "Configure Ollama or an OpenAI-compatible model to use the assistant. Deterministic data APIs remain available.",
+            "message": "Configure Ollama to use the assistant. Deterministic data APIs remain available.",
             "capabilities": capabilities,
             "provider_capabilities": capabilities,
             "model_identity": None,
@@ -1964,9 +2511,7 @@ def _provider_status() -> dict[str, Any]:
             },
             "runtime_version": None,
         }
-    missing = not settings.model or (
-        settings.provider == "openai_compatible" and not settings.api_key
-    )
+    missing = not settings.model
     if missing:
         return {
             "provider": settings.provider,
@@ -2108,7 +2653,7 @@ def _provider_status() -> dict[str, Any]:
 
 
 @router.get("/provider-status", response_model=ProviderStatusResponse)
-def get_chat_provider_status():
+def get_chat_provider_status(*, owner: AuthenticatedUser):
     return _provider_status()
 
 
@@ -2117,10 +2662,18 @@ def get_chat_provider_status():
     status_code=status.HTTP_201_CREATED,
     response_model=ConversationSummaryResponse,
 )
-def create_conversation(payload: ConversationCreateRequest):
+def create_conversation(payload: ConversationCreateRequest, *, owner: AuthenticatedUser):
+    return _create_conversation(payload, owner, is_stream_test=False)
+
+
+@router.post("/stream-test/conversations", status_code=201, response_model=ConversationSummaryResponse)
+def create_stream_test_conversation(payload: ConversationCreateRequest, *, owner: AuthenticatedUser):
+    return _create_conversation(payload, owner, is_stream_test=True)
+
+
+def _create_conversation(payload: ConversationCreateRequest, owner: Principal, *, is_stream_test: bool):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             project = (
                 _require_project_access(session, payload.project_id, owner)
                 if payload.project_id is not None
@@ -2142,6 +2695,9 @@ def create_conversation(payload: ConversationCreateRequest):
                 project_id = dataset.project_id
 
             conversation = Conversation(
+                owner_user_id=owner.id,
+                is_stream_test=is_stream_test,
+                history_class="stream_test" if is_stream_test else "normal",
                 title=_safe_title(payload.title),
                 project_id=project_id,
                 dataset_id=payload.dataset_id,
@@ -2165,12 +2721,20 @@ def create_conversation(payload: ConversationCreateRequest):
 def list_conversations(
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
         try:
-            _require_workspace_owner(session)
             conversations = (
                 session.query(Conversation)
+                .filter(
+                    Conversation.owner_user_id == owner.id,
+                    Conversation.history_class == "normal",
+                    Conversation.project_id.is_(None)
+                    | Conversation.project.has(Project.user_id == owner.id),
+                    Conversation.dataset_id.is_(None)
+                    | Conversation.dataset.has(Dataset.project.has(Project.user_id == owner.id)),
+                )
                 .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
                 .offset(offset)
                 .limit(limit)
@@ -2193,12 +2757,12 @@ def get_conversation(
     conversation_id: Annotated[int, Path(gt=0)],
     limit: int = Query(default=MAX_MESSAGES_PER_CONVERSATION, ge=1, le=MAX_MESSAGES_PER_CONVERSATION),
     offset: int = Query(default=0, ge=0),
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             conversation = session.get(Conversation, conversation_id)
-            if conversation is None:
+            if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
                 raise HTTPException(status_code=404, detail="Conversation not found.")
             if conversation.project_id is not None:
                 _require_project_access(session, conversation.project_id, owner)
@@ -2242,13 +2806,37 @@ def get_conversation(
 def send_conversation_message(
     conversation_id: Annotated[int, Path(gt=0)],
     payload: UserMessageRequest,
+    request: Request,
+    response: Response,
+    *, owner: AuthenticatedUser,
 ):
+    started = perf_counter()
+    previous_stage = started
+    timings = []
+    execution_timings: dict[str, float] = {}
+    authentication_ms = getattr(request.state, "authentication_ms", None)
+    if authentication_ms is not None:
+        timings.append(f"auth;dur={authentication_ms:.2f}")
+
+    def mark(stage: str) -> None:
+        nonlocal previous_stage
+        now = perf_counter()
+        timings.append(f"{stage};dur={(now - previous_stage) * 1000:.2f}")
+        previous_stage = now
+
+    def finish() -> None:
+        timings.extend(f"{stage};dur={duration:.2f}" for stage, duration in execution_timings.items())
+        timings.append(f"app;dur={(perf_counter() - started) * 1000:.2f}")
+        response.headers["Server-Timing"] = ", ".join(timings)
+
     content = payload.content.strip()
     if not content:
         raise HTTPException(
             status_code=422,
             detail="Message content cannot be blank.",
         )
+    greeting = _first_turn_reply(content) if payload.dashboard_context is None else None
+    mark("classify")
 
     user_message: ConversationMessage
     history: list[dict[str, Any]]
@@ -2256,14 +2844,16 @@ def send_conversation_message(
     processing_token = str(uuid4())
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             conversation = (
                 session.query(Conversation)
-                .filter(Conversation.id == conversation_id)
+                .filter(
+                    Conversation.id == conversation_id, Conversation.owner_user_id == owner.id,
+                    Conversation.history_class == "normal",
+                )
                 .with_for_update()
                 .one_or_none()
             )
-            if conversation is None:
+            if conversation is None or conversation.owner_user_id != owner.id:
                 raise HTTPException(status_code=404, detail="Conversation not found.")
             if conversation.project_id is not None:
                 _require_project_access(session, conversation.project_id, owner)
@@ -2284,6 +2874,16 @@ def send_conversation_message(
             query = session.query(ConversationMessage).filter(
                 ConversationMessage.conversation_id == conversation_id
             )
+            next_sequence = (
+                query.with_entities(func.max(ConversationMessage.sequence)).scalar() or 0
+            ) + 1
+            if greeting is not None and next_sequence == 1:
+                mark("prepare")
+                result = _record_first_greeting(session, conversation, content, greeting, now)
+                mark("persist")
+                finish()
+                return result
+
             history_rows = (
                 query.order_by(ConversationMessage.sequence.desc())
                 .limit(MAX_HISTORY_MESSAGES)
@@ -2311,6 +2911,38 @@ def send_conversation_message(
                 )
                 if len(file_ids) == 1:
                     scoped_file_id = file_ids[0][0]
+                elif re.search(r"\bcleaned\s+(?:dataset|file|version)\b", content, re.IGNORECASE):
+                    scoped_file_id = discover_cleaned_file_id(
+                        session,
+                        dataset_id=conversation.dataset_id,
+                        owner=owner,
+                    )
+                if scoped_file_id is None:
+                    explicit_file = re.search(r"\bfile\s+(\d+)\b", content, re.IGNORECASE)
+                    if explicit_file is not None:
+                        candidate = int(explicit_file.group(1))
+                        if (
+                            session.query(DatasetFile.id)
+                            .filter(
+                                DatasetFile.id == candidate,
+                                DatasetFile.dataset_id == conversation.dataset_id,
+                                DatasetFile.status == "Ready",
+                            )
+                            .one_or_none()
+                        ):
+                            scoped_file_id = candidate
+                if scoped_file_id is None:
+                    plan_confirmation = re.fullmatch(
+                        r"confirm cleaning plan\s+(\d+)\s+[a-f0-9]{64}",
+                        content.strip().rstrip(".!?"), re.IGNORECASE,
+                    )
+                    if plan_confirmation is not None:
+                        pending_plan = session.query(PreprocessingExecution).filter(
+                            PreprocessingExecution.id == int(plan_confirmation.group(1)),
+                            PreprocessingExecution.dataset_id == conversation.dataset_id,
+                        ).one_or_none()
+                        if pending_plan is not None and pending_plan.plan.get("conversation_id") == conversation.id:
+                            scoped_file_id = pending_plan.file_id
             pending_workflows = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -2337,12 +2969,6 @@ def send_conversation_message(
                 ),
                 None,
             )
-            next_sequence = (
-                session.query(func.max(ConversationMessage.sequence))
-                .filter(ConversationMessage.conversation_id == conversation_id)
-                .scalar()
-                or 0
-            ) + 1
             user_message = ConversationMessage(
                 conversation_id=conversation_id,
                 sequence=next_sequence,
@@ -2389,6 +3015,7 @@ def send_conversation_message(
                 "dataset_id": conversation.dataset_id,
                 "file_id": scoped_file_id,
                 "conversation_id": conversation.id,
+                "history_class": conversation.history_class,
                 "workflow_id": workflow_id,
                 "owner_user_id": owner.id,
                 "orchestration_contract_version": 1,
@@ -2411,22 +3038,74 @@ def send_conversation_message(
                 detail="Message could not be saved.",
             ) from None
 
+    mark("prepare")
+
+    def timed_scheduler(*args, **kwargs):
+        tool_started = perf_counter()
+        try:
+            return scheduler(*args, **kwargs)
+        finally:
+            execution_timings["tools"] = execution_timings.get("tools", 0) + (
+                perf_counter() - tool_started
+            ) * 1000
+
+    dashboard_generation_id = None
     try:
         cleaning = (
-            clean_chat_dataset(content, context["dataset_id"], context["file_id"])
+            clean_chat_dataset(
+                content, context["dataset_id"], context["file_id"],
+                owner=owner, conversation_id=context["conversation_id"],
+            )
             if payload.dashboard_context is None else None
         )
-        outcome = cleaning or execute_agent_request(
-            user_message=content,
-            history=history,
-            context=context,
-            workflow_scheduler=_workflow_tool_scheduler(
-                context["workflow_id"],
-                context["owner_user_id"],
-                context,
-            ),
-            checkpointer=get_initialized_postgres_checkpoint_saver(),
-        )
+        dashboard = None
+        if (
+            cleaning is None
+            and payload.dashboard_context is None
+            and is_dashboard_generation_request(content, context["dataset_id"])
+        ):
+            try:
+                reserve_dashboard_generation(owner.id, context["workflow_id"])
+                dashboard_generation_id = context["workflow_id"]
+            except DashboardQuotaExceeded as error:
+                reset = error.quota.get("next_reset_at")
+                reset_message = f" The next slot opens at {reset} UTC." if reset else ""
+                dashboard = AgentOutcome(
+                    status="blocked",
+                    assistant_text=f"{error.message}{reset_message}",
+                    activities=(),
+                    structured_results=(),
+                    warnings=(),
+                    usage=UsageMetadata(input_tokens=0, output_tokens=0),
+                    error_code=error.code,
+                )
+            except DashboardQuotaUnavailable:
+                dashboard = AgentOutcome(
+                    status="failed",
+                    assistant_text="Dashboard quota could not be checked. Try again shortly.",
+                    activities=(),
+                    structured_results=(),
+                    warnings=("Dashboard quota could not be verified.",),
+                    usage=UsageMetadata(input_tokens=0, output_tokens=0),
+                    error_code="dashboard_quota_unavailable",
+                )
+            if dashboard is None:
+                dashboard = automatic_chat_dashboard(
+                    content, context["dataset_id"], context["file_id"],
+                    owner=owner, session_factory=SessionLocal, dashboard_id=context["workflow_id"],
+                )
+        outcome = cleaning or dashboard
+        if outcome is None:
+            scheduler = _workflow_tool_scheduler(context["workflow_id"], context["owner_user_id"], context)
+            outcome = execute_agent_request(
+                user_message=content,
+                history=history,
+                context=context,
+                account_owner_id=owner.id,
+                workflow_scheduler=timed_scheduler,
+                checkpointer=get_initialized_postgres_checkpoint_saver(),
+                stage_timings=execution_timings,
+            )
         metadata = public_outcome_metadata(outcome)
     except Exception as error:
         logger.error(
@@ -2444,6 +3123,7 @@ def send_conversation_message(
             error_code="agent_execution_failed",
         )
         metadata = public_outcome_metadata(outcome)
+    mark("execute")
     pending_clarification_result = _pending_clarification_from_results(
         outcome.structured_results,
         workflow_id=context["workflow_id"],
@@ -2502,6 +3182,7 @@ def send_conversation_message(
     else:
         outcome_text = outcome.assistant_text
 
+    mark("validate")
     with SessionLocal() as session:
         try:
             conversation = (
@@ -2510,7 +3191,7 @@ def send_conversation_message(
                 .with_for_update()
                 .one_or_none()
             )
-            if conversation is None:
+            if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
                 raise HTTPException(status_code=404, detail="Conversation not found.")
             if conversation.processing_token != processing_token:
                 interrupted = session.get(WorkflowExecution, context["workflow_id"])
@@ -2518,7 +3199,14 @@ def send_conversation_message(
                     interrupted.status = "cancelled"
                     interrupted.error_code = "response_superseded"
                     interrupted.completed_at = _utcnow()
-                    session.commit()
+                if dashboard_generation_id is not None:
+                    finish_dashboard_generation(
+                        session,
+                        owner.id,
+                        dashboard_generation_id,
+                        succeeded=False,
+                    )
+                session.commit()
                 raise HTTPException(
                     status_code=409,
                     detail="This response was superseded by a newer request.",
@@ -2547,6 +3235,52 @@ def send_conversation_message(
                     status_code=409,
                     detail="The workflow could not be associated with this conversation.",
                 )
+            automatic_dashboard_result = next(
+                (
+                    result for result in metadata["structured_results"]
+                    if result.get("tool") == "automatic_dashboard"
+                    and result.get("status") == "succeeded"
+                ),
+                None,
+            )
+            if dashboard_generation_id is not None:
+                generation_succeeded = (
+                    outcome.status == "completed" and automatic_dashboard_result is not None
+                )
+                reservation_finished = finish_dashboard_generation(
+                    session,
+                    owner.id,
+                    dashboard_generation_id,
+                    succeeded=generation_succeeded,
+                )
+                if generation_succeeded and not reservation_finished:
+                    outcome = AgentOutcome(
+                        status="blocked",
+                        assistant_text="The dashboard quota changed while this dashboard was being generated. No dashboard was saved; try again when a slot is available.",
+                        activities=(),
+                        structured_results=(),
+                        warnings=(),
+                        usage=UsageMetadata(input_tokens=0, output_tokens=0),
+                        error_code="dashboard_generation_quota_exceeded",
+                    )
+                    outcome_text = outcome.assistant_text
+                    metadata = public_outcome_metadata(outcome)
+                    metadata["execution_status"] = "blocked"
+                    assistant_message.content = outcome_text
+                    assistant_message.metadata_json = metadata
+                    automatic_dashboard_result = None
+                if generation_succeeded and reservation_finished and automatic_dashboard_result is not None:
+                    session.add(Dashboard(
+                        id=workflow.id,
+                        owner_user_id=owner.id,
+                        title=automatic_dashboard_result["summary"],
+                        description=automatic_dashboard_result["data"]["summary"],
+                        definition={
+                            "automatic_snapshot": automatic_dashboard_result["data"],
+                            "chart_requests": [],
+                            "layout": [],
+                        },
+                    ))
             trace = next(
                 (
                     item
@@ -2686,17 +3420,10 @@ def send_conversation_message(
             session.commit()
             session.refresh(assistant_message)
             session.refresh(conversation)
-            return {
-                "conversation": _conversation_summary(conversation),
-                "user_message": _message_response(user_message),
-                "assistant_message": _message_response(assistant_message),
-                "execution_status": metadata["execution_status"],
-                "workflow_id": workflow.id,
-                "tool_activities": metadata["tool_activities"],
-                "structured_results": metadata["structured_results"],
-                "warnings": metadata["warnings"],
-                "error_code": metadata["error_code"],
-            }
+            result = _chat_turn_response(conversation, user_message, assistant_message, workflow.id, metadata)
+            mark("persist")
+            finish()
+            return result
         except HTTPException:
             session.rollback()
             raise
@@ -2717,14 +3444,13 @@ def send_conversation_message(
 
 
 @router.get("/workflows/{workflow_id}")
-def get_chat_workflow(workflow_id: str):
+def get_chat_workflow(workflow_id: str, *, owner: AuthenticatedUser):
     if len(workflow_id) != 32 or any(
         character not in "0123456789abcdef" for character in workflow_id
     ):
         raise HTTPException(status_code=404, detail="Workflow not found.")
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             workflow = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -2737,7 +3463,7 @@ def get_chat_workflow(workflow_id: str):
                 raise HTTPException(status_code=404, detail="Workflow not found.")
             if workflow.conversation_id is not None:
                 conversation = session.get(Conversation, workflow.conversation_id)
-                if conversation is None:
+                if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
                     raise HTTPException(status_code=404, detail="Workflow not found.")
                 if conversation.project_id is not None:
                     _require_project_access(session, conversation.project_id, owner)
@@ -2821,9 +3547,7 @@ def get_chat_workflow(workflow_id: str):
 
 
 @router.get("/analytics/capabilities")
-def get_chat_analytics_capabilities():
-    with SessionLocal() as session:
-        _require_workspace_owner(session)
+def get_chat_analytics_capabilities(*, owner: AuthenticatedUser):
     return {
         "operations": ToolRegistry().analytics_capabilities(),
         "maximum_parameter_bytes": 4096,
@@ -3061,7 +3785,7 @@ def _validate_analytics_plan(
 
 def _analytics_plan_result(
     session: SessionLocal,
-    owner: User,
+    owner: Principal,
     workflow: WorkflowExecution,
 ) -> dict[str, Any]:
     tasks = (
@@ -3177,7 +3901,7 @@ def _analytics_plan_result(
 
 def _validate_analytics_journey_sources(
     session: SessionLocal,
-    owner: User,
+    owner: Principal,
     operation: str,
     parameters: dict[str, Any],
 ) -> tuple[dict[str, Any], int]:
@@ -3347,7 +4071,7 @@ def _validate_analytics_journey_sources(
 
 
 @router.post("/analytics/executions")
-def execute_analytics_journey(request: AnalyticsJourneyRequest):
+def execute_analytics_journey(request: AnalyticsJourneyRequest, *, owner: AuthenticatedUser):
     registry = ToolRegistry()
     try:
         parameters = registry.validate_workflow_report_parameters(
@@ -3397,7 +4121,6 @@ def execute_analytics_journey(request: AnalyticsJourneyRequest):
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             source_identity, dataset_id = _validate_analytics_journey_sources(
                 session,
                 owner,
@@ -3522,7 +4245,6 @@ def execute_analytics_journey(request: AnalyticsJourneyRequest):
             },
         )
     with SessionLocal() as session:
-        owner = _require_workspace_owner(session)
         workflow = session.get(WorkflowExecution, workflow_id_for_execution)
         task = (
             session.query(WorkflowTask)
@@ -3568,7 +4290,7 @@ def execute_analytics_journey(request: AnalyticsJourneyRequest):
     "/analytics/plans",
     response_model=AnalyticsPlanResultContract,
 )
-def execute_analytics_plan(request: AnalyticsPlanRequest):
+def execute_analytics_plan(request: AnalyticsPlanRequest, *, owner: AuthenticatedUser):
     registry = ToolRegistry()
     operations, ordered_ids = _validate_analytics_plan(request, registry)
     if len(operations) > MAX_WORKFLOW_TASKS:
@@ -3582,7 +4304,6 @@ def execute_analytics_plan(request: AnalyticsPlanRequest):
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             operation_sources: dict[str, dict[str, Any]] = {}
             task_plan: list[dict[str, Any]] = []
             source_scope_ids: list[int] = []
@@ -3843,7 +4564,6 @@ def execute_analytics_plan(request: AnalyticsPlanRequest):
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             workflow = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -3875,7 +4595,7 @@ def execute_analytics_plan(request: AnalyticsPlanRequest):
     "/workflows/{workflow_id}/tasks/{task_key}/analytics-result",
     response_model=AnalyticsWorkflowResultContract,
 )
-def get_chat_analytics_workflow_result(workflow_id: str, task_key: str):
+def get_chat_analytics_workflow_result(workflow_id: str, task_key: str, *, owner: AuthenticatedUser):
     if len(workflow_id) != 32 or any(
         character not in "0123456789abcdef" for character in workflow_id
     ):
@@ -3884,7 +4604,6 @@ def get_chat_analytics_workflow_result(workflow_id: str, task_key: str):
         raise HTTPException(status_code=404, detail="Workflow task not found.")
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
             return get_verified_analytics_workflow_result(
                 session,
                 owner,
@@ -3904,8 +4623,88 @@ def get_chat_analytics_workflow_result(workflow_id: str, task_key: str):
             ) from None
 
 
+def _recover_stream_test_workflow(session, candidate, owner):
+    bound_stream_db_waits(session)
+    conversation = session.get(Conversation, candidate.conversation_id, with_for_update=True, populate_existing=True)
+    if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "stream_test":
+        raise HTTPException(status_code=404, detail="Workflow not found.")
+    if conversation.project_id is not None:
+        _require_project_access(session, conversation.project_id, owner)
+    if conversation.dataset_id is not None:
+        _require_dataset_access(session, conversation.dataset_id, owner)
+    workflow = session.get(WorkflowExecution, candidate.id, with_for_update=True, populate_existing=True)
+    if workflow is None or workflow.owner_user_id != owner.id or workflow.conversation_id != conversation.id:
+        raise HTTPException(status_code=404, detail="Workflow not found.")
+    if workflow.dataset_id is not None:
+        _require_dataset_access(session, workflow.dataset_id, owner)
+    now = _utcnow()
+    if workflow.status in {"running", "queued"}:
+        if workflow.updated_at > now - timedelta(seconds=MAX_RECOVERY_AGE_SECONDS):
+            raise HTTPException(status_code=409, detail={"code": "workflow_not_stale"})
+        workflow.stream_finalization_status = "processing"
+        workflow.stream_finalization_attempt_count = (workflow.stream_finalization_attempt_count or 0) + 1
+        workflow.status = "cancelled"
+        workflow.error_code = "stream_test_cancelled"
+        workflow.completed_at = now
+    if conversation.processing_token == workflow.idempotency_key:
+        _clear_stream_processing(conversation)
+    session.commit()
+    scope = dict(workflow.source_scope or {})
+    receipt = dict(scope.get("stream_budget") or {})
+    if receipt:
+        measured_usage = UsageMetadata(
+            input_tokens=(
+                receipt.get("measured_input_tokens")
+                if isinstance(receipt.get("measured_input_tokens"), int)
+                and not isinstance(receipt.get("measured_input_tokens"), bool)
+                else None
+            ),
+            output_tokens=(
+                receipt.get("measured_output_tokens")
+                if isinstance(receipt.get("measured_output_tokens"), int)
+                and not isinstance(receipt.get("measured_output_tokens"), bool)
+                else None
+            ),
+        )
+        dispatch_state = workflow.stream_dispatch_state or "dispatch_unknown"
+        dispatched = dispatch_state not in {
+            "reserved",
+            "rejected_before_dispatch",
+        }
+        basis_override = (
+            "no_dispatch" if dispatch_state == "rejected_before_dispatch"
+            else "measured" if measured_usage.input_tokens is not None and measured_usage.output_tokens is not None
+            else "partially_measured" if measured_usage.input_tokens is not None or measured_usage.output_tokens is not None
+            else "estimated_allowance"
+        )
+        try:
+            settle_stream_generation(
+                owner.id,
+                workflow.id,
+                measured_usage,
+                dispatched=dispatched,
+                basis_override=basis_override,
+                dispatch_state=dispatch_state,
+            )
+            with SessionLocal.begin() as finalization:
+                final_workflow = finalization.get(WorkflowExecution, workflow.id, with_for_update=True)
+                if final_workflow is not None:
+                    final_workflow.stream_finalization_status = "completed"
+                    final_workflow.stream_finalization_completed_at = _utcnow()
+        except ProviderError as error:
+            with SessionLocal.begin() as finalization:
+                final_workflow = finalization.get(WorkflowExecution, workflow.id, with_for_update=True)
+                if final_workflow is not None:
+                    final_workflow.stream_finalization_status = "retryable_failure"
+                    final_workflow.stream_finalization_last_error = error.code
+    return {
+        "workflow_id": workflow.id, "status": workflow.status, "error_code": workflow.error_code,
+        "recovery": {"recovered": [], "reused": [], "invalidated": [], "not_replayed": []},
+    }
+
+
 @router.post("/workflows/{workflow_id}/recover")
-def recover_chat_workflow(workflow_id: str):
+def recover_chat_workflow(workflow_id: str, *, owner: AuthenticatedUser):
     if len(workflow_id) != 32 or any(
         character not in "0123456789abcdef" for character in workflow_id
     ):
@@ -3913,7 +4712,13 @@ def recover_chat_workflow(workflow_id: str):
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_owner(session)
+            candidate = session.query(WorkflowExecution).filter(
+                WorkflowExecution.id == workflow_id, WorkflowExecution.owner_user_id == owner.id,
+            ).one_or_none()
+            if candidate is not None and candidate.conversation_id is not None:
+                conversation = session.get(Conversation, candidate.conversation_id)
+                if conversation is not None and conversation.history_class == "stream_test":
+                    return _recover_stream_test_workflow(session, candidate, owner)
             workflow = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -3921,13 +4726,14 @@ def recover_chat_workflow(workflow_id: str):
                     WorkflowExecution.owner_user_id == owner.id,
                 )
                 .with_for_update()
+                .populate_existing()
                 .one_or_none()
             )
             if workflow is None:
                 raise HTTPException(status_code=404, detail="Workflow not found.")
             if workflow.conversation_id is not None:
                 conversation = session.get(Conversation, workflow.conversation_id)
-                if conversation is None:
+                if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
                     raise HTTPException(status_code=404, detail="Workflow not found.")
                 if conversation.project_id is not None:
                     _require_project_access(session, conversation.project_id, owner)
@@ -4092,6 +4898,7 @@ def recover_chat_workflow(workflow_id: str):
                 resume_interrupted_specialist_graph(
                     workflow_id=workflow.id,
                     owner_user_id=owner.id,
+                    account_owner_id=owner.id,
                     dataset_id=workflow.dataset_id,
                     context=recovery_context,
                     workflow_scheduler=_workflow_tool_scheduler(

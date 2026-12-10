@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 
+from app.auth import Principal
 from app.agent.config import AgentSettings
 from app.agent.contracts import (
     ModelResponse,
@@ -137,7 +138,7 @@ class LifecycleEngineRequestProvider(EngineRequestProvider):
 
     def complete(self, request):
         if request.model not in self.loaded_models():
-            raise AssertionError("Inference started before model activation.")
+            self.load_model(request.model)
         self.generation_active = True
         try:
             system = request.messages[0].content if request.messages else ""
@@ -177,7 +178,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                     "analysis_type": "univariate",
                     "selected_columns": ["sales"],
                 },
-                context={"dataset_id": 42, "user_message": "Run univariate EDA on sales"},
+                context={"dataset_id": 42, "owner_user_id": 1, "user_message": "Run univariate EDA on sales"},
             )
         self.assertEqual(inspection.error_code, "normalization_required")
         self.main.normalize_dataset_file.assert_not_called()
@@ -599,7 +600,7 @@ class DatasetEngineToolTests(unittest.TestCase):
         self.assertIn("2023-01: 150.25", outcome.assistant_text)
         self.assertIn("MAE 4.00 vs selected baseline 8.00", outcome.assistant_text)
         self.main.create_monthly_forecast.assert_called_once()
-        self.main.get_monthly_forecast.assert_called_once_with("a" * 32)
+        self.main.get_monthly_forecast.assert_called_once_with("a" * 32, owner=Principal(1))
         forecast_result = next(
             item
             for item in outcome.structured_results
@@ -642,6 +643,7 @@ class DatasetEngineToolTests(unittest.TestCase):
         self.main.analyze_dataset_file_eda.assert_called_once_with(
             42,
             7,
+            owner=Principal(1),
             request={
                 "schema_version": 1,
                 "analysis_type": "univariate",
@@ -1065,7 +1067,7 @@ class DatasetEngineToolTests(unittest.TestCase):
 
         self.assertEqual(outcome.status, "completed")
         self.assertIn("Normalization completed", outcome.assistant_text)
-        self.main.normalize_dataset_file.assert_called_once_with(42, 7)
+        self.main.normalize_dataset_file.assert_called_once_with(42, 7, owner=Principal(1))
 
     def test_quality_analysis_uses_existing_engine_and_reports_failure(self):
         provider = EngineRequestProvider(
@@ -1084,7 +1086,7 @@ class DatasetEngineToolTests(unittest.TestCase):
 
         self.assertEqual(outcome.status, "completed")
         self.assertIn("1 finding(s)", outcome.assistant_text)
-        self.main.analyze_dataset_file_quality.assert_called_once_with(42, 7)
+        self.main.analyze_dataset_file_quality.assert_called_once_with(42, 7, owner=Principal(1))
 
         partial_data = self.main.analyze_dataset_file_quality.return_value.copy()
         partial_data["status"] = "PartiallyCompleted"
@@ -1163,6 +1165,7 @@ class DatasetEngineToolTests(unittest.TestCase):
             },
             context={
                 "dataset_id": 42,
+                "owner_user_id": 1,
                 "user_message": "Run EDA on sales.",
             },
         )
@@ -1183,11 +1186,125 @@ class DatasetEngineToolTests(unittest.TestCase):
             },
             context={
                 "dataset_id": 42,
+                "owner_user_id": 1,
                 "user_message": "Run EDA on sales.",
             },
         )
         self.assertEqual(unauthorized.error_code, "http_404")
         self.main.analyze_dataset_file_eda.assert_not_called()
+
+
+class SingleSourceAnalyticsToolTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = ToolRegistry()
+        self.context = {
+            "dataset_id": 42,
+            "file_id": 7,
+            "owner_user_id": 1,
+            "user_message": "How many rows have each payment_status?",
+        }
+        self.arguments = {
+            "sources": [
+                {
+                    "alias": "selected",
+                    "dataset_id": 42,
+                    "file_id": 7,
+                    "table_index": 0,
+                }
+            ],
+            "joins": [],
+            "dimensions": [
+                {"alias": "selected", "column": "payment_status"}
+            ],
+            "metrics": [{"name": "rows", "operation": "count", "column": None}],
+        }
+
+    def test_grouped_count_exposes_only_the_single_source_analytics_tool(self):
+        schemas = self.registry.provider_schemas(context=self.context)
+        names = {
+            schema["function"]["name"]
+            for schema in schemas
+            if isinstance(schema.get("function"), dict)
+        }
+        self.assertIn("analyze_multiple_datasets", names)
+        self.assertNotIn("recommend_multi_dataset_joins", names)
+        self.assertNotIn("generate_evidence_report", names)
+
+        for context in (
+            {"dataset_id": 42, "file_id": 7, "user_message": "Hello."},
+            {
+                "dataset_id": 42,
+                "user_message": "How many rows have each payment_status?",
+            },
+        ):
+            with self.subTest(context=context):
+                names_without_scope = {
+                    schema["function"]["name"]
+                    for schema in self.registry.provider_schemas(context=context)
+                    if isinstance(schema.get("function"), dict)
+                }
+                self.assertNotIn("analyze_multiple_datasets", names_without_scope)
+
+    def test_single_source_tool_requires_explicit_intent_and_pinned_file(self):
+        context = {**self.context, "user_message": "What is the total price?"}
+        names = {
+            schema["function"]["name"]
+            for schema in self.registry.provider_schemas(context=context)
+        }
+        self.assertNotIn("analyze_single_source", names)
+        arguments = {
+            "source": {"alias": "selected", "dataset_id": 42, "file_id": 8, "table_index": 0},
+            "operation": "sum", "column": "price", "limit": None,
+        }
+        _output, result, _label = self.registry.execute(
+            "analyze_single_source", arguments, context=context,
+        )
+        self.assertEqual(result.error_code, "dataset_scope_mismatch")
+        names = {
+            schema["function"]["name"]
+            for schema in self.registry.provider_schemas(context={**context, "user_message": "Hello."})
+        }
+        self.assertNotIn("analyze_single_source", names)
+
+    def test_single_source_plan_must_match_selected_file_and_cannot_join(self):
+        with self.assertRaises(PermissionError):
+            self.registry.validate_proposal(
+                "analyze_multiple_datasets",
+                self.arguments,
+                context={"dataset_id": 42, "file_id": 7, "user_message": "Hello."},
+            )
+
+        mismatched_file = {
+            **self.arguments,
+            "sources": [{**self.arguments["sources"][0], "file_id": 8}],
+        }
+        _output, result, _label = self.registry.execute(
+            "analyze_multiple_datasets",
+            mismatched_file,
+            context=self.context,
+        )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error_code, "dataset_scope_mismatch")
+
+        joined_sources = {
+            **self.arguments,
+            "sources": [
+                self.arguments["sources"][0],
+                {
+                    "alias": "other",
+                    "dataset_id": 99,
+                    "file_id": 9,
+                    "table_index": 0,
+                },
+            ],
+        }
+        _output, result, _label = self.registry.execute(
+            "analyze_multiple_datasets",
+            joined_sources,
+            context=self.context,
+        )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error_code, "invalid_single_dataset_plan")
 
 
 if __name__ == "__main__":

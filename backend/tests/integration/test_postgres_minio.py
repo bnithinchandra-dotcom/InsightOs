@@ -1,6 +1,8 @@
 import os
+import secrets
 import unittest
 import uuid
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -15,7 +17,12 @@ from app.models import Dataset, Project, User
 class PostgresMinioFlowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = TestClient(main.app)
+        environment = patch.dict(os.environ, {"INSIGHTOS_SESSION_SECRET": secrets.token_hex(32)})
+        environment.start()
+        cls.addClassCleanup(environment.stop)
+        cls.client = TestClient(main.app, base_url="https://testserver", headers={
+            "X-InsightOS-Request": "1",
+        })
         cls.storage = main.get_storage_client()
         cls.raw_bucket = os.getenv("MINIO_RAW_BUCKET", "insightos-raw")
         cls.processed_bucket = os.getenv(
@@ -29,10 +36,15 @@ class PostgresMinioFlowTests(unittest.TestCase):
         session = main.SessionLocal()
         try:
             token = uuid.uuid4().hex
-            user = User(email=f"integration-{token}@example.invalid")
-            session.add(user)
-            session.flush()
-            project = Project(name="Integration test", user_id=user.id)
+            registered = cls.client.post("/api/v1/auth/register", json={
+                "email": f"integration-{token}@example.invalid",
+                "display_name": "Integration test",
+                "password": secrets.token_urlsafe(24),
+            })
+            if registered.status_code != 201:
+                raise RuntimeError(f"Test account registration failed with status {registered.status_code}")
+            cls.user_id = registered.json()["id"]
+            project = Project(name="Integration test", user_id=cls.user_id)
             session.add(project)
             session.flush()
             dataset = Dataset(
@@ -42,7 +54,6 @@ class PostgresMinioFlowTests(unittest.TestCase):
             )
             session.add(dataset)
             session.commit()
-            cls.user_id = user.id
             cls.project_id = project.id
             cls.dataset_id = dataset.id
         except Exception:

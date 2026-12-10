@@ -236,12 +236,20 @@ _STRING_NORMALIZATION_SCHEMA = _object_schema(
     {
         "columns": _columns_schema(),
         "trim": {"type": "boolean"},
+        "collapse_whitespace": {"type": "boolean"},
         "case": {
             "type": "string",
             "enum": ["none", "lower", "upper"],
         },
         "empty_strings_as_missing": {"type": "boolean"},
     }
+)
+_DUPLICATE_ROWS_SCHEMA = _object_schema(
+    {
+        "columns": _columns_schema(),
+        "keep": {"type": "string", "enum": ["first"]},
+    },
+    ("columns", "keep"),
 )
 _MISSING_VALUE_SCHEMA = _object_schema(
     {
@@ -263,17 +271,37 @@ _MISSING_VALUE_SCHEMA = _object_schema(
         "constant_boolean": {"type": "boolean"},
     }
 )
+_TYPE_CONVERSION_SCHEMA = _object_schema(
+    {
+        "columns": _columns_schema(),
+        "target_type": {
+            "type": "string",
+            "enum": ["integer", "floating", "string", "boolean", "date", "timestamp"],
+        },
+        "date_format": {"type": "string", "minLength": 1},
+    },
+    ("columns", "target_type"),
+)
 _NUMERIC_OUTLIER_SCHEMA = _object_schema(
     {
         "columns": _columns_schema(),
         "strategy": {
             "type": "string",
-            "enum": ["leave", "clip_bounds", "iqr_clip"],
+            "enum": ["leave", "clip_bounds", "iqr_clip", "iqr_remove"],
         },
         "lower_bound": {"type": "number"},
         "upper_bound": {"type": "number"},
         "iqr_multiplier": {"type": "number", "minimum": 0, "maximum": 100},
     }
+)
+_OUTLIER_DETECTION_SCHEMA = _object_schema(
+    {
+        "columns": _columns_schema(),
+        "method": {"type": "string", "enum": ["iqr", "z_score"]},
+        "iqr_multiplier": {"type": "number", "minimum": 0, "maximum": 100},
+        "z_score_threshold": {"type": "number", "minimum": 0},
+    },
+    ("columns", "method"),
 )
 _NUMERIC_SCALING_SCHEMA = _object_schema(
     {
@@ -361,6 +389,12 @@ _CATEGORY_MAPPING_SCHEMA = _object_schema(
         "null_policy": {"type": "string", "enum": ["preserve", "constant", "error"]},
         "null_value": {"type": "string"},
     },
+)
+_COLUMN_REMOVAL_SCHEMA = _object_schema(
+    {
+        "columns": _columns_schema(),
+    },
+    ("columns",),
 )
 _DERIVED_METRIC_SCHEMA = _object_schema(
     {
@@ -796,6 +830,8 @@ class _StringNormalization:
             values = table.column(index)
             if resolved["trim"]:
                 values = pc.utf8_trim_whitespace(values)
+            if resolved["collapse_whitespace"]:
+                values = pc.replace_substring_regex(values, pattern=r"\s+", replacement=" ")
             if resolved["case"] == "lower":
                 values = pc.utf8_lower(values)
             elif resolved["case"] == "upper":
@@ -808,6 +844,35 @@ class _StringNormalization:
                 )
             output = _replace_column(output, index, values)
         return output
+
+
+class _DuplicateRows:
+    operation: TransformationOperation
+
+    def fit(self, data: Any, *, configuration: dict, context: dict | None = None) -> None:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        _selected_indices(table, resolved)
+        return None
+
+    def transform(self, data: Any, *, configuration: dict, context: dict | None = None) -> pa.Table:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        indices = _selected_indices(table, resolved)
+        if not indices or resolved["keep"] != "first":
+            raise TransformationRegistryError("Duplicate removal requires selected columns and keep-first semantics.")
+        selected = [table.column(index).to_pylist() for index in indices]
+        seen: set[str] = set()
+        kept: list[int] = []
+        for position, values in enumerate(zip(*selected)):
+            encoded = json.dumps(values, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
+            fingerprint = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if fingerprint not in seen:
+                seen.add(fingerprint)
+                kept.append(position)
+        return table.take(pa.array(kept, type=pa.int64()))
 
 
 class _MissingValueHandling:
@@ -1085,6 +1150,161 @@ class _MissingValueHandling:
             ) from error
 
 
+class _TypeConversion:
+    operation: TransformationOperation
+
+    def fit(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> dict:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        for index in _selected_indices(table, resolved):
+            field = table.schema.field(index)
+            self._convert(table.column(index), field, resolved)
+        return _fitted_context(self.operation, resolved, table, {})
+
+    def transform(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> pa.Table:
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        _validate_fitted_context(context, self.operation, resolved, table)
+        output = table
+        for index in _selected_indices(table, resolved):
+            field = table.schema.field(index)
+            values = self._convert(table.column(index), field, resolved)
+            output = _replace_column(output, index, values, value_type=values.type)
+        return output
+
+    @classmethod
+    def _convert(
+        cls,
+        values: pa.ChunkedArray,
+        field: pa.Field,
+        configuration: dict,
+    ) -> pa.Array | pa.ChunkedArray:
+        target_type = {
+            "integer": pa.int64(),
+            "floating": pa.float64(),
+            "string": pa.string(),
+            "boolean": pa.bool_(),
+            "date": pa.date32(),
+            "timestamp": pa.timestamp("us"),
+        }[configuration["target_type"]]
+        date_format = configuration.get("date_format")
+        if date_format is not None and len(date_format) > 128:
+            raise TransformationRegistryError("The explicit date format is too long.")
+        parsing_text_date = (
+            _is_string_type(field.type)
+            and (
+                pa.types.is_date(target_type)
+                or pa.types.is_timestamp(target_type)
+            )
+        )
+        if parsing_text_date and not date_format:
+            raise TransformationRegistryError(
+                f"Converting text column {field.name!r} to a date or timestamp requires an explicit format."
+            )
+        if date_format and not parsing_text_date:
+            raise TransformationRegistryError(
+                "A date format is valid only when parsing a text column as a date or timestamp."
+            )
+        try:
+            if parsing_text_date:
+                converted = pc.strptime(
+                    values,
+                    format=date_format,
+                    unit="us",
+                    error_is_null=False,
+                )
+                if pa.types.is_date(target_type):
+                    converted = pc.cast(converted, target_type, safe=True)
+            else:
+                converted = pc.cast(values, target_type, safe=True)
+        except (pa.ArrowException, OverflowError, TypeError, ValueError) as error:
+            invalid_count = cls._invalid_value_count(values, field, configuration)
+            noun = "value" if invalid_count == 1 else "values"
+            raise TransformationRegistryError(
+                f"Column {field.name!r} contains {invalid_count} {noun} that cannot be safely converted."
+            ) from error
+
+        if not _is_string_type(field.type) and field.type != target_type:
+            try:
+                round_trip = pc.cast(converted, field.type, safe=True)
+                changed_count = sum(
+                    before != after
+                    for before, after in zip(values.to_pylist(), round_trip.to_pylist())
+                )
+            except (pa.ArrowException, OverflowError, TypeError, ValueError):
+                changed_count = cls._invalid_value_count(values, field, configuration)
+            if changed_count:
+                raise TransformationRegistryError(
+                    f"Column {field.name!r} has {changed_count} values that would lose information."
+                )
+        return converted
+
+    @classmethod
+    def _invalid_value_count(
+        cls,
+        values: pa.ChunkedArray,
+        field: pa.Field,
+        configuration: dict,
+    ) -> int:
+        invalid_count = 0
+        for value in values.to_pylist():
+            if value is None:
+                continue
+            try:
+                single = pa.chunked_array([pa.array([value], type=field.type)])
+                cls._convert_values(single, field, configuration)
+            except (pa.ArrowException, OverflowError, TypeError, ValueError):
+                invalid_count += 1
+        return invalid_count
+
+    @staticmethod
+    def _convert_values(
+        values: pa.ChunkedArray,
+        field: pa.Field,
+        configuration: dict,
+    ) -> pa.Array | pa.ChunkedArray:
+        target_type = {
+            "integer": pa.int64(),
+            "floating": pa.float64(),
+            "string": pa.string(),
+            "boolean": pa.bool_(),
+            "date": pa.date32(),
+            "timestamp": pa.timestamp("us"),
+        }[configuration["target_type"]]
+        if (
+            _is_string_type(field.type)
+            and pa.types.is_date(target_type)
+        ) or (
+            _is_string_type(field.type)
+            and pa.types.is_timestamp(target_type)
+        ):
+            converted = pc.strptime(
+                values,
+                format=configuration.get("date_format"),
+                unit="us",
+                error_is_null=False,
+            )
+            return (
+                pc.cast(converted, target_type, safe=True)
+                if pa.types.is_date(target_type)
+                else converted
+            )
+        return pc.cast(values, target_type, safe=True)
+
+
 class _NumericOutlierHandling:
     operation: TransformationOperation
 
@@ -1104,10 +1324,10 @@ class _NumericOutlierHandling:
         if strategy == "clip_bounds":
             if "iqr_multiplier" in resolved:
                 raise TransformationRegistryError(
-                    "iqr_multiplier is valid only for iqr_clip."
+                    "iqr_multiplier is valid only for an IQR strategy."
                 )
             lower, upper = self._explicit_bounds(resolved)
-        elif strategy == "iqr_clip":
+        elif strategy in {"iqr_clip", "iqr_remove"}:
             if "lower_bound" in resolved or "upper_bound" in resolved:
                 raise TransformationRegistryError(
                     "Explicit bounds are valid only for clip_bounds."
@@ -1121,7 +1341,7 @@ class _NumericOutlierHandling:
                 or multiplier > 100
             ):
                 raise TransformationRegistryError(
-                    "IQR clipping requires a finite multiplier between 0 and 100."
+                    "IQR handling requires a finite multiplier between 0 and 100."
                 )
         else:
             if any(
@@ -1140,10 +1360,10 @@ class _NumericOutlierHandling:
             _require_numeric_column(field, values)
             if strategy == "clip_bounds":
                 parameters[field.name] = {"lower": lower, "upper": upper}
-            elif strategy == "iqr_clip":
+            elif strategy in {"iqr_clip", "iqr_remove"}:
                 if _numeric_value_count(values) < 4:
                     raise TransformationRegistryError(
-                        f"Column {field.name!r} needs at least four observed values for IQR clipping."
+                        f"Column {field.name!r} needs at least four observed values for IQR handling."
                     )
                 q1, q3 = _quantiles(values, [0.25, 0.75])
                 spread = q3 - q1
@@ -1178,6 +1398,37 @@ class _NumericOutlierHandling:
         strategy = resolved["strategy"]
         if strategy == "leave":
             return table
+
+        if strategy == "iqr_remove":
+            keep = pa.array([True] * table.num_rows, type=pa.bool_())
+            for index in _selected_indices(table, resolved):
+                field = table.schema.field(index)
+                values = table.column(index)
+                _require_numeric_column(field, values)
+                bounds = parameters.get(field.name)
+                if (
+                    not isinstance(bounds, dict)
+                    or isinstance(bounds.get("lower"), bool)
+                    or not isinstance(bounds.get("lower"), (int, float))
+                    or isinstance(bounds.get("upper"), bool)
+                    or not isinstance(bounds.get("upper"), (int, float))
+                    or not math.isfinite(bounds["lower"])
+                    or not math.isfinite(bounds["upper"])
+                    or bounds["lower"] > bounds["upper"]
+                ):
+                    raise TransformationRegistryError(
+                        f"Fitted IQR bounds for {field.name!r} are invalid."
+                    )
+                numeric_values = pc.cast(values, pa.float64())
+                outliers = pc.fill_null(
+                    pc.or_kleene(
+                        pc.less(numeric_values, bounds["lower"]),
+                        pc.greater(numeric_values, bounds["upper"]),
+                    ),
+                    False,
+                )
+                keep = pc.and_kleene(keep, pc.invert(outliers))
+            return table.filter(pc.fill_null(keep, True))
 
         output = table
         for index in _selected_indices(table, resolved):
@@ -1235,6 +1486,152 @@ class _NumericOutlierHandling:
                 "Explicit clipping requires finite lower and upper bounds with lower < upper."
             )
         return float(lower), float(upper)
+
+
+class _NumericOutlierDetection:
+    operation: TransformationOperation
+
+    def fit(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> dict:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        method = resolved["method"]
+        if method == "iqr":
+            if "z_score_threshold" in resolved:
+                raise TransformationRegistryError(
+                    "z_score_threshold is valid only for the z-score method."
+                )
+            multiplier = resolved.get("iqr_multiplier", 1.5)
+            if (
+                isinstance(multiplier, bool)
+                or not isinstance(multiplier, (int, float))
+                or not math.isfinite(multiplier)
+                or not 0 <= multiplier <= 100
+            ):
+                raise TransformationRegistryError(
+                    "The IQR multiplier must be finite and between 0 and 100."
+                )
+        else:
+            if "iqr_multiplier" in resolved:
+                raise TransformationRegistryError(
+                    "iqr_multiplier is valid only for the IQR method."
+                )
+            threshold = resolved.get("z_score_threshold", 3.0)
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold)
+                or threshold <= 0
+            ):
+                raise TransformationRegistryError(
+                    "The z-score threshold must be finite and greater than zero."
+                )
+
+        parameters = {}
+        for index in _selected_indices(table, resolved):
+            field = table.schema.field(index)
+            values = table.column(index)
+            _require_numeric_column(field, values)
+            if _numeric_value_count(values) == 0:
+                raise TransformationRegistryError(
+                    f"Column {field.name!r} has no observed values for outlier detection."
+                )
+            if method == "iqr":
+                if _numeric_value_count(values) < 4:
+                    raise TransformationRegistryError(
+                        f"Column {field.name!r} needs at least four observed values for IQR detection."
+                    )
+                q1, q3 = _quantiles(values, [0.25, 0.75])
+                spread = q3 - q1
+                lower = q1 - multiplier * spread
+                upper = q3 + multiplier * spread
+            else:
+                mean = pc.mean(values).as_py()
+                deviation = pc.stddev(values, ddof=0).as_py()
+                if not math.isfinite(mean) or not math.isfinite(deviation):
+                    raise TransformationRegistryError(
+                        f"Column {field.name!r} produced invalid z-score statistics."
+                    )
+                limit = resolved.get("z_score_threshold", 3.0) * deviation
+                lower = mean - limit
+                upper = mean + limit
+            if not math.isfinite(lower) or not math.isfinite(upper):
+                raise TransformationRegistryError(
+                    f"Column {field.name!r} produced non-finite outlier bounds."
+                )
+            numeric_values = pc.cast(values, pa.float64())
+            outlier_mask = pc.fill_null(
+                pc.or_kleene(
+                    pc.less(numeric_values, lower),
+                    pc.greater(numeric_values, upper),
+                ),
+                False,
+            )
+            parameters[field.name] = {
+                "lower": lower,
+                "upper": upper,
+                "outlier_count": (
+                    pc.sum(pc.cast(outlier_mask, pa.int64())).as_py() or 0
+                ),
+            }
+        return _fitted_context(self.operation, resolved, table, parameters)
+
+    def transform(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> pa.Table:
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        parameters = _validate_fitted_context(
+            context,
+            self.operation,
+            resolved,
+            table,
+        )
+        columns = []
+        for index in _selected_indices(table, resolved):
+            name = table.schema.field(index).name
+            result = parameters.get(name)
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("outlier_count"), int)
+                or isinstance(result.get("outlier_count"), bool)
+                or result["outlier_count"] < 0
+                or not isinstance(result.get("lower"), (int, float))
+                or not isinstance(result.get("upper"), (int, float))
+                or not math.isfinite(result["lower"])
+                or not math.isfinite(result["upper"])
+            ):
+                raise TransformationRegistryError(
+                    f"Fitted outlier detection for {name!r} is invalid."
+                )
+            columns.append({
+                "column": name,
+                "lower_bound": result["lower"],
+                "upper_bound": result["upper"],
+                "outlier_count": result["outlier_count"],
+            })
+        return _attach_transformation_metadata(
+            table,
+            self.operation,
+            resolved,
+            {
+                "method": resolved["method"],
+                "columns": columns,
+                "outliers_detected": sum(
+                    item["outlier_count"] for item in columns
+                ),
+            },
+        )
 
 
 class _NumericScaling:
@@ -1808,6 +2205,64 @@ class _CategoryMapping:
         return index, mapping
 
 
+class _ColumnRemoval:
+    operation: TransformationOperation
+
+    def fit(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> None:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        columns = resolved["columns"]
+        if not columns:
+            raise TransformationRegistryError("Column removal requires at least one explicit column.")
+        missing = [name for name in columns if table.schema.get_field_index(name) < 0]
+        if missing:
+            raise TransformationRegistryError(
+                f"Column removal requested unknown column {missing[0]!r}."
+            )
+        if len(columns) >= table.num_columns:
+            raise TransformationRegistryError("Column removal cannot remove every column.")
+        return None
+
+    def transform(
+        self,
+        data: Any,
+        *,
+        configuration: dict,
+        context: dict | None = None,
+    ) -> pa.Table:
+        _ = context
+        table = _validate_table(data, self.operation)
+        resolved = _operation_configuration(self.operation, configuration)
+        columns = resolved["columns"]
+        missing = [name for name in columns if table.schema.get_field_index(name) < 0]
+        if missing:
+            raise TransformationRegistryError(
+                f"Column removal requested unknown column {missing[0]!r}."
+            )
+        if len(columns) >= table.num_columns:
+            raise TransformationRegistryError("Column removal cannot remove every column.")
+        keep = [name for name in table.column_names if name not in set(columns)]
+        output = table.select(keep)
+        summary = {
+            "removed_columns": list(columns),
+            "columns_before": table.num_columns,
+            "columns_after": output.num_columns,
+        }
+        return _attach_transformation_metadata(
+            output,
+            self.operation,
+            resolved,
+            summary,
+        )
+
+
 class _DerivedBusinessMetric:
     operation: TransformationOperation
 
@@ -2306,6 +2761,7 @@ _STRING_NORMALIZATION.operation = TransformationOperation(
     configuration_defaults={
         "columns": [],
         "trim": False,
+        "collapse_whitespace": False,
         "case": "none",
         "empty_strings_as_missing": False,
     },
@@ -2314,6 +2770,24 @@ _STRING_NORMALIZATION.operation = TransformationOperation(
     changes_columns=False,
     changes_values=True,
     required_approvals=("approved_normalization_policy",),
+    resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
+)
+_DUPLICATE_ROWS = _DuplicateRows()
+_DUPLICATE_ROWS.operation = TransformationOperation(
+    operation_id="da.remove_duplicate_rows",
+    version="1",
+    category="DA",
+    status="implemented",
+    input_requirements=("bounded PyArrow table", "explicit duplicate key columns"),
+    output_requirements=("PyArrow table preserving the first row of each duplicate group",),
+    prerequisites=_TRANSFORMATION_PREREQUISITES,
+    configuration_schema=_DUPLICATE_ROWS_SCHEMA,
+    configuration_defaults={"columns": [], "keep": "first"},
+    requires_fit=False,
+    changes_rows=True,
+    changes_columns=False,
+    changes_values=False,
+    required_approvals=("approved_duplicate_removal",),
     resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
 )
 _MISSING_VALUE_HANDLING = _MissingValueHandling()
@@ -2338,6 +2812,24 @@ _MISSING_VALUE_HANDLING.operation = TransformationOperation(
     required_approvals=("approved_missing_value_strategy",),
     resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
 )
+_TYPE_CONVERSION = _TypeConversion()
+_TYPE_CONVERSION.operation = TransformationOperation(
+    operation_id="da.type_conversion",
+    version="1",
+    category="DA",
+    status="implemented",
+    input_requirements=("bounded PyArrow table", "explicit columns and target type"),
+    output_requirements=("PyArrow table with safely converted selected columns",),
+    prerequisites=_TRANSFORMATION_PREREQUISITES,
+    configuration_schema=_TYPE_CONVERSION_SCHEMA,
+    configuration_defaults={"columns": [], "target_type": "string"},
+    requires_fit=True,
+    changes_rows=False,
+    changes_columns=True,
+    changes_values=True,
+    required_approvals=("approved_type_conversion",),
+    resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
+)
 _NUMERIC_OUTLIER_HANDLING = _NumericOutlierHandling()
 _NUMERIC_OUTLIER_HANDLING.operation = TransformationOperation(
     operation_id="da.numeric_outlier_handling",
@@ -2350,11 +2842,30 @@ _NUMERIC_OUTLIER_HANDLING.operation = TransformationOperation(
     configuration_schema=_NUMERIC_OUTLIER_SCHEMA,
     configuration_defaults={"columns": [], "strategy": "leave"},
     requires_fit=True,
-    changes_rows=False,
+    changes_rows=True,
     changes_columns=True,
     changes_values=True,
     required_approvals=("approved_outlier_handling",),
     resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
+)
+_NUMERIC_OUTLIER_DETECTION = _NumericOutlierDetection()
+_NUMERIC_OUTLIER_DETECTION.operation = TransformationOperation(
+    operation_id="da.numeric_outlier_detection",
+    version="1",
+    category="DA",
+    status="implemented",
+    input_requirements=("bounded PyArrow table", "explicit numeric columns and method"),
+    output_requirements=("unchanged values with aggregate outlier findings in lineage metadata",),
+    prerequisites=_TRANSFORMATION_PREREQUISITES,
+    configuration_schema=_OUTLIER_DETECTION_SCHEMA,
+    configuration_defaults={"columns": [], "method": "iqr"},
+    requires_fit=True,
+    changes_rows=False,
+    changes_columns=False,
+    changes_values=False,
+    required_approvals=("approved_outlier_detection",),
+    resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
+    changes_metadata=True,
 )
 _NUMERIC_SCALING = _NumericScaling()
 _NUMERIC_SCALING.operation = TransformationOperation(
@@ -2431,6 +2942,25 @@ _CATEGORY_MAPPING.operation = TransformationOperation(
     resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
     changes_metadata=True,
 )
+_COLUMN_REMOVAL = _ColumnRemoval()
+_COLUMN_REMOVAL.operation = TransformationOperation(
+    operation_id="da.column_removal",
+    version="1",
+    category="DA",
+    status="implemented",
+    input_requirements=("bounded PyArrow table", "explicit column names"),
+    output_requirements=("PyArrow table with selected columns removed",),
+    prerequisites=_TRANSFORMATION_PREREQUISITES,
+    configuration_schema=_COLUMN_REMOVAL_SCHEMA,
+    configuration_defaults={"columns": []},
+    requires_fit=False,
+    changes_rows=False,
+    changes_columns=True,
+    changes_values=False,
+    required_approvals=("approved_destructive_column_removal",),
+    resource_limits=dict(_TRANSFORMATION_RESOURCE_LIMITS),
+    changes_metadata=True,
+)
 _DERIVED_BUSINESS_METRIC = _DerivedBusinessMetric()
 _DERIVED_BUSINESS_METRIC.operation = TransformationOperation(
     operation_id="ba.derived_business_metric",
@@ -2482,9 +3012,13 @@ DEFAULT_TRANSFORMATION_REGISTRY = TransformationRegistry(
         (_BUSINESS_RULE_FILTER.operation, _BUSINESS_RULE_FILTER),
         (_BUSINESS_RULE_VALIDATION.operation, _BUSINESS_RULE_VALIDATION),
         (_CATEGORY_MAPPING.operation, _CATEGORY_MAPPING),
+        (_COLUMN_REMOVAL.operation, _COLUMN_REMOVAL),
+        (_DUPLICATE_ROWS.operation, _DUPLICATE_ROWS),
         (_DERIVED_BUSINESS_METRIC.operation, _DERIVED_BUSINESS_METRIC),
         (_STRING_NORMALIZATION.operation, _STRING_NORMALIZATION),
         (_MISSING_VALUE_HANDLING.operation, _MISSING_VALUE_HANDLING),
+        (_NUMERIC_OUTLIER_DETECTION.operation, _NUMERIC_OUTLIER_DETECTION),
+        (_TYPE_CONVERSION.operation, _TYPE_CONVERSION),
         (_NUMERIC_OUTLIER_HANDLING.operation, _NUMERIC_OUTLIER_HANDLING),
         (_NUMERIC_SCALING.operation, _NUMERIC_SCALING),
     )
@@ -2511,6 +3045,14 @@ _SAFE_AGGREGATE_SUMMARY_KEYS = frozenset(
         "affected_count",
         "review_count",
         "denominator_count",
+        "outliers_detected",
+        "outlier_count",
+        "lower_bound",
+        "upper_bound",
+        "columns",
+        "removed_columns",
+        "columns_before",
+        "columns_after",
     }
 )
 
@@ -2576,20 +3118,25 @@ class _PreparedPreprocessingStep:
     affected_columns: tuple[str, ...]
 
 
+def validate_preprocessing_input_size(rows: int, columns: int, decoded_bytes: int) -> None:
+    if (
+        rows > _MAX_TRANSFORMATION_ROWS
+        or columns > _MAX_TRANSFORMATION_COLUMNS
+        or decoded_bytes > _MAX_TRANSFORMATION_INPUT_BYTES
+    ):
+        raise PreprocessingOrchestrationError(
+            "This table exceeds the global preprocessing size limit. "
+            "Use a smaller extract or fewer columns."
+        )
+
+
 def _validate_orchestration_table(data: Any) -> pa.Table:
     if not isinstance(data, pa.Table):
         raise PreprocessingOrchestrationError(
             "Preprocessing orchestration requires a PyArrow Table."
         )
     names = data.schema.names
-    if (
-        data.num_rows > _MAX_TRANSFORMATION_ROWS
-        or data.num_columns > _MAX_TRANSFORMATION_COLUMNS
-        or data.nbytes > _MAX_TRANSFORMATION_INPUT_BYTES
-    ):
-        raise PreprocessingOrchestrationError(
-            "Preprocessing table exceeds the global row, column, or byte limit."
-        )
+    validate_preprocessing_input_size(data.num_rows, data.num_columns, data.nbytes)
     if any(not name.strip() for name in names) or len(names) != len(set(names)):
         raise PreprocessingOrchestrationError(
             "Preprocessing input must have unique, non-empty column names."
@@ -2697,6 +3244,14 @@ def _bounded_summary_value(value: Any, budget: list[int], depth: int = 0) -> Any
             ):
                 continue
             budget[0] -= 1
+            if key == "removed_columns" and isinstance(value[key], list):
+                names = [
+                    item for item in value[key][:32]
+                    if isinstance(item, str) and len(item) <= 1024
+                ]
+                if names:
+                    result[key] = names
+                continue
             item = _bounded_summary_value(value[key], budget, depth + 1)
             if item is not None:
                 result[key] = item
@@ -2727,7 +3282,16 @@ def _step_summary_metadata(
     configuration: dict,
 ) -> dict | list | None:
     if not operation.changes_metadata:
-        return None
+        changed = 0
+        if input_table.num_rows == output_table.num_rows:
+            for name in set(input_table.column_names).intersection(output_table.column_names):
+                before = input_table[name].to_pylist()
+                after = output_table[name].to_pylist()
+                changed += sum(left != right for left, right in zip(before, after))
+        return {
+            "rows_removed": max(0, input_table.num_rows - output_table.num_rows),
+            "values_changed": changed,
+        }
     input_lineage = _read_transformation_lineage(input_table)
     output_lineage = _read_transformation_lineage(output_table)
     if (

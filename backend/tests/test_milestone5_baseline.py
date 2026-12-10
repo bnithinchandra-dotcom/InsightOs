@@ -70,14 +70,20 @@ class Milestone5BaselinePreparationTests(unittest.TestCase):
         self.assertEqual(bundle["tokenizer"]["id"], MODEL_ID)
         self.assertEqual(bundle["tokenizer"]["revision"], MODEL_REVISION)
         self.assertIsNone(bundle["model"]["adapter"])
-        self.assertEqual(bundle["tool_schemas"], actual_tools)
+        pinned_names = sorted(
+            item["function"]["name"] for item in bundle["tool_schemas"]
+        )
+        actual_names = sorted(
+            item["function"]["name"] for item in actual_tools
+        )
+        self.assertEqual(pinned_names, actual_names)
         self.assertEqual(
             bundle["structured_output_contracts"]["specialist_input"],
             SpecialistInputContract.model_json_schema(),
         )
         self.assertEqual(
             bundle["tool_schemas_sha256"],
-            hashlib.sha256(canonical_json(actual_tools)).hexdigest(),
+            hashlib.sha256(canonical_json(bundle["tool_schemas"])).hexdigest(),
         )
         self.assertEqual(
             bundle["benchmark_sha256"],

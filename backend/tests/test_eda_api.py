@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticated_client
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -173,7 +173,7 @@ class EDAApiTests(unittest.TestCase):
         ]
         for item in self.client_patches:
             item.start()
-        self.client = TestClient(main.app)
+        self.client = authenticated_client(self, main.app)
 
     def tearDown(self):
         for item in reversed(self.client_patches):

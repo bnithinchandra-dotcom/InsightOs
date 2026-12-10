@@ -6,17 +6,20 @@ import math
 import os
 import re
 import tempfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import unicodedata
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from os import getenv
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from starlette.datastructures import Headers
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from minio import Minio
@@ -42,12 +45,18 @@ from starlette.background import BackgroundTask
 from starlette.middleware.cors import CORSMiddleware
 from urllib3.exceptions import HTTPError
 
-from app.database import SessionLocal
+from app.auth import AuthenticatedUser, Principal, router as auth_router
+from app.authorization import (
+    require_dataset_access as _require_dataset_access,
+    require_project_access as _require_project_access,
+)
+from app.database import SessionLocal, engine
 from app.agent.api import router as chat_router
 from app.agent.checkpointer import (
     close_postgres_checkpoint_saver,
     initialize_postgres_checkpoint_saver,
 )
+from app.agent.dashboard_quota import get_dashboard_generation_quota
 from app.execution import ExecutionBudget
 from app.jev import (
     VerificationAssessment,
@@ -58,12 +67,12 @@ from app.jev import (
 from app.models import (
     Dataset,
     DatasetFile,
+    Conversation,
     Dashboard,
     EDAAnalysis,
     PreprocessingExecution,
     Project,
     SchemaAnalysis,
-    User,
     WorkflowExecution,
     WorkflowTask,
 )
@@ -103,6 +112,7 @@ from app.preprocessing import (
     canonical_sha256,
     orchestrate_preprocessing,
     _validate_orchestration_table,
+    validate_preprocessing_input_size,
 )
 from app.provenance import schema_fingerprint
 from app.provenance import build_provenance, canonical_sha256
@@ -154,6 +164,7 @@ from app.multi_dataset_analytics import (
     Metric,
     MultiDatasetAnalyticsError,
     execute_join_aggregation,
+    execute_single_source_analysis,
     recommend_joins,
 )
 from app.ml_forecasting import (
@@ -205,7 +216,16 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(auth_router)
 app.include_router(chat_router)
+
+
+@app.middleware("http")
+async def disable_private_response_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/v1/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 class MultiDatasetSourceRequest(BaseModel):
@@ -255,9 +275,22 @@ class MultiDatasetRecommendationRequest(BaseModel):
 
 
 class MultiDatasetAnalysisRequest(MultiDatasetRecommendationRequest):
-    joins: list[MultiDatasetJoinRequest] = Field(min_length=1, max_length=3)
+    sources: list[MultiDatasetSourceRequest] = Field(min_length=1, max_length=4)
+    joins: list[MultiDatasetJoinRequest] = Field(min_length=0, max_length=3)
     dimensions: list[MultiDatasetKeyRequest] = Field(default_factory=list, max_length=16)
     metrics: list[MultiDatasetMetricRequest] = Field(min_length=1, max_length=16)
+
+
+class SingleSourceAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    source: MultiDatasetSourceRequest
+    operation: Literal[
+        "overview", "missing", "duplicates", "sum", "average",
+        "minimum", "maximum", "distribution", "date_range", "monthly_count",
+    ]
+    column: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    limit: StrictInt | None = Field(default=None, ge=1, le=100)
 
 
 class ChartSpecificationRequest(BaseModel):
@@ -312,6 +345,8 @@ class DashboardLayoutItem(BaseModel):
 
 
 class MultiDatasetReportRequest(MultiDatasetAnalysisRequest):
+    sources: list[MultiDatasetSourceRequest] = Field(min_length=2, max_length=4)
+    joins: list[MultiDatasetJoinRequest] = Field(min_length=1, max_length=3)
     charts: list[ChartSpecificationRequest] = Field(default_factory=list, max_length=MAX_CHARTS)
 
 
@@ -343,6 +378,11 @@ class DashboardDefinitionRequest(BaseModel):
             raise ValueError(
                 "Chart requests and layout require an analytics request."
             )
+        if (
+            self.analysis_request is not None
+            and len(self.analysis_request.sources) < 2
+        ):
+            raise ValueError("Dashboard analytics requires at least two source files.")
         indexes = [item.chart_index for item in self.layout]
         if (
             len(indexes) != len(set(indexes))
@@ -554,14 +594,14 @@ _CORS_ORIGINS = [
         "CORS_ALLOWED_ORIGINS",
         "http://localhost:5173,http://localhost:4173",
     ).split(",")
-    if origin.strip()
+    if origin.strip() and "*" not in origin
 ]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
-    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-InsightOS-Request", "X-InsightOS-Account"],
+    allow_credentials=True,
 )
 
 
@@ -569,10 +609,6 @@ class DatasetCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str | None = None
 
-
-class LocalProfileCreate(BaseModel):
-    display_name: str = Field(min_length=1, max_length=255)
-    email: str = Field(min_length=3, max_length=255)
 
 
 class ProjectCreate(BaseModel):
@@ -1308,14 +1344,13 @@ def validate_upload_type(filename: str, content_type: str | None) -> None:
 
 
 @app.post("/api/v1/projects/{project_id}/datasets", status_code=201)
-def create_dataset(project_id: int, payload: DatasetCreate):
+def create_dataset(project_id: int, payload: DatasetCreate, *, owner: AuthenticatedUser):
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Dataset name cannot be blank.")
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             project = _require_project_access(session, project_id, owner)
 
             dataset = Dataset(
@@ -1347,106 +1382,21 @@ def create_dataset(project_id: int, payload: DatasetCreate):
 
 
 @app.get("/api/v1/workspace/profile")
-def get_local_workspace_profile():
-    with SessionLocal() as session:
-        try:
-            users = session.query(User).order_by(User.id.asc()).limit(2).all()
-        except SQLAlchemyError as error:
-            logger.error("Local workspace profile lookup failed (%s)", type(error).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Workspace profile could not be retrieved.",
-            ) from None
-
-        if len(users) > 1:
-            return {
-                "configured": True,
-                "profile": None,
-                "message": (
-                    "Multiple user profiles exist; configure authentication "
-                    "before managing workspace ownership."
-                ),
-            }
-        if not users:
-            return {"configured": False, "profile": None}
-        return {
-            "configured": True,
-            "profile": {
-                "id": users[0].id,
-                "display_name": users[0].display_name,
-                "email": users[0].email,
-            },
-        }
-
-
-@app.post("/api/v1/workspace/profile", status_code=201)
-def create_local_workspace_profile(payload: LocalProfileCreate):
-    display_name = payload.display_name.strip()
-    email = payload.email.strip().lower()
-    if (
-        not display_name
-        or any(ord(character) < 32 for character in display_name)
-        or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "invalid_workspace_profile",
-                "message": "Enter a name and a valid email address for the local profile.",
-            },
-        )
-
-    with SessionLocal() as session:
-        try:
-            connection = session.connection()
-            if connection.dialect.name == "postgresql":
-                connection.exec_driver_sql(
-                    "SELECT pg_advisory_xact_lock(731942680154)"
-                )
-            existing = session.query(User.id).limit(1).one_or_none()
-            if existing is not None:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "workspace_profile_already_configured",
-                        "message": (
-                            "A local workspace profile already exists. "
-                            "Authentication is required to add another user."
-                        ),
-                    },
-                )
-
-            profile = User(display_name=display_name, email=email)
-            session.add(profile)
-            session.commit()
-            session.refresh(profile)
-        except HTTPException:
-            session.rollback()
-            raise
-        except SQLAlchemyError as error:
-            session.rollback()
-            logger.error("Local workspace profile creation failed (%s)", type(error).__name__)
-            raise HTTPException(
-                status_code=500,
-                detail="Local workspace profile could not be created.",
-            ) from None
-
-        return {
-            "id": profile.id,
-            "display_name": profile.display_name,
-            "email": profile.email,
-        }
+def get_local_workspace_profile(*, owner: AuthenticatedUser):
+    return {
+        "configured": True,
+        "profile": {"id": owner.id, "email": owner.email, "display_name": owner.display_name},
+    }
 
 
 @app.post("/api/v1/projects", status_code=201)
-def create_project(payload: ProjectCreate):
+def create_project(payload: ProjectCreate, *, owner: AuthenticatedUser):
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Project name cannot be blank.")
 
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             project = Project(
                 user_id=owner.id,
                 name=name,
@@ -1475,6 +1425,7 @@ def upload_dataset_file(
     request: Request,
     file: UploadFile = File(...),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    *, owner: AuthenticatedUser,
 ):
     if getattr(request.state, "unsafe_upload_filename", False):
         raise HTTPException(
@@ -1498,7 +1449,6 @@ def upload_dataset_file(
 
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
         try:
-            owner = _require_workspace_user(session)
             dataset = _require_dataset_access(session, dataset_id, owner)
         except HTTPException:
             raise
@@ -2015,49 +1965,10 @@ def serialize_project(project: Project) -> dict:
     }
 
 
-def _require_workspace_user(session: Session) -> User:
-    """Resolve the single trusted local workspace profile for protected resources."""
-    users = session.query(User).order_by(User.id.asc()).limit(2).all()
-    if not users:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "workspace_profile_required",
-                "message": "Create a local workspace profile before accessing protected workspace data.",
-            },
-        )
-    if len(users) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "authentication_required",
-                "message": "Authentication is required to choose a project owner.",
-            },
-        )
-    return users[0]
-
-
-def _require_project_access(session: Session, project_id: int, owner: User) -> Project:
-    project = session.get(Project, project_id)
-    if project is None or project.user_id != owner.id:
-        raise HTTPException(status_code=404, detail="Project not found.")
-    return project
-
-
-def _require_dataset_access(session: Session, dataset_id: int, owner: User) -> Dataset:
-    dataset = session.get(Dataset, dataset_id)
-    if dataset is None:
-        raise HTTPException(status_code=404, detail="Dataset not found.")
-    project = session.get(Project, dataset.project_id)
-    if project is None or project.user_id != owner.id:
-        raise HTTPException(status_code=404, detail="Dataset not found.")
-    return dataset
-
-
 def _load_multi_dataset_sources(
     session: Session,
     sources: list[MultiDatasetSourceRequest],
-    owner: User,
+    owner: Principal,
     cleanup: ExitStack,
 ) -> list[AnalyticsSource]:
     for source in sources:
@@ -2621,10 +2532,11 @@ def _validate_multi_dataset_request(
     dimensions: list[MultiDatasetKeyRequest] | None = None,
     metrics: list[MultiDatasetMetricRequest] | None = None,
 ) -> None:
-    if not 2 <= len(sources) <= 4:
+    minimum_sources = 1 if joins is not None else 2
+    if not minimum_sources <= len(sources) <= 4:
         raise MultiDatasetAnalyticsError(
             "invalid_source_count",
-            "Select 2 to 4 dataset files.",
+            f"Select {minimum_sources} to 4 dataset files.",
         )
     aliases = [source.alias for source in sources]
     if len(set(aliases)) != len(aliases):
@@ -2693,7 +2605,7 @@ def _bounded_multi_dataset_result(result: dict[str, Any]) -> dict[str, Any]:
 
 def _analytics_result_for_report(
     session: Session,
-    owner: User,
+    owner: Principal,
     request: MultiDatasetAnalysisRequest,
     chart_requests: list[ChartSpecificationRequest],
 ) -> dict[str, Any]:
@@ -2811,7 +2723,7 @@ def _dashboard_definition(
 def _require_dashboard_access(
     session: Session,
     dashboard_id: str,
-    owner: User,
+    owner: Principal,
     *,
     for_update: bool = False,
 ) -> Dashboard:
@@ -2826,7 +2738,7 @@ def _require_dashboard_access(
 
 
 @app.post("/api/v1/analytics/multi-dataset/relationships")
-def recommend_multi_dataset_relationships(request: MultiDatasetRecommendationRequest):
+def recommend_multi_dataset_relationships(request: MultiDatasetRecommendationRequest, *, owner: AuthenticatedUser):
     try:
         _validate_multi_dataset_request(request.sources)
     except MultiDatasetAnalyticsError as error:
@@ -2836,7 +2748,6 @@ def recommend_multi_dataset_relationships(request: MultiDatasetRecommendationReq
         ) from None
     with SessionLocal() as session, ExitStack() as cleanup:
         try:
-            owner = _require_workspace_user(session)
             sources = _load_multi_dataset_sources(
                 session,
                 request.sources,
@@ -2863,7 +2774,7 @@ def recommend_multi_dataset_relationships(request: MultiDatasetRecommendationReq
 
 
 @app.post("/api/v1/analytics/multi-dataset/analyze")
-def analyze_multiple_datasets(request: MultiDatasetAnalysisRequest):
+def analyze_multiple_datasets(request: MultiDatasetAnalysisRequest, *, owner: AuthenticatedUser):
     try:
         _validate_multi_dataset_request(
             request.sources,
@@ -2878,7 +2789,6 @@ def analyze_multiple_datasets(request: MultiDatasetAnalysisRequest):
         ) from None
     with SessionLocal() as session, ExitStack() as cleanup:
         try:
-            owner = _require_workspace_user(session)
             sources = _load_multi_dataset_sources(
                 session,
                 request.sources,
@@ -2929,10 +2839,35 @@ def analyze_multiple_datasets(request: MultiDatasetAnalysisRequest):
             ) from None
 
 
+@app.post("/api/v1/analytics/single-source/analyze")
+def analyze_single_source(request: SingleSourceAnalysisRequest, *, owner: AuthenticatedUser):
+    with SessionLocal() as session, ExitStack() as cleanup:
+        try:
+            sources = _load_multi_dataset_sources(session, [request.source], owner, cleanup)
+            return _bounded_multi_dataset_result(
+                execute_single_source_analysis(
+                    sources[0], request.operation,
+                    column=request.column, limit=request.limit,
+                )
+            )
+        except HTTPException:
+            raise
+        except MultiDatasetAnalyticsError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": error.code, "message": error.message},
+            ) from None
+        except (SQLAlchemyError, MinioException, OSError) as error:
+            logger.error("Single-source analytics failed (%s)", type(error).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="The selected dataset could not be analyzed.",
+            ) from None
+
+
 @app.post("/api/v1/analytics/ml/suitability")
-def assess_ml_suitability(request: MLTaskSuitabilityRequest):
+def assess_ml_suitability(request: MLTaskSuitabilityRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         _require_dataset_access(session, request.dataset_id, owner)
         dataset_file = (
             session.query(DatasetFile)
@@ -3082,7 +3017,7 @@ def assess_ml_suitability(request: MLTaskSuitabilityRequest):
 
 def _supervised_source_metadata(
     session: Session,
-    owner: User,
+    owner: Principal,
     request: SupervisedEvaluationRequest,
 ) -> tuple[DatasetFile, dict, dict, list[dict], list[dict] | None]:
     _require_dataset_access(session, request.dataset_id, owner)
@@ -3428,7 +3363,7 @@ def _supervised_result_digest(result: dict[str, Any]) -> str:
 
 def _supervised_evaluation_for_owner(
     session: Session,
-    owner: User,
+    owner: Principal,
     workflow_id: str,
 ) -> dict[str, Any]:
     workflow = (
@@ -3543,14 +3478,13 @@ def _supervised_evaluation_for_owner(
 
 
 @app.post("/api/v1/analytics/ml/supervised")
-def create_supervised_evaluation(request: SupervisedEvaluationRequest):
+def create_supervised_evaluation(request: SupervisedEvaluationRequest, *, owner: AuthenticatedUser):
     workflow_id: str | None = None
     task_id: str | None = None
     existing_workflow = False
     workflow_owner_user_id: int | None = None
     try:
         with SessionLocal() as session:
-            owner = _require_workspace_user(session)
             workflow_owner_user_id = owner.id
             dataset_file, normalized, table_metadata, _, _ = (
                 _supervised_source_metadata(session, owner, request)
@@ -3665,13 +3599,11 @@ def create_supervised_evaluation(request: SupervisedEvaluationRequest):
         )
     if existing_workflow:
         with SessionLocal() as session:
-            owner = _require_workspace_user(session)
             return _supervised_evaluation_for_owner(session, owner, workflow_id)
 
     def execute_supervised(_task: WorkflowTask) -> dict[str, Any]:
         try:
             with SessionLocal() as source_session:
-                owner = _require_workspace_user(source_session)
                 if owner.id != workflow_owner_user_id:
                     raise SupervisedEvaluationError(
                         "workspace_owner_changed",
@@ -3757,7 +3689,6 @@ def create_supervised_evaluation(request: SupervisedEvaluationRequest):
                 max_steps=1,
             )
         with SessionLocal() as session:
-            owner = _require_workspace_user(session)
             return _supervised_evaluation_for_owner(session, owner, workflow_id)
     except HTTPException:
         raise
@@ -3778,11 +3709,10 @@ def create_supervised_evaluation(request: SupervisedEvaluationRequest):
 
 
 @app.get("/api/v1/analytics/ml/supervised/{workflow_id}")
-def get_supervised_evaluation(workflow_id: str):
+def get_supervised_evaluation(workflow_id: str, *, owner: AuthenticatedUser):
     if not re.fullmatch(r"[a-fA-F0-9]{32}", workflow_id):
         raise HTTPException(status_code=404, detail="Supervised evaluation not found.")
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         return _supervised_evaluation_for_owner(session, owner, workflow_id)
 
 
@@ -3790,9 +3720,9 @@ def get_supervised_evaluation(workflow_id: str):
 def get_latest_supervised_evaluation(
     dataset_id: int = Query(gt=0),
     file_id: int = Query(gt=0),
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         _require_dataset_access(session, dataset_id, owner)
         workflow = (
             session.query(WorkflowExecution)
@@ -3812,7 +3742,7 @@ def get_latest_supervised_evaluation(
 
 
 @app.post("/api/v1/analytics/forecasts/monthly")
-def create_monthly_forecast(request: MonthlyForecastRequest):
+def create_monthly_forecast(request: MonthlyForecastRequest, *, owner: AuthenticatedUser):
     if request.aggregation != "sum":
         raise HTTPException(
             status_code=422,
@@ -3830,7 +3760,6 @@ def create_monthly_forecast(request: MonthlyForecastRequest):
     existing_workflow = False
     try:
         with SessionLocal() as session, ExitStack() as cleanup:
-            owner = _require_workspace_user(session)
             source = _load_multi_dataset_sources(
                 session,
                 [
@@ -3983,7 +3912,7 @@ def create_monthly_forecast(request: MonthlyForecastRequest):
             detail="The monthly forecast task could not be persisted.",
         )
     if existing_workflow:
-        existing = get_monthly_forecast(workflow_id)
+        existing = get_monthly_forecast(workflow_id, owner=owner)
         existing_task = existing["task"]
         return {
             "workflow_id": workflow_id,
@@ -4098,7 +4027,7 @@ def create_monthly_forecast(request: MonthlyForecastRequest):
                         "task_id": task_id,
                     },
                 )
-        persisted = get_monthly_forecast(workflow_id)
+        persisted = get_monthly_forecast(workflow_id, owner=owner)
         return {
             "workflow_id": workflow_id,
             "task_id": persisted["task"]["id"],
@@ -4127,7 +4056,7 @@ def create_monthly_forecast(request: MonthlyForecastRequest):
 
 def _monthly_forecast_for_owner(
     session: Session,
-    owner: User,
+    owner: Principal,
     workflow_id: str,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[a-fA-F0-9]{32}", workflow_id):
@@ -4244,17 +4173,15 @@ def _monthly_forecast_for_owner(
 
 
 @app.get("/api/v1/analytics/forecasts/monthly/{workflow_id}")
-def get_monthly_forecast(workflow_id: str):
+def get_monthly_forecast(workflow_id: str, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         return _monthly_forecast_for_owner(session, owner, workflow_id)
 
 
 @app.post("/api/v1/analytics/reports")
-def generate_analytics_report(request: MultiDatasetReportRequest):
+def generate_analytics_report(request: MultiDatasetReportRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             report = _analytics_result_for_report(
                 session,
                 owner,
@@ -4276,10 +4203,9 @@ def generate_analytics_report(request: MultiDatasetReportRequest):
 
 
 @app.post("/api/v1/analytics/eda-reports")
-def generate_eda_evidence_report(request: EDAReportRequest):
+def generate_eda_evidence_report(request: EDAReportRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             _require_dataset_access(session, request.dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
@@ -4373,9 +4299,8 @@ def generate_eda_evidence_report(request: EDAReportRequest):
 
 
 @app.get("/api/v1/dashboards")
-def list_dashboards():
+def list_dashboards(*, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboards = (
             session.query(Dashboard)
             .filter(Dashboard.owner_user_id == owner.id)
@@ -4385,11 +4310,25 @@ def list_dashboards():
         return [_serialize_dashboard(dashboard) for dashboard in dashboards]
 
 
+@app.get("/api/v1/dashboards/quota")
+def get_dashboard_quota(*, owner: AuthenticatedUser):
+    try:
+        return get_dashboard_generation_quota(owner.id)
+    except SQLAlchemyError as error:
+        logger.error("Dashboard quota lookup failed (%s)", type(error).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "dashboard_quota_unavailable",
+                "message": "Dashboard quota is temporarily unavailable.",
+            },
+        ) from None
+
+
 @app.post("/api/v1/dashboards", status_code=201)
-def create_dashboard(request: DashboardDefinitionRequest):
+def create_dashboard(request: DashboardDefinitionRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             if request.analysis_request is not None:
                 _analytics_result_for_report(
                     session,
@@ -4427,9 +4366,9 @@ def create_dashboard(request: DashboardDefinitionRequest):
 def save_forecast_to_dashboard(
     dashboard_id: str,
     request: DashboardForecastRequest,
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboard = (
             session.query(Dashboard)
             .filter(
@@ -4550,11 +4489,11 @@ def save_forecast_to_dashboard(
 def save_analytics_result_to_dashboard(
     dashboard_id: str,
     request: DashboardAnalyticsResultRequest,
+    *, owner: AuthenticatedUser,
 ):
     from app.agent.api import get_verified_analytics_workflow_result
 
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboard = (
             session.query(Dashboard)
             .filter(
@@ -4643,17 +4582,15 @@ def save_analytics_result_to_dashboard(
 
 
 @app.get("/api/v1/dashboards/{dashboard_id}")
-def get_dashboard(dashboard_id: str):
+def get_dashboard(dashboard_id: str, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboard = _require_dashboard_access(session, dashboard_id, owner)
         return _serialize_dashboard(dashboard)
 
 
 @app.patch("/api/v1/dashboards/{dashboard_id}/presentation")
-def update_dashboard_presentation(dashboard_id: str, request: DashboardPresentationRequest):
+def update_dashboard_presentation(dashboard_id: str, request: DashboardPresentationRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboard = _require_dashboard_access(session, dashboard_id, owner, for_update=True)
         if request.title is not None:
             dashboard.title = request.title
@@ -4671,10 +4608,9 @@ def update_dashboard_presentation(dashboard_id: str, request: DashboardPresentat
 
 
 @app.put("/api/v1/dashboards/{dashboard_id}")
-def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest):
+def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             dashboard = _require_dashboard_access(session, dashboard_id, owner, for_update=True)
             if request.analysis_request is not None:
                 _analytics_result_for_report(
@@ -4721,6 +4657,8 @@ def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest):
             )
             if "presentation" in dashboard.definition:
                 definition["presentation"] = dashboard.definition["presentation"]
+            if "automatic_snapshot" in dashboard.definition:
+                definition["automatic_snapshot"] = dashboard.definition["automatic_snapshot"]
             dashboard.definition = definition
             session.commit()
             session.refresh(dashboard)
@@ -4739,9 +4677,8 @@ def update_dashboard(dashboard_id: str, request: DashboardDefinitionRequest):
 
 
 @app.delete("/api/v1/dashboards/{dashboard_id}")
-def delete_dashboard(dashboard_id: str):
+def delete_dashboard(dashboard_id: str, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
-        owner = _require_workspace_user(session)
         dashboard = _require_dashboard_access(session, dashboard_id, owner)
         session.delete(dashboard)
         session.commit()
@@ -4785,7 +4722,7 @@ def serialize_dataset_file(dataset_file: DatasetFile) -> dict:
 
 
 @app.get("/api/v1/quality-rules")
-def list_quality_rules(category: str | None = None, status: str | None = None):
+def list_quality_rules(category: str | None = None, status: str | None = None, *, owner: AuthenticatedUser):
     try:
         rules = list_quality_rule_catalog(category=category, status=status)
     except ValueError as error:
@@ -4797,7 +4734,7 @@ def list_quality_rules(category: str | None = None, status: str | None = None):
 
 
 @app.get("/api/v1/quality-rules/{rule_id}")
-def get_quality_rule(rule_id: str):
+def get_quality_rule(rule_id: str, *, owner: AuthenticatedUser):
     rule = get_quality_rule_catalog_entry(rule_id)
     if rule is None:
         raise HTTPException(status_code=404, detail="Quality rule not found.")
@@ -4808,10 +4745,9 @@ def get_quality_rule(rule_id: str):
 
 
 @app.get("/api/v1/projects")
-def list_projects():
+def list_projects(*, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             projects = (
                 session.query(Project)
                 .filter(Project.user_id == owner.id)
@@ -4829,10 +4765,9 @@ def list_projects():
 
 
 @app.get("/api/v1/projects/{project_id}")
-def get_project(project_id: int):
+def get_project(project_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             project = _require_project_access(session, project_id, owner)
         except HTTPException:
             raise
@@ -4851,10 +4786,9 @@ def get_project(project_id: int):
 
 
 @app.get("/api/v1/projects/{project_id}/datasets")
-def list_project_datasets(project_id: int):
+def list_project_datasets(project_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             _require_project_access(session, project_id, owner)
 
             datasets = (
@@ -4880,10 +4814,9 @@ def list_project_datasets(project_id: int):
 
 
 @app.get("/api/v1/datasets/{dataset_id}")
-def get_dataset(dataset_id: int):
+def get_dataset(dataset_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             dataset = _require_dataset_access(session, dataset_id, owner)
         except HTTPException:
             raise
@@ -4902,10 +4835,9 @@ def get_dataset(dataset_id: int):
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files")
-def list_dataset_files(dataset_id: int):
+def list_dataset_files(dataset_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             _require_dataset_access(session, dataset_id, owner)
 
             dataset_files = (
@@ -4931,10 +4863,9 @@ def list_dataset_files(dataset_id: int):
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}")
-def get_dataset_file(dataset_id: int, file_id: int):
+def get_dataset_file(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             _require_dataset_access(session, dataset_id, owner)
 
             dataset_file = (
@@ -4965,11 +4896,38 @@ def get_dataset_file(dataset_id: int, file_id: int):
         return serialize_dataset_file(dataset_file)
 
 
+@app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/preview")
+def preview_dataset_table(
+    dataset_id: int,
+    file_id: int,
+    table_index: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_ANALYTICS_ROWS)] = 0,
+    limit: Annotated[int, Query(ge=1, le=25)] = 25,
+    *, owner: AuthenticatedUser,
+):
+    with SessionLocal() as session, ExitStack() as cleanup:
+        source, = _load_multi_dataset_sources(session, [
+            MultiDatasetSourceRequest(alias="selected", dataset_id=dataset_id, file_id=file_id, table_index=table_index),
+        ], owner, cleanup)
+        table = source.table
+        preview = table.select(list(range(min(table.num_columns, 64)))).slice(offset, limit)
+        rows = [
+            [None if not cell.is_valid else str(cell)[:256] for cell in row]
+            for row in zip(*(preview.column(index) for index in range(preview.num_columns)))
+        ]
+        return {
+            "columns": preview.column_names,
+            "rows": rows,
+            "offset": offset,
+            "total_rows": table.num_rows,
+            "total_columns": table.num_columns,
+        }
+
+
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/profile")
-def get_dataset_file_profile(dataset_id: int, file_id: int):
+def get_dataset_file_profile(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            owner = _require_workspace_user(session)
             _require_dataset_access(session, dataset_id, owner)
 
             dataset_file = (
@@ -5044,12 +5002,11 @@ def get_dataset_file_quality_rule_plan(
         "unsupported",
     ]
     | None = None,
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -5449,7 +5406,7 @@ def _mark_normalization_failed(
 
 
 @app.post("/api/v1/datasets/{dataset_id}/files/{file_id}/normalize")
-def normalize_dataset_file(dataset_id: int, file_id: int):
+def normalize_dataset_file(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
     try:
         configuration = get_normalization_configuration()
     except NormalizationError as error:
@@ -5459,6 +5416,7 @@ def normalize_dataset_file(dataset_id: int, file_id: int):
         ) from None
 
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
+        _require_dataset_access(session, dataset_id, owner)
         try:
             dataset_file = (
                 session.query(DatasetFile)
@@ -5777,12 +5735,10 @@ def normalize_dataset_file(dataset_id: int, file_id: int):
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/normalization")
-def get_dataset_file_normalization(dataset_id: int, file_id: int):
+def get_dataset_file_normalization(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -5813,12 +5769,11 @@ def analyze_dataset_file_quality(
     dataset_id: int,
     file_id: int,
     request: QualityAnalysisRequest = Body(default=QualityAnalysisRequest()),
+    *, owner: AuthenticatedUser,
 ):
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -6203,12 +6158,10 @@ def analyze_dataset_file_quality(
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/quality-analysis")
-def get_dataset_file_quality_analysis(dataset_id: int, file_id: int):
+def get_dataset_file_quality_analysis(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -6440,6 +6393,7 @@ def analyze_dataset_file_eda(
     file_id: int,
     request: dict = Body(default_factory=dict),
     recompute: bool = False,
+    *, owner: AuthenticatedUser,
 ):
     recompute = recompute or bool(request.get("recompute", False))
     config_payload = {k: v for k, v in request.items() if k != "recompute"}
@@ -6453,9 +6407,7 @@ def analyze_dataset_file_eda(
 
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -6817,6 +6769,7 @@ def list_dataset_file_eda_analyses(
     offset: int = 0,
     analysis_type: str | None = None,
     table_index: int | None = None,
+    *, owner: AuthenticatedUser,
 ):
     if limit < 1 or limit > 100:
         raise HTTPException(
@@ -6829,9 +6782,7 @@ def list_dataset_file_eda_analyses(
             detail="offset must be greater than or equal to 0.",
         )
     with SessionLocal() as session:
-        dataset = session.get(Dataset, dataset_id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="Dataset not found.")
+        _require_dataset_access(session, dataset_id, owner)
         dataset_file = (
             session.query(DatasetFile)
             .filter(
@@ -6874,11 +6825,10 @@ def get_dataset_file_eda_analysis(
     dataset_id: int,
     file_id: int,
     analysis_id: int,
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
-        dataset = session.get(Dataset, dataset_id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="Dataset not found.")
+        _require_dataset_access(session, dataset_id, owner)
         dataset_file = (
             session.query(DatasetFile)
             .filter(
@@ -7332,6 +7282,7 @@ def _schema_http_status(code: str) -> int:
 def _run_schema_analysis(
     dataset_id: int,
     payload: SchemaAnalysisRequest,
+    *, owner: Principal,
 ) -> dict:
     if payload.business_context is not None and not payload.business_context.strip():
         raise HTTPException(
@@ -7343,9 +7294,7 @@ def _run_schema_analysis(
         )
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             if dataset.active_upload_key is not None:
                 raise HTTPException(
                     status_code=409,
@@ -7974,8 +7923,9 @@ def _run_schema_analysis(
 def analyze_dataset_schema(
     dataset_id: int,
     payload: SchemaAnalysisRequest,
+    *, owner: AuthenticatedUser,
 ):
-    return _run_schema_analysis(dataset_id, payload)
+    return _run_schema_analysis(dataset_id, payload, owner=owner)
 
 
 @app.get("/api/v1/datasets/{dataset_id}/schema-analyses")
@@ -7983,6 +7933,7 @@ def list_dataset_schema_analyses(
     dataset_id: int,
     limit: int = 50,
     offset: int = 0,
+    *, owner: AuthenticatedUser,
 ):
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 100.")
@@ -7992,6 +7943,7 @@ def list_dataset_schema_analyses(
             detail="offset must be greater than or equal to 0.",
         )
     with SessionLocal() as session:
+        _require_dataset_access(session, dataset_id, owner)
         try:
             if session.get(Dataset, dataset_id) is None:
                 raise HTTPException(status_code=404, detail="Dataset not found.")
@@ -8069,8 +8021,9 @@ def _get_schema_analysis(
 
 
 @app.get("/api/v1/datasets/{dataset_id}/schema-analyses/{analysis_id}")
-def get_dataset_schema_analysis(dataset_id: int, analysis_id: int):
+def get_dataset_schema_analysis(dataset_id: int, analysis_id: int, *, owner: AuthenticatedUser):
     with SessionLocal() as session:
+        _require_dataset_access(session, dataset_id, owner)
         try:
             record, stale = _get_schema_analysis(session, dataset_id, analysis_id)
             return _schema_analysis_response(record, stale=stale)
@@ -8187,7 +8140,7 @@ def _preprocessing_plan_sha256(raw_steps: list[dict], raw_approvals: list[dict])
                 "step_id": s["step_id"],
                 "operation_id": s["operation_id"],
                 "configuration": s.get("configuration") or {},
-                "has_fit_context": bool(s.get("fit_context")),
+                "fit_context": s.get("fit_context"),
             }
             for s in raw_steps
         ],
@@ -8220,6 +8173,704 @@ def _preprocessing_execution_key(
 ) -> str:
     raw = f"{source_sha256}:{table_index}:{normalized_table_sha256}:{plan_sha256}:{engine_version}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+_CHAT_CLEANING_OPERATIONS = frozenset({
+    "da.string_normalization",
+    "da.missing_value_handling",
+    "da.type_conversion",
+    "da.numeric_outlier_detection",
+    "da.numeric_outlier_handling",
+    "da.remove_duplicate_rows",
+    "da.column_removal",
+    "ba.category_mapping",
+})
+_SOURCE_FIT_CONTEXT = {"fit_on_source": True}
+
+
+def _cleaning_conversation(session: Session, conversation_id: int, dataset_id: int, owner: Principal) -> Conversation:
+    conversation = (
+        session.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.owner_user_id == owner.id,
+            Conversation.dataset_id == dataset_id,
+        )
+        .one_or_none()
+    )
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found for this dataset.")
+    return conversation
+
+
+def _cleaning_plan_response(record: PreprocessingExecution) -> dict:
+    plan = record.plan
+    return {
+        "id": record.id,
+        "dataset_id": record.dataset_id,
+        "file_id": record.file_id,
+        "table_index": record.table_index,
+        "status": record.status,
+        "plan_fingerprint": record.execution_key,
+        "source_sha256": plan.get("source_sha256"),
+        "normalized_table_sha256": plan.get("normalized_table_sha256"),
+        "expires_at": plan.get("expires_at"),
+        "steps": [
+            {
+                "step_id": step["step_id"],
+                "operation_id": step["operation_id"],
+                "configuration": step.get("configuration") or {},
+            }
+            for step in plan.get("steps", [])
+        ],
+        "preview": plan.get("preview", {}),
+        "execution_id": record.id if record.status == "Completed" else None,
+        "cleaned_file_id": (record.result_summary or {}).get("cleaned_file_id"),
+        "rows_after": record.artifact_rows,
+        "columns_after": record.artifact_columns,
+        "result_summary": record.result_summary if record.status == "Completed" else None,
+    }
+
+
+@app.post("/api/v1/datasets/{dataset_id}/files/{file_id}/cleaning-plans")
+def create_cleaning_plan(
+    dataset_id: int,
+    file_id: int,
+    request: dict = Body(default_factory=dict),
+    *,
+    owner: AuthenticatedUser,
+):
+    if set(request) != {"conversation_id", "table_index", "steps"}:
+        raise HTTPException(status_code=422, detail="A conversation, table, and explicit steps are required.")
+    conversation_id = request["conversation_id"]
+    table_index = request["table_index"]
+    raw_steps = request["steps"]
+    if (
+        type(conversation_id) is not int or conversation_id < 1
+        or type(table_index) is not int or table_index < 0
+        or not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 32
+    ):
+        raise HTTPException(status_code=422, detail="Cleaning plan parameters are invalid.")
+    steps = [_validate_preprocessing_step(item) for item in raw_steps]
+    if len({step.step_id for step in steps}) != len(steps):
+        raise HTTPException(status_code=422, detail="Cleaning step IDs must be unique.")
+    operations = {item.operation_id: item for item in DEFAULT_TRANSFORMATION_REGISTRY.list_operations()}
+    approvals = []
+    with SessionLocal() as session:
+        _require_dataset_access(session, dataset_id, owner)
+        _cleaning_conversation(session, conversation_id, dataset_id, owner)
+        source = session.query(DatasetFile).filter(
+            DatasetFile.id == file_id, DatasetFile.dataset_id == dataset_id
+        ).one_or_none()
+        if (
+            source is None or source.status != "Ready"
+            or source.normalization_status != "Ready"
+            or not isinstance(source.normalization_result, dict)
+            or not isinstance(source.parsing_result, dict)
+            or not isinstance(source.checksum, str)
+        ):
+            raise HTTPException(status_code=409, detail="A ready, normalized source file is required.")
+        try:
+            normalized = validate_normalization_result(
+                source.normalization_result, source.parsing_result,
+                source.filename, source.file_size_bytes, source.checksum,
+                dataset_id, file_id,
+            )
+        except NormalizationError:
+            raise HTTPException(status_code=409, detail="Source normalization metadata is invalid.") from None
+        if table_index >= len(normalized["tables"]):
+            raise HTTPException(status_code=422, detail="The selected table does not exist.")
+        table = normalized["tables"][table_index]
+        names = {field["name"] for field in table["schema"]}
+        for step in steps:
+            if step.fit_context is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Fitted values are derived from the verified source and cannot be supplied.",
+                )
+            if step.operation_id not in _CHAT_CLEANING_OPERATIONS:
+                raise HTTPException(status_code=422, detail="This cleaning operation is unsupported.")
+            operation = operations[step.operation_id]
+            config = step.configuration or {}
+            if step.operation_id == "ba.category_mapping":
+                column = config.get("column")
+                mappings = config.get("mappings")
+                if (
+                    not isinstance(column, str)
+                    or not column
+                    or column not in names
+                    or not isinstance(mappings, list)
+                    or not mappings
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Category mapping needs an exact target column and explicit mappings.",
+                    )
+            else:
+                selected = config.get("columns")
+                if not isinstance(selected, list) or not selected or any(
+                    not isinstance(name, str) or name not in names for name in selected
+                ):
+                    raise HTTPException(status_code=422, detail="Each cleaning step needs verified target columns.")
+            try:
+                DEFAULT_TRANSFORMATION_REGISTRY.resolve_executor(
+                    step.operation_id,
+                    configuration=config,
+                    available_prerequisites=(
+                        "pyarrow_table",
+                        "explicit_column_selection",
+                        "explicit_business_rule_definition",
+                    ),
+                    approved_approvals=operation.required_approvals,
+                )
+            except TransformationRegistryError:
+                raise HTTPException(status_code=422, detail="A cleaning step has invalid parameters.") from None
+            approvals.append({
+                "step_id": step.step_id,
+                "operation_id": step.operation_id,
+                "configuration": config,
+                "approved_approvals": list(operation.required_approvals),
+            })
+
+        try:
+            with ExitStack() as cleanup:
+                loaded = _load_multi_dataset_sources(
+                    session,
+                    [MultiDatasetSourceRequest(
+                        alias="cleaning_source",
+                        dataset_id=dataset_id,
+                        file_id=file_id,
+                        table_index=table_index,
+                    )],
+                    owner,
+                    cleanup,
+                )
+                source_table = loaded[0].table
+                working_table = source_table
+                planned_steps = []
+                for step in steps:
+                    operation = operations[step.operation_id]
+                    configuration = step.configuration or {}
+                    executor = DEFAULT_TRANSFORMATION_REGISTRY.resolve_executor(
+                        step.operation_id,
+                        configuration=configuration,
+                        available_prerequisites=(
+                            "pyarrow_table",
+                            "explicit_column_selection",
+                            "explicit_business_rule_definition",
+                        ),
+                        approved_approvals=operation.required_approvals,
+                    )
+                    fit_context = None
+                    if operation.requires_fit:
+                        fit_context = executor.fit(
+                            working_table,
+                            configuration=configuration,
+                        )
+                    planned_steps.append(PreprocessingStep(
+                        step_id=step.step_id,
+                        operation_id=step.operation_id,
+                        configuration=configuration,
+                        fit_context=fit_context,
+                    ))
+                    working_table = executor.transform(
+                        working_table,
+                        configuration=configuration,
+                        context=fit_context,
+                    )
+
+                plan_preview_result = orchestrate_preprocessing(
+                    source_table,
+                    planned_steps,
+                    approvals=[
+                        _validate_preprocessing_approval(approval)
+                        for approval in approvals
+                    ],
+                    available_prerequisites=(
+                        "explicit_column_selection",
+                        "explicit_business_rule_definition",
+                    ),
+                )
+                if (
+                    plan_preview_result.status != "completed"
+                    or plan_preview_result.final_table is None
+                ):
+                    raise PreprocessingOrchestrationError(
+                        "The requested cleaning preview could not be completed."
+                    )
+        except (TransformationRegistryError, PreprocessingOrchestrationError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "cleaning_preview_invalid",
+                    "message": str(error),
+                },
+            ) from None
+        except MemoryError:
+            raise HTTPException(
+                status_code=413,
+                detail="The selected source is too large to preview safely.",
+            ) from None
+
+        raw_steps = []
+        for requested_step in steps:
+            operation = operations[requested_step.operation_id]
+            raw_steps.append({
+                "step_id": requested_step.step_id,
+                "operation_id": requested_step.operation_id,
+                "configuration": requested_step.configuration or {},
+                **(
+                    {"fit_context": _SOURCE_FIT_CONTEXT}
+                    if operation.requires_fit
+                    else {}
+                ),
+            })
+        plan_sha256 = _preprocessing_plan_sha256(raw_steps, approvals)
+        execution_key = _preprocessing_execution_key(
+            source.checksum, table_index, table["sha256"], plan_sha256,
+        )
+        existing = session.query(PreprocessingExecution).filter(
+            PreprocessingExecution.file_id == file_id,
+            PreprocessingExecution.execution_key == execution_key,
+        ).one_or_none()
+        if existing is not None:
+            if existing.plan.get("conversation_id") != conversation_id:
+                raise HTTPException(status_code=409, detail="An identical plan belongs to another conversation.")
+            return _cleaning_plan_response(existing)
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(minutes=30)).isoformat()
+        preview = {
+            "rows_before": table["row_count"],
+            "columns_before": table["column_count"],
+            "rows_after": plan_preview_result.final_table.num_rows,
+            "columns_after": plan_preview_result.final_table.num_columns,
+            "expected_behavior": [
+                {
+                    "step_id": planned_step.step_id,
+                    "operation_id": step_result.operation_id,
+                    "columns": list(step_result.affected_columns),
+                    "parameters": planned_step.configuration or {},
+                    "changes_derived_output": True,
+                    "rows_before": step_result.rows_before,
+                    "rows_after": step_result.rows_after,
+                    "summary": step_result.summary_metadata,
+                }
+                for planned_step, step_result in zip(
+                    planned_steps,
+                    plan_preview_result.steps,
+                )
+            ],
+            "source_unchanged": True,
+            "validation": ["source fingerprint", "output read-back", "schema and row accounting"],
+        }
+        record = PreprocessingExecution(
+            dataset_id=dataset_id, file_id=file_id, table_index=table_index,
+            execution_key=execution_key, status="Requested",
+            plan={
+                "table_index": table_index, "steps": raw_steps, "approvals": approvals,
+                "conversation_id": conversation_id,
+                "source_sha256": source.checksum,
+                "normalized_table_sha256": table["sha256"],
+                "expires_at": expires_at,
+                "preview": preview,
+            },
+            plan_sha256=plan_sha256,
+        )
+        session.add(record)
+        session.commit()
+        session.refresh(record)
+        return _cleaning_plan_response(record)
+
+
+def _register_cleaned_file(
+    record: PreprocessingExecution,
+    *,
+    owner: Principal,
+) -> int:
+    if (
+        record.status != "Completed"
+        or not record.artifact_storage_key
+        or not record.artifact_sha256
+        or not record.artifact_size_bytes
+    ):
+        raise HTTPException(status_code=409, detail="The cleaned artifact is not ready.")
+    storage = get_storage_client()
+    bucket = getenv("MINIO_PROCESSED_BUCKET", "insightos-processed")
+    artifact_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="insightos-clean-register-", suffix=".parquet", delete=False) as output:
+            artifact_path = Path(output.name)
+            stream = storage.get_object(bucket, record.artifact_storage_key)
+            digest = hashlib.sha256()
+            size = 0
+            try:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > record.artifact_size_bytes:
+                        raise OSError("Cleaned artifact exceeded its recorded size.")
+                    digest.update(chunk)
+                    output.write(chunk)
+            finally:
+                stream.close()
+                release = getattr(stream, "release_conn", None)
+                if release is not None:
+                    release()
+        if size != record.artifact_size_bytes or digest.hexdigest() != record.artifact_sha256:
+            raise HTTPException(status_code=409, detail="Cleaned artifact integrity check failed.")
+        expected_table = pq.read_table(artifact_path)
+        if expected_table.num_rows != record.artifact_rows or expected_table.num_columns != record.artifact_columns:
+            raise HTTPException(status_code=409, detail="Cleaned artifact shape is inconsistent.")
+        filename = f"cleaned-{record.file_id}-{record.id}.parquet"
+        with artifact_path.open("rb") as input_file:
+            uploaded = upload_dataset_file(
+                record.dataset_id,
+                Request({"type": "http", "method": "POST", "path": "/internal/cleaned-artifact", "headers": []}),
+                UploadFile(
+                    file=input_file,
+                    filename=filename,
+                    headers=Headers({"content-type": "application/vnd.apache.parquet"}),
+                ),
+                idempotency_key=f"cleaning:{record.execution_key}",
+                owner=owner,
+            )
+        cleaned_file_id = uploaded["file"]["id"]
+        try:
+            normalized = normalize_dataset_file(record.dataset_id, cleaned_file_id, owner=owner)
+            if normalized["status"] != "Ready":
+                raise HTTPException(status_code=409, detail="Cleaned file normalization did not complete.")
+            with SessionLocal() as session, ExitStack() as cleanup:
+                loaded = _load_multi_dataset_sources(
+                    session,
+                    [MultiDatasetSourceRequest(
+                        alias="cleaned", dataset_id=record.dataset_id,
+                        file_id=cleaned_file_id, table_index=0,
+                    )],
+                    owner, cleanup,
+                )
+                if not expected_table.schema.equals(loaded[0].table.schema, check_metadata=False) or not expected_table.equals(loaded[0].table, check_metadata=False):
+                    raise HTTPException(status_code=409, detail="Cleaned file read-back differs from the executed output.")
+                original = session.get(DatasetFile, record.file_id)
+                if original is None or original.checksum != record.plan.get("source_sha256"):
+                    raise HTTPException(status_code=409, detail="Original source identity changed.")
+                current = session.get(PreprocessingExecution, record.id)
+                summary = dict(current.result_summary or {})
+                summary["cleaned_file_id"] = cleaned_file_id
+                summary["cleaning_provenance"] = {
+                    "owner_user_id": owner.id,
+                    "source_dataset_id": record.dataset_id,
+                    "source_file_id": record.file_id,
+                    "cleaned_file_id": cleaned_file_id,
+                    "source_sha256": original.checksum,
+                    "output_sha256": loaded[0].checksum,
+                    "plan_fingerprint": record.execution_key,
+                    "operations": record.plan.get("steps", []),
+                    "rows_before": record.plan.get("preview", {}).get("rows_before"),
+                    "rows_after": record.artifact_rows,
+                    "rows_removed": max(0, record.plan.get("preview", {}).get("rows_before", 0) - record.artifact_rows),
+                    "values_changed": sum(
+                        (step.get("summary_metadata") or {}).get("values_changed", 0)
+                        for step in summary.get("steps", [])
+                    ),
+                    "invalid_values_encountered": None,
+                    "engine_version": "1",
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                current.result_summary = summary
+                session.commit()
+            return cleaned_file_id
+        except Exception:
+            with SessionLocal() as session:
+                failed_file = session.get(DatasetFile, cleaned_file_id)
+                if failed_file is not None:
+                    failed_file.status = "Failed"
+                    failed_file.error_code = "cleaned_artifact_validation_failed"
+                    failed_file.error_message = "Derived file validation did not complete."
+                    session.commit()
+            raise
+    finally:
+        if artifact_path is not None:
+            try:
+                artifact_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _comparison_numeric_summary(table: pa.Table) -> dict[str, dict[str, float | int | str]]:
+    result = {}
+    for field in table.schema:
+        if not (
+            pa.types.is_integer(field.type)
+            or pa.types.is_floating(field.type)
+            or pa.types.is_decimal(field.type)
+        ):
+            continue
+        values: list[Decimal] = []
+        for value in table[field.name].to_pylist():
+            if isinstance(value, bool) or value is None:
+                continue
+            try:
+                decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+                if decimal_value.is_finite():
+                    values.append(decimal_value)
+            except (InvalidOperation, TypeError, ValueError, OverflowError):
+                continue
+        if not values:
+            result[field.name] = {"status": "unavailable", "valid_count": 0}
+            continue
+        values.sort()
+        count = len(values)
+        mean = sum(values, Decimal("0")) / Decimal(count)
+        middle = count // 2
+        median = values[middle] if count % 2 else (values[middle - 1] + values[middle]) / 2
+        result[field.name] = {
+            "status": "available",
+            "valid_count": count,
+            "min": float(values[0]),
+            "max": float(values[-1]),
+            "mean": float(mean),
+            "median": float(median),
+        }
+    return result
+
+
+@app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/cleaning-executions/{execution_id}/comparison")
+def compare_cleaning_artifact(
+    dataset_id: int,
+    file_id: int,
+    execution_id: int,
+    *,
+    owner: AuthenticatedUser,
+):
+    with SessionLocal() as session, ExitStack() as cleanup:
+        _require_dataset_access(session, dataset_id, owner)
+        record = session.get(PreprocessingExecution, execution_id)
+        if (
+            record is None
+            or record.dataset_id != dataset_id
+            or record.file_id != file_id
+            or record.status != "Completed"
+        ):
+            raise HTTPException(status_code=404, detail="Cleaning execution was not found.")
+        cleaned_file_id = (record.result_summary or {}).get("cleaned_file_id")
+        if type(cleaned_file_id) is not int:
+            raise HTTPException(status_code=409, detail="The cleaned artifact is not available.")
+        if cleaned_file_id == file_id:
+            raise HTTPException(status_code=409, detail="The cleaned artifact must be different from the source file.")
+        source_file = session.query(DatasetFile).filter(
+            DatasetFile.id == file_id,
+            DatasetFile.dataset_id == dataset_id,
+        ).one_or_none()
+        cleaned_file = session.query(DatasetFile).filter(
+            DatasetFile.id == cleaned_file_id,
+            DatasetFile.dataset_id == dataset_id,
+        ).one_or_none()
+        if source_file is None or cleaned_file is None:
+            raise HTTPException(status_code=404, detail="The source or cleaned artifact was not found.")
+        if source_file.status != "Ready" or cleaned_file.status != "Ready":
+            raise HTTPException(status_code=409, detail="The source or cleaned artifact is not ready.")
+        sources = _load_multi_dataset_sources(
+            session,
+            [
+                MultiDatasetSourceRequest(
+                    alias="original",
+                    dataset_id=dataset_id,
+                    file_id=file_id,
+                    table_index=record.table_index,
+                ),
+                MultiDatasetSourceRequest(
+                    alias="cleaned",
+                    dataset_id=dataset_id,
+                    file_id=cleaned_file_id,
+                    table_index=0,
+                ),
+            ],
+            owner,
+            cleanup,
+        )
+        original = sources[0].table
+        cleaned = sources[1].table
+        provenance = (record.result_summary or {}).get("cleaning_provenance")
+        if not isinstance(provenance, dict):
+            raise HTTPException(status_code=409, detail="Cleaning provenance is unavailable.")
+        expected_source_fields = {
+            "source_dataset_id": dataset_id,
+            "source_file_id": file_id,
+            "cleaned_file_id": cleaned_file_id,
+            "owner_user_id": owner.id,
+        }
+        if any(provenance.get(key) != value for key, value in expected_source_fields.items()):
+            raise HTTPException(status_code=409, detail="Cleaning provenance does not match the requested artifacts.")
+        if provenance.get("source_sha256") != sources[0].checksum:
+            raise HTTPException(status_code=409, detail="The source fingerprint is inconsistent with the execution.")
+        if provenance.get("output_sha256") != sources[1].checksum:
+            raise HTTPException(status_code=409, detail="The cleaned fingerprint is inconsistent with the execution.")
+        if provenance.get("plan_fingerprint") != record.execution_key:
+            raise HTTPException(status_code=409, detail="The execution identity is inconsistent with provenance.")
+        normalized_table_sha256 = record.plan.get("normalized_table_sha256")
+        if (
+            not isinstance(normalized_table_sha256, str)
+            or record.plan_sha256 != _preprocessing_plan_sha256(
+                record.plan.get("steps", []),
+                record.plan.get("approvals", []),
+            )
+        ):
+            raise HTTPException(status_code=409, detail="The cleaning execution plan identity is inconsistent.")
+        expected_execution_key = _preprocessing_execution_key(
+            sources[0].checksum,
+            record.table_index,
+            normalized_table_sha256,
+            record.plan_sha256,
+        )
+        if record.execution_key != expected_execution_key:
+            raise HTTPException(status_code=409, detail="The execution key does not match the source and plan.")
+
+    def missing_counts(table: pa.Table) -> dict[str, int]:
+        return {name: int(table[name].null_count) for name in table.column_names}
+
+    def duplicate_count(table: pa.Table) -> int:
+        seen = set()
+        duplicates = 0
+        for row in zip(*(table[name].to_pylist() for name in table.column_names)):
+            key = tuple(
+                value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+                for value in row
+            )
+            if key in seen:
+                duplicates += 1
+            else:
+                seen.add(key)
+        return duplicates
+
+    original_names = set(original.column_names)
+    cleaned_names = set(cleaned.column_names)
+    type_changes = []
+    for name in sorted(original_names.intersection(cleaned_names)):
+        before_type = str(original.schema.field(name).type)
+        after_type = str(cleaned.schema.field(name).type)
+        if before_type != after_type:
+            type_changes.append({"column": name, "before": before_type, "after": after_type})
+
+    original_missing = missing_counts(original)
+    cleaned_missing = missing_counts(cleaned)
+    return {
+        "dataset_id": dataset_id,
+        "source_file_id": file_id,
+        "cleaned_file_id": cleaned_file_id,
+        "execution_id": execution_id,
+        "source_fingerprint": provenance.get("source_sha256") or sources[0].checksum,
+        "cleaned_fingerprint": provenance.get("output_sha256") or sources[1].checksum,
+        "original": {
+            "row_count": original.num_rows,
+            "column_count": original.num_columns,
+            "column_names": list(original.column_names),
+            "missing_by_column": original_missing,
+            "duplicate_row_count": duplicate_count(original),
+            "numeric": _comparison_numeric_summary(original),
+        },
+        "cleaned": {
+            "row_count": cleaned.num_rows,
+            "column_count": cleaned.num_columns,
+            "column_names": list(cleaned.column_names),
+            "missing_by_column": cleaned_missing,
+            "duplicate_row_count": duplicate_count(cleaned),
+            "numeric": _comparison_numeric_summary(cleaned),
+        },
+        "differences": {
+            "rows_removed": max(0, original.num_rows - cleaned.num_rows),
+            "rows_added": max(0, cleaned.num_rows - original.num_rows),
+            "columns_removed": sorted(original_names - cleaned_names),
+            "columns_added": sorted(cleaned_names - original_names),
+            "missing_value_changes": {
+                name: {
+                    "before": original_missing.get(name),
+                    "after": cleaned_missing.get(name),
+                }
+                for name in sorted(set(original_missing).union(cleaned_missing))
+            },
+            "type_changes": type_changes,
+            "duplicate_row_change": duplicate_count(cleaned) - duplicate_count(original),
+        },
+        "operations": record.plan.get("steps", []),
+        "plan_fingerprint": record.execution_key,
+        "provenance": provenance,
+    }
+
+
+@app.post("/api/v1/datasets/{dataset_id}/files/{file_id}/cleaning-plans/{plan_id}/confirm")
+def confirm_cleaning_plan(
+    dataset_id: int,
+    file_id: int,
+    plan_id: int,
+    request: dict = Body(default_factory=dict),
+    *,
+    owner: AuthenticatedUser,
+):
+    if set(request) != {"conversation_id", "plan_fingerprint"}:
+        raise HTTPException(status_code=422, detail="Exact plan confirmation is required.")
+    conversation_id = request["conversation_id"]
+    plan_fingerprint = request["plan_fingerprint"]
+    if type(conversation_id) is not int or not isinstance(plan_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", plan_fingerprint):
+        raise HTTPException(status_code=422, detail="Plan confirmation is invalid.")
+    with SessionLocal() as session:
+        _require_dataset_access(session, dataset_id, owner)
+        _cleaning_conversation(session, conversation_id, dataset_id, owner)
+        record = session.query(PreprocessingExecution).filter(
+            PreprocessingExecution.id == plan_id,
+            PreprocessingExecution.dataset_id == dataset_id,
+            PreprocessingExecution.file_id == file_id,
+        ).one_or_none()
+        if record is None:
+            raise HTTPException(status_code=404, detail="Cleaning plan not found.")
+        plan = record.plan
+        if plan.get("conversation_id") != conversation_id or record.execution_key != plan_fingerprint:
+            raise HTTPException(status_code=409, detail="The confirmation does not match the previewed plan.")
+        if record.status == "Completed":
+            cleaned_file_id = (record.result_summary or {}).get("cleaned_file_id")
+            if cleaned_file_id is not None:
+                return {**_cleaning_plan_response(record), "cleaned_file_id": cleaned_file_id}
+        elif record.status != "Requested":
+            raise HTTPException(status_code=409, detail="This cleaning plan cannot be confirmed in its current state.")
+        expiry = datetime.fromisoformat(plan["expires_at"])
+        if expiry <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="The cleaning plan expired. Preview it again.")
+        source = session.query(DatasetFile).filter(
+            DatasetFile.id == file_id, DatasetFile.dataset_id == dataset_id
+        ).one_or_none()
+        if source is None or source.checksum != plan.get("source_sha256"):
+            raise HTTPException(status_code=409, detail="The selected source changed. Preview a new plan.")
+        try:
+            normalized = validate_normalization_result(
+                source.normalization_result, source.parsing_result,
+                source.filename, source.file_size_bytes, source.checksum,
+                dataset_id, file_id,
+            )
+            selected = normalized["tables"][record.table_index]
+        except (NormalizationError, KeyError, IndexError, TypeError):
+            raise HTTPException(status_code=409, detail="The normalized source changed. Preview a new plan.") from None
+        if selected["sha256"] != plan.get("normalized_table_sha256"):
+            raise HTTPException(status_code=409, detail="The normalized source changed. Preview a new plan.")
+        if _preprocessing_plan_sha256(plan["steps"], plan["approvals"]) != record.plan_sha256 or _preprocessing_execution_key(
+            source.checksum, record.table_index, selected["sha256"], record.plan_sha256
+        ) != record.execution_key:
+            raise HTTPException(status_code=409, detail="The plan changed. Preview it again.")
+        execution_request = {
+            "table_index": record.table_index,
+            "steps": plan["steps"],
+            "approvals": plan["approvals"],
+            "fit_cleaning_steps": True,
+        }
+    execution = preprocess_dataset_file(dataset_id, file_id, execution_request, owner=owner)
+    if execution["status"] != "Completed":
+        raise HTTPException(status_code=409, detail="Cleaning execution did not complete.")
+    with SessionLocal() as session:
+        record = session.get(PreprocessingExecution, plan_id)
+        if record is None or record.execution_key != plan_fingerprint:
+            raise HTTPException(status_code=409, detail="The completed execution does not match this plan.")
+        cleaned_file_id = (record.result_summary or {}).get("cleaned_file_id")
+        if cleaned_file_id is None:
+            cleaned_file_id = _register_cleaned_file(record, owner=owner)
+            session.refresh(record)
+        return {**_cleaning_plan_response(record), "cleaned_file_id": cleaned_file_id}
 
 
 def _preprocessing_execution_response(record: PreprocessingExecution) -> dict:
@@ -8413,7 +9064,7 @@ def _log_internal_preprocessing_lineage_assessment(
 
 
 @app.get("/api/v1/preprocessing/operations")
-def list_preprocessing_operations():
+def list_preprocessing_operations(*, owner: AuthenticatedUser):
     operations = [
         {
             "operation_id": op.operation_id,
@@ -8443,9 +9094,25 @@ def preprocess_dataset_file(
     file_id: int,
     request: dict = Body(default_factory=dict),
     recompute: bool = False,
+    *, owner: AuthenticatedUser,
 ):
     recompute = recompute or bool(request.get("recompute", False))
-    allowed_keys = {"table_index", "steps", "approvals", "recompute"}
+    fit_cleaning_steps = request.get("fit_cleaning_steps", False)
+    if not isinstance(fit_cleaning_steps, bool):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_configuration",
+                "message": "fit_cleaning_steps must be a boolean.",
+            },
+        )
+    allowed_keys = {
+        "table_index",
+        "steps",
+        "approvals",
+        "recompute",
+        "fit_cleaning_steps",
+    }
     if set(request) - allowed_keys:
         raise HTTPException(
             status_code=400,
@@ -8503,14 +9170,38 @@ def preprocess_dataset_file(
 
     steps = [_validate_preprocessing_step(s) for s in raw_steps]
     approvals = [_validate_preprocessing_approval(a) for a in raw_approvals]
+    if fit_cleaning_steps:
+        operations = {
+            operation.operation_id: operation
+            for operation in DEFAULT_TRANSFORMATION_REGISTRY.list_operations()
+        }
+        for step in steps:
+            operation = operations.get(step.operation_id)
+            if (
+                step.operation_id not in _CHAT_CLEANING_OPERATIONS
+                or operation is None
+                or (
+                    operation.requires_fit
+                    and step.fit_context != _SOURCE_FIT_CONTEXT
+                )
+                or (
+                    not operation.requires_fit
+                    and step.fit_context is not None
+                )
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "invalid_fit_context",
+                        "message": "Source fitting is limited to verified cleaning-plan steps.",
+                    },
+                )
     plan_dict = {"table_index": table_index, "steps": raw_steps, "approvals": raw_approvals}
     plan_sha256 = _preprocessing_plan_sha256(raw_steps, raw_approvals)
 
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
         try:
-            dataset = session.get(Dataset, dataset_id)
-            if dataset is None:
-                raise HTTPException(status_code=404, detail="Dataset not found.")
+            dataset = _require_dataset_access(session, dataset_id, owner)
             dataset_file = (
                 session.query(DatasetFile)
                 .filter(
@@ -8812,8 +9503,22 @@ def preprocess_dataset_file(
                     detail={"code": record.error_code, "message": record.error_message},
                 )
 
+            with pq.ParquetFile(temp_in_path) as parquet:
+                metadata = parquet.metadata
+                validate_preprocessing_input_size(metadata.num_rows, metadata.num_columns, 0)
+                uncompressed_size = sum(
+                    metadata.row_group(group).total_byte_size
+                    for group in range(metadata.num_row_groups)
+                )
+                validate_preprocessing_input_size(metadata.num_rows, metadata.num_columns, uncompressed_size)
+                batches = []
+                decoded_size = 0
+                for batch in parquet.iter_batches(batch_size=1024):
+                    decoded_size += batch.nbytes
+                    validate_preprocessing_input_size(metadata.num_rows, metadata.num_columns, decoded_size)
+                    batches.append(batch)
+                table_arrow = pa.Table.from_batches(batches, schema=parquet.schema_arrow)
             try:
-                table_arrow = pq.read_table(str(temp_in_path))
                 _validate_orchestration_table(table_arrow)
             except PreprocessingOrchestrationError as error:
                 record.status = "Failed"
@@ -8827,6 +9532,55 @@ def preprocess_dataset_file(
                 ) from error
 
             try:
+                if fit_cleaning_steps:
+                    operations = {
+                        operation.operation_id: operation
+                        for operation in DEFAULT_TRANSFORMATION_REGISTRY.list_operations()
+                    }
+                    approvals_by_step = {
+                        approval.step_id: approval
+                        for approval in approvals
+                    }
+                    working_table = table_arrow
+                    fitted_steps = []
+                    for step in steps:
+                        operation = operations[step.operation_id]
+                        approval = approvals_by_step.get(step.step_id)
+                        if approval is None:
+                            raise PreprocessingOrchestrationError(
+                                "Every source-fitted cleaning step requires explicit approval."
+                            )
+                        configuration = step.configuration or {}
+                        executor = DEFAULT_TRANSFORMATION_REGISTRY.resolve_executor(
+                            step.operation_id,
+                            configuration=configuration,
+                            available_prerequisites=(
+                                "pyarrow_table",
+                                "explicit_column_selection",
+                                "explicit_business_rule_definition",
+                            ),
+                            approved_approvals=approval.approved_approvals,
+                        )
+                        fit_context = None
+                        if operation.requires_fit:
+                            fit_context = executor.fit(
+                                working_table,
+                                configuration=configuration,
+                            )
+                        fitted_steps.append(PreprocessingStep(
+                            step_id=step.step_id,
+                            operation_id=step.operation_id,
+                            configuration=configuration,
+                            fit_context=fit_context,
+                        ))
+                        working_table = executor.transform(
+                            working_table,
+                            configuration=configuration,
+                            context=fit_context,
+                        )
+                        _validate_orchestration_table(working_table)
+                    steps = fitted_steps
+
                 result = orchestrate_preprocessing(
                     table_arrow,
                     steps,
@@ -8836,7 +9590,7 @@ def preprocess_dataset_file(
                         "explicit_business_rule_definition",
                     ),
                 )
-            except PreprocessingOrchestrationError as error:
+            except (PreprocessingOrchestrationError, TransformationRegistryError) as error:
                 record.status = "Failed"
                 record.error_code = "invalid_plan"
                 record.error_message = str(error)
@@ -8982,6 +9736,19 @@ def preprocess_dataset_file(
                 session.commit()
                 return _preprocessing_execution_response(record)
 
+        except (PreprocessingOrchestrationError, MemoryError) as error:
+            record.status = "Failed"
+            record.error_code = "preprocessing_input_limit"
+            record.error_message = (
+                str(error) if isinstance(error, PreprocessingOrchestrationError)
+                else "There was not enough available memory to preprocess this table. Try a smaller extract."
+            )
+            record.completed_at = datetime.now(timezone.utc)
+            session.commit()
+            raise HTTPException(
+                status_code=413,
+                detail={"code": record.error_code, "message": record.error_message},
+            ) from None
         except (MinioException, HTTPError, OSError) as error:
             logger.error(
                 "Storage failure during preprocessing of file %s (%s)",
@@ -9017,6 +9784,7 @@ def list_dataset_file_preprocess_executions(
     limit: int = 20,
     offset: int = 0,
     status: str | None = None,
+    *, owner: AuthenticatedUser,
 ):
     if limit < 1 or limit > 100:
         raise HTTPException(
@@ -9035,9 +9803,7 @@ def list_dataset_file_preprocess_executions(
         )
 
     with SessionLocal() as session:
-        dataset = session.get(Dataset, dataset_id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="Dataset not found.")
+        _require_dataset_access(session, dataset_id, owner)
         dataset_file = (
             session.query(DatasetFile)
             .filter(
@@ -9079,11 +9845,10 @@ def get_dataset_file_preprocess_execution(
     dataset_id: int,
     file_id: int,
     execution_id: int,
+    *, owner: AuthenticatedUser,
 ):
     with SessionLocal() as session:
-        dataset = session.get(Dataset, dataset_id)
-        if dataset is None:
-            raise HTTPException(status_code=404, detail="Dataset not found.")
+        _require_dataset_access(session, dataset_id, owner)
         dataset_file = (
             session.query(DatasetFile)
             .filter(
@@ -9116,9 +9881,9 @@ def download_preprocessed_artifact(
     file_id: int,
     execution_id: int,
     format: Literal["parquet", "csv"] = "parquet",
+    *, owner: AuthenticatedUser,
 ):
     with _pinned_upload_session() as (session, connection):
-        owner = _require_workspace_user(session)
         _require_dataset_access(session, dataset_id, owner)
         record = (
             session.query(PreprocessingExecution)
@@ -9151,22 +9916,50 @@ def download_preprocessed_artifact(
                 detail="Could not retrieve derived artifact from storage.",
             ) from None
 
-        def stream_content():
-            try:
-                while chunk := stored.read(64 * 1024):
-                    yield chunk
-            finally:
-                stored.close()
-                if hasattr(stored, "release_conn"):
-                    stored.release_conn()
-
         filename = f"preprocessed-table-{record.table_index:04d}-{record.artifact_sha256[:8]}.parquet"
         return StreamingResponse(
-            stream_content(),
+            _stream_stored_object(stored),
             media_type="application/vnd.apache.parquet",
             headers={
                 "Content-Disposition": f'attachment; filename="{filename}"',
                 "Content-Length": str(record.artifact_size_bytes or ""),
+            },
+        )
+
+
+def _stream_stored_object(stored):
+    try:
+        while chunk := stored.read(64 * 1024):
+            yield chunk
+    finally:
+        try:
+            stored.close()
+        finally:
+            if hasattr(stored, "release_conn"):
+                stored.release_conn()
+
+
+@app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/download")
+def download_dataset_file(dataset_id: int, file_id: int, *, owner: AuthenticatedUser):
+    with SessionLocal() as session:
+        _require_dataset_access(session, dataset_id, owner)
+        record = session.query(DatasetFile).filter_by(id=file_id, dataset_id=dataset_id).one_or_none()
+        if record is None:
+            raise HTTPException(404, detail="Dataset file not found.")
+        if record.status != "Ready":
+            raise HTTPException(409, detail="The original file is unavailable.")
+        try:
+            storage = get_storage_client()
+            stored = storage.get_object(getenv("MINIO_RAW_BUCKET", "insightos-raw"), record.storage_key)
+        except (MinioException, HTTPError, OSError):
+            raise HTTPException(502, detail="Could not retrieve the original file.") from None
+        filename = quote(record.filename, safe="")
+        return StreamingResponse(
+            _stream_stored_object(stored),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -9223,8 +10016,9 @@ def _remove_dataset_objects(storage, bucket: str, dataset_id: int) -> list:
 
 
 @app.delete("/api/v1/datasets/{dataset_id}")
-def delete_dataset(dataset_id: int):
+def delete_dataset(dataset_id: int, *, owner: AuthenticatedUser):
     with _pinned_upload_session() as (session, connection), ExitStack() as cleanup:
+        _require_dataset_access(session, dataset_id, owner)
         try:
             dataset = (
                 session.query(Dataset)
@@ -9415,7 +10209,7 @@ def database_health_check():
             content={"status": "unhealthy", "database": "postgresql"},
         )
 
-    return {"status": "healthy", "database": "postgresql"}
+    return {"status": "healthy", "database": engine.dialect.name}
 
 
 @app.get("/health/redis")
@@ -9450,7 +10244,7 @@ def storage_health_check():
 
 
 @app.get("/api/v1/system/info")
-def system_info():
+def system_info(*, owner: AuthenticatedUser):
     database_healthy = check_database()
     redis_healthy = check_redis()
     storage_healthy, _ = check_storage()

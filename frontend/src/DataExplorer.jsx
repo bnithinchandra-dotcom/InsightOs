@@ -103,7 +103,7 @@ export default function DataExplorer({
           aria-label="Close Data Explorer"
           title="Close Data Explorer"
         >
-          ‹
+          <span aria-hidden="true">×</span>
         </button>
       </header>
 

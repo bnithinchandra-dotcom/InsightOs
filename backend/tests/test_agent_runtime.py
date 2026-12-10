@@ -21,7 +21,7 @@ from app.agent.contracts import (
     UsageMetadata,
 )
 from app.agent.model_router import AgentModelRouter
-from app.agent.providers import OpenAICompatibleProvider, OllamaProvider, create_provider
+from app.agent.providers import OllamaProvider, create_provider
 from app.agent.runtime import (
     SYSTEM_INSTRUCTIONS,
     _bounded_history,
@@ -99,10 +99,76 @@ class SequenceProvider:
 
 
 class AgentProviderTests(unittest.TestCase):
+    def test_short_plain_chat_bounds_context_without_discarding_history(self):
+        for previous, prompt, expected_context in (
+            ("", "Explain the difference in one sentence.", 8_192),
+            ("A previous short answer.", "Explain the difference in one sentence.", 8_192),
+            ("x" * 7_000, "Explain the difference in one sentence.", 32_768),
+            ("A previous short answer.", "Compare the approaches.", 49_152),
+        ):
+            with self.subTest(context_limit=expected_context):
+                reply = {"decision": "answer", "response": "The approaches have different trade-offs."}
+                if previous:
+                    reply.update(intent="Compare the approaches", plan=[], tool_calls=[],
+                                 handoff_request=None, clarification_questions=[])
+                provider = SequenceProvider([ModelResponse(
+                    ProviderMessage(role="assistant", content=json.dumps(reply)),
+                    finish_reason="stop",
+                )])
+                outcome = execute_agent_request(
+                    user_message=prompt,
+                    history=[{"role": "assistant", "content": previous}] if previous else [],
+                    context={"orchestration_contract_version": 1},
+                    settings=settings(),
+                    provider=provider,
+                )
+                self.assertEqual(outcome.status, "completed")
+                self.assertEqual(len(provider.requests), 1)
+                request = provider.requests[0]
+                self.assertEqual(request.context_token_limit, expected_context)
+                if previous:
+                    self.assertEqual(request.messages[-2].content, previous)
+                    self.assertIn("intent", request.response_format["properties"])
+                else:
+                    self.assertEqual(set(request.response_format["properties"]),
+                                     {"decision", "response", "clarification_questions"})
+                self.assertEqual(request.tools, ())
+
+    def test_plain_chat_still_rejects_unverified_execution_claims(self):
+        def reply(text):
+            return ModelResponse(ProviderMessage(role="assistant", content=json.dumps({
+                "decision": "answer", "response": text,
+            })), finish_reason="stop")
+
+        provider = SequenceProvider([
+            reply("I ran the analysis and verified 100 rows in your dataset."),
+            reply("I can explain how to check the number of rows."),
+        ])
+        outcome = execute_agent_request(
+            user_message="Explain an example.",
+            history=[],
+            context={"orchestration_contract_version": 1},
+            settings=settings(),
+            provider=provider,
+        )
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(outcome.assistant_text, "I can explain how to check the number of rows.")
+
     def test_invalid_reasoning_configuration_is_rejected(self):
         with patch.dict(
             os.environ,
             {"INSIGHTOS_OLLAMA_THINK": "sometimes"},
+            clear=True,
+        ):
+            with self.assertRaises(ProviderError) as raised:
+                get_agent_settings()
+        self.assertEqual(raised.exception.code, "provider_configuration_invalid")
+
+    def test_removed_openai_compatible_provider_is_rejected(self):
+        with patch.dict(
+            os.environ,
+            {"INSIGHTOS_LLM_PROVIDER": "openai_compatible"},
             clear=True,
         ):
             with self.assertRaises(ProviderError) as raised:
@@ -544,122 +610,6 @@ class AgentProviderTests(unittest.TestCase):
             ],
         )
 
-    def test_openai_compatible_tool_call_is_parsed(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{
-                            "id": "call-1",
-                            "function": {
-                                "name": "list_projects",
-                                "arguments": "{}",
-                            },
-                        }],
-                    },
-                    "finish_reason": "tool_calls",
-                }],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
-            })
-        )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            response = OpenAICompatibleProvider(
-                settings("openai_compatible", api_key="fixture-secret")
-            ).complete(ModelRequest("fixture-model", (), (), 32))
-        self.assertEqual(response.message.tool_calls[0].name, "list_projects")
-        self.assertEqual(response.message.tool_calls[0].arguments, {})
-        self.assertEqual(response.usage, UsageMetadata(5, 3))
-        self.assertEqual(client.request[3]["Authorization"], "Bearer fixture-secret")
-
-    def test_openai_compatible_uses_role_routed_model_for_generation(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({
-                "choices": [{
-                    "message": {"role": "assistant", "content": "Ready."},
-                    "finish_reason": "stop",
-                }],
-            })
-        )
-        configured = settings(
-            "openai_compatible",
-            model="default-model",
-            api_key="fixture-secret",
-        )
-        router = AgentModelRouter(
-            settings=configured,
-            provider=OpenAICompatibleProvider(configured),
-        )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            with patch.dict(
-                os.environ,
-                {"INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE": "role-specific-model"},
-            ):
-                router.complete(
-                    "data_intelligence",
-                    ModelRequest("ignored", (), (), 32),
-                )
-
-        self.assertEqual(client.request[2]["model"], "role-specific-model")
-
-    def test_openai_default_model_fallback_reaches_generation_payload(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({
-                "choices": [{
-                    "message": {"role": "assistant", "content": "Ready."},
-                    "finish_reason": "stop",
-                }],
-            })
-        )
-        configured = settings(
-            "openai_compatible",
-            model="default-model",
-            api_key="fixture-secret",
-        )
-        router = AgentModelRouter(
-            settings=configured,
-            provider=OpenAICompatibleProvider(configured),
-        )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            with patch.dict(
-                os.environ,
-                {"INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE": ""},
-            ):
-                selected = router.complete(
-                    "data_intelligence",
-                    ModelRequest("ignored", (), (), 32),
-                )
-
-        self.assertEqual(selected.model, "default-model")
-        self.assertEqual(client.request[2]["model"], "default-model")
-
-    def test_openai_json_mode_is_forwarded_to_provider(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({
-                "choices": [{
-                    "message": {"role": "assistant", "content": '{"ok":true}'},
-                    "finish_reason": "stop",
-                }],
-            })
-        )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            OpenAICompatibleProvider(
-                settings("openai_compatible", api_key="fixture-secret")
-            ).complete(
-                ModelRequest(
-                    "fixture-model",
-                    (),
-                    (),
-                    32,
-                    response_format="json",
-                )
-            )
-        self.assertEqual(
-            client.request[2]["response_format"],
-            {"type": "json_object"},
-        )
-
     def test_ollama_json_mode_is_forwarded_to_provider(self):
         client = FakeHttpClient(
             FakeHttpResponse({
@@ -691,32 +641,6 @@ class AgentProviderTests(unittest.TestCase):
             return_value=client,
         ) as client_factory:
             OllamaProvider(settings()).complete(
-                ModelRequest(
-                    "fixture-model",
-                    (),
-                    (),
-                    32,
-                    timeout_seconds=7.0,
-                )
-            )
-        self.assertEqual(client_factory.call_args.kwargs["timeout"], 7.0)
-
-    def test_openai_generation_uses_task_timeout(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({
-                "choices": [{
-                    "message": {"role": "assistant", "content": "Ready."},
-                    "finish_reason": "stop",
-                }],
-            })
-        )
-        with patch(
-            "app.agent.providers.httpx2.Client",
-            return_value=client,
-        ) as client_factory:
-            OpenAICompatibleProvider(
-                settings("openai_compatible", api_key="fixture-secret")
-            ).complete(
                 ModelRequest(
                     "fixture-model",
                     (),
@@ -767,49 +691,6 @@ class AgentProviderTests(unittest.TestCase):
         ):
             health = OllamaProvider(settings()).check_health()
         self.assertEqual(health.status, "unavailable")
-
-    def test_openai_health_uses_authenticated_model_list(self):
-        client = FakeHttpClient(
-            FakeHttpResponse({"data": [{"id": "qwen3:8b"}]})
-        )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            health = OpenAICompatibleProvider(
-                settings("openai_compatible", api_key="fixture-secret")
-            ).check_health()
-        self.assertEqual(
-            health,
-            ProviderHealth(
-                status="healthy",
-                model_identity=ModelIdentity(
-                    provider="openai_compatible",
-                    model="qwen3:8b",
-                ),
-                capabilities=OpenAICompatibleProvider.capabilities,
-            ),
-        )
-        self.assertEqual(client.request[:2], ("GET", "http://provider.invalid/models"))
-        self.assertEqual(client.request[3]["Authorization"], "Bearer fixture-secret")
-
-    def test_openai_compatible_adapter_rejects_openai_hosted_endpoints_before_network(self):
-        for base_url in (
-            "https://api.openai.com/v1",
-            "https://chat.openai.com/v1",
-            "https://api.openai.com./v1",
-        ):
-            with self.subTest(base_url=base_url), patch(
-                "app.agent.providers.httpx2.Client"
-            ) as client:
-                provider_settings = replace(
-                    settings("openai_compatible", api_key="fixture-secret"),
-                    base_url=base_url,
-                )
-                with self.assertRaises(ProviderError) as raised:
-                    OpenAICompatibleProvider(provider_settings).check_health()
-                self.assertEqual(
-                    raised.exception.code,
-                    "provider_configuration_invalid",
-                )
-                client.assert_not_called()
 
     def test_provider_rejects_unsupported_requested_capabilities(self):
         provider = OllamaProvider(settings())
@@ -872,9 +753,9 @@ class AgentProviderTests(unittest.TestCase):
         )
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             with self.assertRaises(ProviderError) as raised:
-                OpenAICompatibleProvider(
-                    settings("openai_compatible", api_key="fixture-secret")
-                ).complete(ModelRequest("fixture-model", (), (), 32))
+                OllamaProvider(settings()).complete(
+                    ModelRequest("fixture-model", (), (), 32)
+                )
         self.assertEqual(raised.exception.code, "provider_authentication_failed")
         self.assertNotIn("fixture-secret", raised.exception.message)
         self.assertNotIn("provider response", raised.exception.message)
@@ -979,7 +860,7 @@ class AgentProviderTests(unittest.TestCase):
         fake_main = SimpleNamespace(
             MultiDatasetRecommendationRequest=MultiDatasetRecommendationRequest,
             MultiDatasetAnalysisRequest=MultiDatasetAnalysisRequest,
-            recommend_multi_dataset_relationships=lambda request: {
+            recommend_multi_dataset_relationships=lambda request, *, owner: {
                 "recommendations": [
                     {
                         "left": {"alias": "selected", "column": "id"},
@@ -988,7 +869,7 @@ class AgentProviderTests(unittest.TestCase):
                     }
                 ]
             },
-            analyze_multiple_datasets=lambda request: {
+            analyze_multiple_datasets=lambda request, *, owner: {
                 "input_sources": [
                     {
                         "alias": "selected",
@@ -1014,7 +895,7 @@ class AgentProviderTests(unittest.TestCase):
             outcome = execute_agent_request(
                 user_message="Recommend join keys between my selected datasets.",
                 history=[],
-                context={"dataset_id": 1},
+                context={"dataset_id": 1, "owner_user_id": 1},
                 settings=settings(),
                 provider=provider,
                 workflow_scheduler=scheduler,
@@ -1089,7 +970,7 @@ class AgentProviderTests(unittest.TestCase):
 
         fake_main = SimpleNamespace(
             MultiDatasetReportRequest=MultiDatasetReportRequest,
-            generate_analytics_report=lambda request: {
+            generate_analytics_report=lambda request, *, owner: {
                 "findings": [{"kind": "measured_fact", "supporting_metric": {"value": 1}}],
                 "charts": [{"title": "Rows by id", "data": {"labels": ["1"]}}],
                 "input_sources": [
@@ -1114,7 +995,7 @@ class AgentProviderTests(unittest.TestCase):
             outcome = execute_agent_request(
                 user_message="Create an evidence-backed dashboard report.",
                 history=[],
-                context={"dataset_id": 1},
+                context={"dataset_id": 1, "owner_user_id": 1},
                 settings=settings(),
                 provider=provider,
                 workflow_scheduler=scheduler,
@@ -1124,6 +1005,36 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual([item[0] for item in scheduled], ["generate_evidence_report"])
         self.assertTrue(scheduled[0][2]["idempotent"])
         self.assertEqual([activity.status for activity in outcome.activities], ["succeeded"])
+
+    def test_invalid_report_join_returns_feedback_without_another_generation(self):
+        provider = SequenceProvider([
+            ModelResponse(
+                ProviderMessage(role="assistant", content="", tool_calls=(
+                    ToolCall("report", "generate_evidence_report", {}),
+                )),
+                finish_reason="tool_calls",
+            ),
+        ])
+
+        def failed_join(name, arguments, execute, **kwargs):
+            return "", ToolResult(
+                status="failed",
+                summary="Join steps must add sources in the selected order.",
+                error_code="invalid_join_order",
+            ), "Report", "failed-report"
+
+        outcome = execute_agent_request(
+            user_message="Create an evidence-backed dashboard report.",
+            history=[],
+            context={"dataset_id": 1, "owner_user_id": 1},
+            settings=settings(),
+            provider=provider,
+            workflow_scheduler=failed_join,
+        )
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.error_code, "invalid_join_order")
+        self.assertIn("matching columns", outcome.assistant_text)
+        self.assertEqual(len(provider.requests), 1)
 
     def test_data_response_without_structured_claims_is_not_presented(self):
         provider = SequenceProvider([
@@ -1279,6 +1190,43 @@ class AgentProviderTests(unittest.TestCase):
         self.assertIn("Partial.", outcome.assistant_text)
         self.assertIn("Still unfinished.", outcome.assistant_text)
         self.assertEqual(len(provider.requests), 2)
+
+    def test_legacy_unverified_history_is_fail_closed_at_provider_boundary(self):
+        selected, truncated = _bounded_history(
+            [
+                {"role": "user", "content": "potentially ambiguous legacy prompt"},
+                {"role": "assistant", "content": "potentially ambiguous legacy reply"},
+            ],
+            settings(),
+            history_class="legacy_unverified",
+        )
+        self.assertEqual(selected, ())
+        self.assertTrue(truncated)
+
+    def test_marked_legacy_stream_test_reply_and_prompt_are_excluded_from_history(self):
+        selected, truncated = _bounded_history(
+            [
+                {"role": "user", "content": "ordinary prompt"},
+                {"role": "assistant", "content": "ordinary answer"},
+                {"role": "user", "content": "legacy stream test prompt"},
+                {
+                    "role": "assistant",
+                    "content": "legacy stream test answer",
+                    "metadata": {"stream_test": True},
+                },
+                {"role": "user", "content": "ordinary follow-up"},
+            ],
+            settings(),
+        )
+        contents = [message.content for message in selected]
+        self.assertTrue(
+            "ordinary prompt" in contents or "ordinary answer" in contents,
+            contents,
+        )
+        self.assertIn("ordinary follow-up", contents)
+        self.assertNotIn("legacy stream test prompt", contents)
+        self.assertNotIn("legacy stream test answer", contents)
+        self.assertTrue(truncated)
 
     def test_history_selection_is_bounded_and_reports_truncation(self):
         selected, truncated = _bounded_history(

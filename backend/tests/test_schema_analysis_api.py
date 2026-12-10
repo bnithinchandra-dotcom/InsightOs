@@ -6,7 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticated_client
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, event
@@ -158,7 +158,7 @@ class SchemaAnalysisApiTests(unittest.TestCase):
         ]
         for item in self.patches:
             item.start()
-        self.client = TestClient(main.app)
+        self.client = authenticated_client(self, main.app)
 
     def tearDown(self):
         for item in reversed(self.patches):

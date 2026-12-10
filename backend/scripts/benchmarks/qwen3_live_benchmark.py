@@ -69,6 +69,7 @@ SEVERE_MEMORY_LOAD_PERCENT = 98
 SEVERE_COMMIT_HEADROOM_GB = 1.0
 SEVERE_PAGEFILE_USAGE_PERCENT = 95
 MEMORY_SAFETY_RESERVE_GB = 2.0
+DEFAULT_MIN_FREE_RAM_GB = 4.0
 NUMBER_PATTERN = re.compile(r"(?<![\w])(?:[$€£]\s*)?-?\d[\d,]*(?:\.\d+)?%?(?![\w])")
 MODEL_TARGETS = (
     "qwen3:8b",
@@ -1206,6 +1207,25 @@ def _percentile(values: list[float], percentile: float) -> float | None:
     return ordered[rank - 1]
 
 
+def _memory_admission_error(memory: dict[str, Any] | None, required_gb: float) -> str | None:
+    free_gb = _valid_measurement(memory.get("free_gb")) if memory else None
+    if free_gb is None:
+        return "Available physical memory could not be measured."
+    if _memory_pressure_is_severe(memory):
+        return "Severe system memory pressure was observed."
+    if free_gb < required_gb:
+        return f"Available physical memory {free_gb:.2f} GiB is below {required_gb:.2f} GiB."
+    return None
+
+
+def _valid_measurement(value: Any) -> float | int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
 def _ollama_loaded_models() -> list[dict[str, Any]]:
     response = _local_json("/api/ps")
     models = response.get("models")
@@ -2161,24 +2181,24 @@ def _performance_summary(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for (model, workload), cases in sorted(grouped.items()):
         measurements = [case["measurements"] for case in cases]
         latencies = [
-            item["request_latency_ms"]
+            valid
             for item in measurements
-            if isinstance(item.get("request_latency_ms"), (int, float))
+            if (valid := _valid_measurement(item.get("request_latency_ms"))) is not None
         ]
         queue_waits = [
-            item["queue_wait_duration_ms"]
+            valid
             for item in measurements
-            if isinstance(item.get("queue_wait_duration_ms"), (int, float))
+            if (valid := _valid_measurement(item.get("queue_wait_duration_ms"))) is not None
         ]
         retry_delays = [
-            item["retry_delay_duration_ms"]
+            valid
             for item in measurements
-            if isinstance(item.get("retry_delay_duration_ms"), (int, float))
+            if (valid := _valid_measurement(item.get("retry_delay_duration_ms"))) is not None
         ]
         memory_samples = [
-            item["system_memory_minimum_during_gb"]
+            valid
             for item in measurements
-            if isinstance(item.get("system_memory_minimum_during_gb"), (int, float))
+            if (valid := _valid_measurement(item.get("system_memory_minimum_during_gb"))) is not None
         ]
         summaries.append(
             {
@@ -2197,9 +2217,10 @@ def _performance_summary(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     statistics.mean(retry_delays) if retry_delays else None
                 ),
                 "model_calls": sum(
-                    item.get("model_calls", 0)
+                    valid
                     for item in measurements
-                    if isinstance(item.get("model_calls"), int)
+                    if (valid := _valid_measurement(item.get("model_calls"))) is not None
+                    and isinstance(valid, int)
                 ),
                 "minimum_free_ram_gb": min(memory_samples) if memory_samples else None,
             }
@@ -2474,6 +2495,7 @@ def run_benchmark(
     screening: bool = False,
     model_tag: str = DEFAULT_MODEL_TARGET,
     prompt_variant: PromptVariant = "optimized",
+    min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB,
 ) -> Path:
     if repetitions < 1 or repetitions > 100:
         raise ValueError("Repetitions must be between 1 and 100.")
@@ -2481,6 +2503,8 @@ def run_benchmark(
         raise ValueError(f"Unsupported benchmark model: {model_tag!r}.")
     if prompt_variant not in {"baseline", "optimized"}:
         raise ValueError(f"Unsupported prompt variant: {prompt_variant!r}.")
+    if _valid_measurement(min_free_ram_gb) is None or min_free_ram_gb < DEFAULT_MIN_FREE_RAM_GB:
+        raise ValueError(f"Minimum free RAM must be finite and at least {DEFAULT_MIN_FREE_RAM_GB} GiB.")
     models_requested = (model_tag,)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     output_dir = RESULTS_ROOT / run_id
@@ -2517,6 +2541,7 @@ def run_benchmark(
     environment["system_memory_before_inference"] = _read_memory()
     environment["major_memory_consumers_before_inference"] = _powershell_top_processes()
     environment["benchmark_model"] = model_tag
+    environment["benchmark_min_free_ram_gb"] = min_free_ram_gb
     environment["benchmark_prompt_variant"] = prompt_variant
     environment["benchmark_prompt_version"] = (
         "baseline" if prompt_variant == "baseline" else BI_PROMPT_VERSION
@@ -2558,29 +2583,21 @@ def run_benchmark(
                 break
 
             memory_before = _read_memory()
-            estimate_gb = _required_free_gb(
-                model,
-                already_loaded=_model_is_loaded(model_tag, initial_loaded),
-            )
-            estimated_warning = (
-                f"Available memory {memory_before['free_gb']:.2f} GB is below the "
-                f"advisory {estimate_gb:.2f} GB model-size estimate."
-                if memory_before is not None
-                and memory_before["free_gb"] < estimate_gb
-                else None
-            )
-            if _memory_pressure_is_severe(memory_before):
+            if not _valid_measurement(model.get("size_bytes")):
+                load_failure = "Installed model size could not be measured."
+                errors.append({"model": model_tag, "code": "model_size_unavailable", "message": load_failure})
+                break
+            required_gb = max(min_free_ram_gb, _required_free_gb(model, already_loaded=False))
+            memory_error = _memory_admission_error(memory_before, required_gb)
+            if memory_error:
                 safety_abort = True
-                load_failure = (
-                    "Severe memory pressure was already present immediately before "
-                    f"loading {model_tag}; no Ollama load request was sent."
-                )
+                load_failure = memory_error
                 load_observations.append(
                     {
                         "model": model_tag,
-                        "status": "not_attempted_severe_memory_pressure",
+                        "status": "not_attempted_memory_admission",
                         "memory_before": memory_before,
-                        "memory_estimate_warning": estimated_warning,
+                        "required_free_ram_gb": required_gb,
                     }
                 )
                 break
@@ -2590,8 +2607,7 @@ def run_benchmark(
                 "status": "ready_for_on_demand_inference",
                 "preloaded": False,
                 "memory_before": memory_before,
-                "memory_estimate_gb": round(estimate_gb, 3),
-                "memory_estimate_warning": estimated_warning,
+                "required_free_ram_gb": required_gb,
             })
             environment["model_readiness_checks"] = load_observations
             _write_json(environment_path, environment)
@@ -2640,13 +2656,14 @@ def run_benchmark(
                 for workload in workloads:
                     for repetition in range(1, requested_repetitions + 1):
                         memory_now = _read_memory()
-                        if _memory_pressure_is_severe(memory_now):
+                        memory_error = _memory_admission_error(memory_now, required_gb)
+                        if memory_error:
                             result = _new_case_result(
                                 model_tag,
                                 workload,
                                 repetition,
                                 "aborted_memory_pressure",
-                                "Severe system memory pressure observed before inference.",
+                                memory_error,
                             )
                             result["measurements"]["system_memory_before_gb"] = (
                                 memory_now.get("free_gb") if memory_now else None
@@ -2654,7 +2671,9 @@ def run_benchmark(
                             result["measurements"]["system_memory_load_percent_before"] = (
                                 memory_now.get("memory_load_percent") if memory_now else None
                             )
-                            result["measurements"]["memory_pressure_severe"] = True
+                            result["measurements"]["memory_pressure_severe"] = (
+                                _memory_pressure_is_severe(memory_now)
+                            )
                             results.append(result)
                             safety_abort = True
                             model_stopped = True
@@ -2863,6 +2882,12 @@ def run_benchmark(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Safely benchmark installed Qwen3 models through InsightOS.")
     parser.add_argument(
+        "--min-free-ram-gb",
+        type=float,
+        default=DEFAULT_MIN_FREE_RAM_GB,
+        help="Available physical RAM floor in GiB (minimum 4, also bounded by model size plus 2 GiB).",
+    )
+    parser.add_argument(
         "--screen",
         action="store_true",
         help="Run one on-demand, immediate-unload sample per workload.",
@@ -2900,6 +2925,7 @@ def main(argv: list[str] | None = None) -> int:
         screening=args.screen,
         model_tag=args.model,
         prompt_variant=args.prompt_variant,
+        min_free_ram_gb=args.min_free_ram_gb,
     )
     print(f"Benchmark artifacts: {output_dir}")
     return 0

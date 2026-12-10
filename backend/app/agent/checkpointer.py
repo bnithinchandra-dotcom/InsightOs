@@ -90,6 +90,12 @@ def initialize_postgres_checkpoint_saver(
                 "No PostgreSQL connection string is configured for LangGraph checkpointing.",
             )
             return None
+        if not resolved.startswith(("postgresql://", "postgresql+psycopg://")):
+            _raise_or_log_unavailable(
+                is_required,
+                "PostgreSQL checkpointing is unavailable for a non-PostgreSQL database.",
+            )
+            return None
 
         pool = None
         try:

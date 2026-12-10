@@ -1,0 +1,970 @@
+.session-gate {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+  background: #faf7f2;
+  color: #231b17;
+  color-scheme: light;
+}
+
+/* ---------- Living Left Showcase ---------- */
+
+.session-brand {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: clamp(1rem, 2.4vh, 2rem);
+  padding: clamp(1.5rem, 3vw, 2.75rem) clamp(1.75rem, 3.8vw, 3.5rem);
+  background: linear-gradient(150deg, #1b1512 0%, #141110 56%, #241712 100%);
+  color: #fff8ef;
+}
+
+.session-brand-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.session-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(60px);
+  opacity: 0.56;
+  will-change: transform;
+}
+
+.session-orb-one {
+  width: 24rem;
+  height: 24rem;
+  top: -7rem;
+  left: -6rem;
+  background: radial-gradient(circle, rgba(255, 117, 46, 0.42), rgba(166, 70, 37, 0.08) 70%, transparent);
+  animation: session-orb-float-a 16s ease-in-out infinite alternate;
+}
+
+.session-orb-two {
+  width: 28rem;
+  height: 28rem;
+  right: -9rem;
+  bottom: -9rem;
+  background: radial-gradient(circle, rgba(255, 146, 79, 0.38), rgba(112, 41, 18, 0.14) 68%, transparent);
+  animation: session-orb-float-b 20s ease-in-out infinite alternate;
+}
+
+.session-orb-three {
+  width: 16rem;
+  height: 16rem;
+  top: 42%;
+  left: 48%;
+  background: radial-gradient(circle, rgba(255, 198, 145, 0.18), transparent 72%);
+  animation: session-orb-float-c 14s ease-in-out infinite alternate;
+}
+
+.session-grid-overlay {
+  position: absolute;
+  inset: -40px;
+  background-image:
+    linear-gradient(to right, rgba(255, 200, 160, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 200, 160, 0.05) 1px, transparent 1px);
+  background-size: 40px 40px;
+  mask-image: radial-gradient(ellipse at 55% 48%, rgba(0, 0, 0, 0.88), transparent 78%);
+  animation: session-grid-drift 28s linear infinite;
+}
+
+.session-brand-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.session-wordmark {
+  display: flex;
+  align-items: center;
+  gap: 0.72rem;
+  font-size: 1.08rem;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+
+.session-wordmark-badge {
+  display: grid;
+  place-items: center;
+  width: 2.35rem;
+  aspect-ratio: 1;
+  border: 1px solid rgba(255, 168, 114, 0.42);
+  border-radius: 0.78rem;
+  background: linear-gradient(145deg, #4b2b1d, #2c1a13);
+  color: #ffc294;
+  font-size: 1.15rem;
+  box-shadow: 0 8px 20px rgba(255, 118, 43, 0.22);
+  animation: session-emblem-pulse 4.5s ease-in-out infinite;
+}
+
+.session-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  padding: 0.38rem 0.75rem;
+  border: 1px solid rgba(255, 207, 173, 0.2);
+  border-radius: 999px;
+  background: rgba(255, 248, 239, 0.06);
+  backdrop-filter: blur(8px);
+  color: #f6d9c4;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.session-live-dot {
+  width: 0.46rem;
+  height: 0.46rem;
+  border-radius: 50%;
+  background: #46e0a8;
+  box-shadow: 0 0 0 0 rgba(70, 224, 168, 0.6);
+  animation: session-beacon 2.2s ease-out infinite;
+}
+
+.session-brand-copy {
+  position: relative;
+  z-index: 1;
+  max-width: 34rem;
+  animation: session-story-in 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.session-brand-eyebrow {
+  margin: 0 0 0.65rem;
+  color: #ffbc8f;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.session-brand-copy h2 {
+  margin: 0;
+  font-family: "Space Grotesk Variable", Inter, "Segoe UI", sans-serif;
+  font-size: clamp(2.05rem, 3.3vw, 3.25rem);
+  line-height: 1.04;
+  letter-spacing: -0.055em;
+  text-wrap: balance;
+}
+
+.session-brand-summary {
+  max-width: 38ch;
+  margin: 0.85rem 0 0;
+  color: #e3ccbc;
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+
+.session-carousel-dots {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 1rem;
+}
+
+.session-carousel-dot {
+  height: 0.36rem;
+  width: 0.9rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 220, 194, 0.25);
+  cursor: pointer;
+  transition: width 260ms ease, background-color 260ms ease;
+}
+
+.session-carousel-dot.active {
+  width: 2.2rem;
+  background: linear-gradient(90deg, #ff9955, #ffd0ad);
+}
+
+/* ---------- Framed Analytics Preview Card (Fixed Proportions, Zero Stretch) ---------- */
+
+.session-telemetry-shell {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 34rem;
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.95rem 1rem 1rem;
+  border: 1px solid rgba(249, 198, 161, 0.22);
+  border-radius: 1.15rem;
+  background: linear-gradient(170deg, rgba(44, 29, 23, 0.76), rgba(24, 17, 14, 0.9));
+  backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 226, 204, 0.12),
+    0 20px 44px rgba(0, 0, 0, 0.32);
+}
+
+.session-telemetry-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.session-pipeline-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.2rem;
+  border: 1px solid rgba(255, 198, 158, 0.14);
+  border-radius: 0.6rem;
+  background: rgba(18, 13, 11, 0.55);
+}
+
+.session-pipeline-step {
+  padding: 0.24rem 0.55rem;
+  border-radius: 0.44rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #bba596;
+  transition: background-color 240ms ease, color 240ms ease;
+}
+
+.session-pipeline-step.active {
+  background: rgba(255, 140, 71, 0.22);
+  color: #ffd3b3;
+}
+
+.session-telemetry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid rgba(255, 198, 158, 0.18);
+  border-radius: 0.6rem;
+  background: rgba(20, 14, 12, 0.52);
+  font-size: 0.76rem;
+}
+
+.session-chip-label {
+  color: #cfb4a2;
+}
+
+.session-telemetry-chip strong {
+  color: #ffd0ae;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.78rem;
+  animation: session-story-in 420ms ease both;
+}
+
+.session-chip-pulse {
+  width: 0.44rem;
+  height: 0.44rem;
+  border-radius: 50%;
+  background: #ff9d5c;
+  animation: session-emblem-pulse 1.8s ease-in-out infinite;
+}
+
+.session-art {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: 408 / 152;
+  max-height: 11.5rem;
+  border: 1px solid rgba(249, 198, 161, 0.14);
+  border-radius: 0.82rem;
+  background: linear-gradient(180deg, rgba(28, 19, 16, 0.62), rgba(19, 14, 12, 0.85));
+}
+
+.session-scan-beam {
+  position: absolute;
+  inset: 0 auto 0 -35%;
+  width: 30%;
+  background: linear-gradient(90deg, transparent, rgba(255, 194, 148, 0.12), transparent);
+  transform: skewX(-16deg);
+  pointer-events: none;
+  z-index: 2;
+  animation: session-scan-sweep 5.2s ease-in-out infinite;
+}
+
+.session-chart-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.session-chart-gridline {
+  stroke: rgba(249, 198, 161, 0.1);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.session-chart-area {
+  opacity: 0.85;
+}
+
+.session-svg-bar {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  will-change: transform, opacity;
+  animation:
+    session-bar-rise 720ms cubic-bezier(0.22, 1, 0.36, 1) var(--bar-delay) both,
+    session-bar-breathe 3.6s ease-in-out calc(var(--bar-delay) + 0.72s) infinite;
+}
+
+.session-trend-path {
+  fill: none;
+  stroke: url(#sessionLineGrad);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 480;
+  stroke-dashoffset: 480;
+  filter: drop-shadow(0 0 6px rgba(255, 160, 102, 0.45));
+  animation: session-line-flow 6.4s ease-in-out infinite;
+}
+
+.session-trend-node {
+  fill: #fff3e6;
+  stroke: #ff8c47;
+  stroke-width: 2;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: session-node-pulse 3s ease-in-out infinite;
+}
+
+.session-node-2 { animation-delay: 0.45s; }
+.session-node-3 { animation-delay: 0.9s; }
+.session-node-4 { animation-delay: 1.35s; }
+
+.session-telemetry-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+  animation: session-story-in 420ms ease both;
+}
+
+.session-kpi-tile {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.55rem 0.68rem;
+  border: 1px solid rgba(255, 198, 158, 0.14);
+  border-radius: 0.7rem;
+  background: rgba(18, 13, 11, 0.52);
+}
+
+.session-kpi-tile span {
+  color: #bda89a;
+  font-size: 0.7rem;
+}
+
+.session-kpi-tile strong {
+  color: #fff2e4;
+  font-family: "Space Grotesk Variable", Inter, sans-serif;
+  font-size: 0.95rem;
+  letter-spacing: -0.02em;
+}
+
+/* ---------- Right Auth Panel & Card ---------- */
+
+.session-panel {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  padding: clamp(1.25rem, 3.8vw, 3.25rem);
+  background:
+    radial-gradient(circle at 82% 18%, rgba(255, 148, 86, 0.14), transparent 45%),
+    radial-gradient(circle at 12% 88%, rgba(194, 96, 46, 0.08), transparent 44%),
+    #faf7f2;
+}
+
+.session-panel-glow {
+  position: absolute;
+  width: 22rem;
+  height: 22rem;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 134, 62, 0.14), transparent 68%);
+  filter: blur(42px);
+  z-index: 0;
+  pointer-events: none;
+  animation: session-orb-float-a 18s ease-in-out infinite alternate;
+}
+
+.session-card {
+  position: relative;
+  z-index: 1;
+  width: min(100%, 27.5rem);
+  padding: clamp(1.4rem, 3vw, 2.2rem);
+  border: 1px solid rgba(173, 142, 121, 0.28);
+  border-radius: 1.3rem;
+  background: rgba(255, 253, 250, 0.95);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    0 24px 56px rgba(42, 24, 15, 0.08),
+    0 2px 10px rgba(42, 24, 15, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  animation: session-card-enter 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.session-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 1.4rem auto;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #ff7e38, #ffb480, transparent);
+  opacity: 0.72;
+}
+
+/* ---------- Checking Skeleton ---------- */
+
+.session-checking {
+  display: grid;
+  gap: 1.25rem;
+  padding: 0.4rem 0;
+}
+
+.session-checking-header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.session-spinner {
+  width: 1.1rem;
+  height: 1.1rem;
+  border: 2px solid rgba(154, 69, 34, 0.2);
+  border-top-color: #9a4522;
+  border-radius: 50%;
+  animation: session-spin 0.85s linear infinite;
+}
+
+.session-skeleton {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.session-skeleton span {
+  display: block;
+  border-radius: 0.6rem;
+  background: linear-gradient(90deg, #f2ebe3 25%, #f8f4ef 50%, #f2ebe3 75%);
+  background-size: 220% 100%;
+  animation: session-shimmer 1.5s ease-in-out infinite;
+}
+
+.session-skeleton-line.wide { height: 1.65rem; width: 78%; }
+.session-skeleton-line.medium { height: 0.95rem; width: 58%; margin-bottom: 0.35rem; }
+.session-skeleton-box { height: 2.95rem; width: 100%; }
+.session-skeleton-btn { height: 3.15rem; width: 100%; margin-top: 0.25rem; }
+
+/* ---------- Segmented Mode Switcher ---------- */
+
+.session-mode-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 0.24rem;
+  border: 1px solid #e4d8cc;
+  border-radius: 0.78rem;
+  background: #f2ebe3;
+  margin-bottom: 0.25rem;
+}
+
+.session-mode-slider {
+  position: absolute;
+  top: 0.24rem;
+  bottom: 0.24rem;
+  left: 0.24rem;
+  width: calc(50% - 0.24rem);
+  border-radius: 0.58rem;
+  background: #ffffff;
+  box-shadow: 0 3px 10px rgba(42, 24, 15, 0.08);
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.session-mode-slider.is-right {
+  transform: translateX(100%);
+}
+
+.session-mode-tab {
+  position: relative;
+  z-index: 1;
+  min-height: 2.25rem;
+  border: 0;
+  border-radius: 0.56rem;
+  background: transparent;
+  color: #6f5d52;
+  font-size: 0.86rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: color 180ms ease;
+}
+
+.session-mode-tab.active {
+  color: #231b17;
+}
+
+/* ---------- Form Typography & Fields ---------- */
+
+.session-form {
+  width: 100%;
+  display: grid;
+  gap: 0.92rem;
+}
+
+.session-heading {
+  margin-bottom: 0.15rem;
+  animation: session-field-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.session-heading h1 {
+  margin: 0;
+  font-family: "Space Grotesk Variable", Inter, "Segoe UI", sans-serif;
+  font-size: clamp(1.65rem, 2.3vw, 2.15rem);
+  line-height: 1.08;
+  letter-spacing: -0.05em;
+  text-wrap: balance;
+  color: #1f1713;
+}
+
+.session-heading p,
+.session-switch,
+.session-status,
+.session-password p {
+  color: #65544b;
+  line-height: 1.48;
+}
+
+.session-heading p {
+  margin: 0.45rem 0 0;
+  font-size: 0.91rem;
+}
+
+.session-status {
+  margin: 0;
+  font-weight: 600;
+}
+
+.session-field,
+.session-password {
+  display: grid;
+  gap: 0.38rem;
+  font-size: 0.86rem;
+  font-weight: 650;
+  color: #2f241f;
+}
+
+.session-field-reveal {
+  animation: session-field-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.session-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.session-input-icon {
+  position: absolute;
+  left: 0.82rem;
+  width: 1rem;
+  height: 1rem;
+  color: #8b776b;
+  pointer-events: none;
+  transition: color 180ms ease;
+}
+
+.session-input-wrap:focus-within .session-input-icon {
+  color: #b54d22;
+}
+
+.session-form input {
+  width: 100%;
+  min-height: 2.95rem;
+  padding: 0.65rem 0.88rem 0.65rem 2.45rem;
+  border: 1px solid #d5c8bc;
+  border-radius: 0.72rem;
+  background: #fffefd;
+  color: #231b17;
+  font-size: 0.96rem;
+  font-weight: 450;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.session-form input:hover {
+  border-color: #bfa999;
+}
+
+.session-form input::placeholder {
+  color: #8e8077;
+}
+
+.session-form input:focus {
+  border-color: #b54d22;
+  background: #ffffff;
+  box-shadow: 0 0 0 4px rgba(194, 77, 34, 0.12);
+  outline: none;
+}
+
+.session-gate :is(input, button):focus-visible {
+  outline: 2px solid #a64b26;
+  outline-offset: 3px;
+}
+
+.session-password-control input {
+  padding-right: 4.5rem;
+}
+
+.session-password-toggle,
+.session-switch button {
+  border: 0;
+  background: transparent;
+  color: #8e3b1b;
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.session-password-toggle {
+  position: absolute;
+  top: 0.32rem;
+  right: 0.35rem;
+  bottom: 0.32rem;
+  min-width: 3.5rem;
+  padding: 0 0.6rem;
+  border-radius: 0.48rem;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.session-password-toggle:hover {
+  background: #f5e8dd;
+  color: #6b2910;
+}
+
+/* ---------- Password Strength Meter ---------- */
+
+.session-password-meter-wrap {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.08rem;
+  animation: session-field-in 240ms ease both;
+}
+
+.session-password-track {
+  height: 0.28rem;
+  width: 100%;
+  border-radius: 999px;
+  background: #ebe1d7;
+  overflow: hidden;
+}
+
+.session-password-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #d87a4a, #e89b4b);
+  transition: width 220ms ease, background 220ms ease;
+}
+
+.session-password-fill.is-ready {
+  background: linear-gradient(90deg, #1d9f77, #34c798);
+}
+
+.session-password-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.session-password p {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 450;
+}
+
+.session-password-count {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #826e63;
+}
+
+.session-password-count.is-ready {
+  color: #138c69;
+}
+
+/* ---------- Error Alert ---------- */
+
+.session-error {
+  display: flex;
+  align-items: center;
+  gap: 0.58rem;
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid rgba(182, 57, 41, 0.22);
+  border-radius: 0.7rem;
+  background: #fdf0ed;
+  color: #7c2519;
+  font-size: 0.85rem;
+  font-weight: 500;
+  animation: session-error-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.session-error-dot {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 50%;
+  background: #c84432;
+  color: #fff;
+  font-size: 0.74rem;
+  font-weight: 800;
+}
+
+/* ---------- Interactive Submit Button ---------- */
+
+.session-submit {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 3.1rem;
+  padding: 0.7rem 1.1rem;
+  border: 1px solid transparent;
+  border-radius: 0.76rem;
+  background: linear-gradient(135deg, #2b1c16 0%, #4a291b 100%);
+  color: #fff9f1;
+  cursor: pointer;
+  font-size: 0.94rem;
+  font-weight: 700;
+  box-shadow: 0 10px 22px rgba(43, 28, 22, 0.18);
+  transition: transform 180ms ease, box-shadow 180ms ease, background 180ms ease;
+}
+
+.session-submit::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 -60%;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 225, 200, 0.16), transparent);
+  transform: skewX(-20deg);
+  transition: left 520ms ease;
+  pointer-events: none;
+}
+
+.session-submit:hover:not(:disabled) {
+  background: linear-gradient(135deg, #3c241a 0%, #7d3a1f 100%);
+  transform: translateY(-1px);
+  box-shadow: 0 14px 26px rgba(87, 49, 32, 0.24);
+}
+
+.session-submit:hover:not(:disabled)::after {
+  left: 130%;
+}
+
+.session-submit:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.session-submit-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.58rem;
+}
+
+.session-submit-spinner {
+  width: 0.96rem;
+  height: 0.96rem;
+  border: 2px solid rgba(255, 249, 241, 0.3);
+  border-top-color: #fff9f1;
+  border-radius: 50%;
+  animation: session-spin 0.75s linear infinite;
+}
+
+.session-submit-arrow {
+  font-size: 1.15rem;
+  transition: transform 200ms ease;
+}
+
+.session-submit:hover:not(:disabled) .session-submit-arrow {
+  transform: translateX(4px);
+}
+
+.session-form button:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+.session-switch {
+  margin: 0.15rem 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+}
+
+.session-switch button {
+  padding: 0.15rem 0.2rem;
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.session-switch button:hover {
+  color: #5b220d;
+}
+
+/* ---------- Keyframes ---------- */
+
+@keyframes session-orb-float-a {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(28px, 22px, 0) scale(1.08); }
+}
+
+@keyframes session-orb-float-b {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-34px, -24px, 0) scale(1.1); }
+}
+
+@keyframes session-orb-float-c {
+  0% { transform: translate3d(-12px, 8px, 0) scale(0.95); }
+  100% { transform: translate3d(18px, -16px, 0) scale(1.08); }
+}
+
+@keyframes session-grid-drift {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(40px, 40px, 0); }
+}
+
+@keyframes session-emblem-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 8px 20px rgba(255, 118, 43, 0.22); }
+  50% { transform: scale(1.04); box-shadow: 0 10px 26px rgba(255, 134, 62, 0.36); }
+}
+
+@keyframes session-beacon {
+  0% { box-shadow: 0 0 0 0 rgba(70, 224, 168, 0.65); }
+  75% { box-shadow: 0 0 0 8px rgba(70, 224, 168, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(70, 224, 168, 0); }
+}
+
+@keyframes session-story-in {
+  0% { opacity: 0; transform: translateY(8px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes session-scan-sweep {
+  0% { left: -40%; opacity: 0; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { left: 120%; opacity: 0; }
+}
+
+@keyframes session-line-flow {
+  0% { stroke-dashoffset: 480; opacity: 0.45; }
+  38% { stroke-dashoffset: 0; opacity: 1; }
+  82% { stroke-dashoffset: 0; opacity: 0.95; }
+  100% { stroke-dashoffset: -480; opacity: 0.35; }
+}
+
+@keyframes session-node-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.85; }
+  50% { transform: scale(1.32); opacity: 1; }
+}
+
+@keyframes session-bar-rise {
+  0% { transform: scaleY(0.15); opacity: 0; }
+  100% { transform: scaleY(1); opacity: 1; }
+}
+
+@keyframes session-bar-breathe {
+  0%, 100% { transform: scaleY(0.92); filter: brightness(0.96); }
+  50% { transform: scaleY(1.05); filter: brightness(1.08); }
+}
+
+@keyframes session-card-enter {
+  0% { opacity: 0; transform: translateY(14px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes session-field-in {
+  0% { opacity: 0; transform: translateY(8px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes session-error-pop {
+  0% { opacity: 0; transform: translateX(-6px); }
+  45% { transform: translateX(4px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes session-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes session-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* ---------- Responsive & Accessibility ---------- */
+
+@media (max-width: 900px) {
+  .session-gate {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .session-brand {
+    display: block;
+    padding: 1.1rem max(1.25rem, calc((100% - 27.5rem) / 2));
+  }
+
+  .session-brand-copy,
+  .session-telemetry-shell {
+    display: none;
+  }
+
+  .session-panel {
+    padding: 1.75rem 1.15rem 2.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-orb,
+  .session-grid-overlay,
+  .session-wordmark-badge,
+  .session-live-dot,
+  .session-brand-copy,
+  .session-telemetry-chip strong,
+  .session-chip-pulse,
+  .session-scan-beam,
+  .session-trend-path,
+  .session-trend-node,
+  .session-svg-bar,
+  .session-telemetry-kpis,
+  .session-panel-glow,
+  .session-card,
+  .session-heading,
+  .session-field-reveal,
+  .session-password-meter-wrap,
+  .session-error,
+  .session-skeleton span {
+    animation: none !important;
+  }
+
+  .session-trend-path {
+    stroke-dashoffset: 0;
+  }
+
+  .session-submit,
+  .session-mode-slider,
+  .session-password-fill {
+    transition: none !important;
+  }
+}

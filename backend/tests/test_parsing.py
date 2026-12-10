@@ -85,6 +85,12 @@ def make_parquet() -> bytes:
 
 
 class ParsingTests(unittest.TestCase):
+    def test_delimited_trailing_blank_lines_are_not_records(self):
+        result = parse("records.csv", b"name,value\r\nAda,1\r\n\r\n\r\n")
+        self.assertEqual(result.row_count, 1)
+        with self.assertRaisesRegex(ParsingError, "Record 3 has 0 fields"):
+            parse("records.csv", b"name,value\nAda,1\n\nLin,2\n")
+
     def test_csv_and_tsv_preserve_headers_and_text_types(self):
         csv_result = parse(
             "records.csv",
