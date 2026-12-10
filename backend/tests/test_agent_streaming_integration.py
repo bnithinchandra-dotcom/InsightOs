@@ -198,11 +198,17 @@ class OllamaConcreteStreamTests(unittest.IsolatedAsyncioTestCase):
         closed = []
 
         class Body(httpx2.AsyncByteStream):
+            def __init__(self):
+                self._close_started = False
+
             async def __aiter__(self):
                 async for piece in source:
                     yield piece
 
             async def aclose(self):
+                if self._close_started:
+                    return
+                self._close_started = True
                 if close_hook is not None:
                     await close_hook()
                 closed.append("body")
