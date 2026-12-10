@@ -158,7 +158,7 @@ class CORSTransportTests(unittest.TestCase):
             "/api/v1/chat/provider-status",
             headers={"Origin": "http://localhost:5173"},
         )
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 401)
         self.assertIn(
             "access-control-allow-origin",
             {k.lower() for k in response.headers},
@@ -331,25 +331,6 @@ class ModelEligibilityTests(unittest.TestCase):
                 f"{model_id} must remain candidate — do not promote in this milestone",
             )
 
-    def test_openai_provider_bypasses_registry_gate(self):
-        """Registry gate is Ollama-only; OpenAI-compatible provider skips it."""
-        provider = _mock_provider()
-        openai_settings = AgentSettings(
-            provider="openai_compatible",
-            base_url="http://llm.internal/v1",
-            model="custom-openai-model",
-            api_key="test-key",
-            timeout_seconds=30,
-            max_output_tokens=512,
-            max_model_turns=3,
-            max_tool_calls=4,
-            max_history_messages=10,
-        )
-        router = AgentModelRouter(settings=openai_settings, provider=provider)
-        # Should not raise even though custom-openai-model is not in the registry
-        result = router.model_for("orchestrator")
-        self.assertEqual(result, "custom-openai-model")
-
 
 # ---------------------------------------------------------------------------
 # Workstream C — Lock behavior and inference serialization
@@ -409,7 +390,7 @@ class InferenceLockTests(unittest.TestCase):
         self.assertTrue(acquired, "Lock should not have been acquired for a rejected model")
         lock.release()
 
-    def test_timeout_waiting_for_lock_raises_provider_timeout(self):
+    def test_timeout_waiting_for_lock_raises_provider_queue_timeout(self):
         """When the lock is held, a new request times out correctly."""
         lock = threading.BoundedSemaphore(1)
         lock.acquire()  # Hold the lock
@@ -420,7 +401,7 @@ class InferenceLockTests(unittest.TestCase):
         with patch.object(AgentModelRouter, "_generation_lock", lock):
             with self.assertRaises(ProviderError) as raised:
                 router.complete("orchestrator", _request())
-        self.assertEqual(raised.exception.code, "provider_timeout")
+        self.assertEqual(raised.exception.code, "provider_queue_timeout")
         self.assertTrue(raised.exception.retryable)
         lock.release()
 
@@ -559,30 +540,6 @@ class KeepAliveTests(unittest.TestCase):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
         self.assertEqual(client.request[2]["keep_alive"], 0)
-
-    def test_keep_alive_not_propagated_for_openai_provider(self):
-        """keep_alive is an Ollama-specific field; OpenAI payload must not include it."""
-        from app.agent.providers import OpenAICompatibleProvider
-        openai_settings = AgentSettings(
-            provider="openai_compatible",
-            base_url="http://llm.internal/v1",
-            model="gpt-test",
-            api_key="key",
-            timeout_seconds=30,
-            max_output_tokens=64,
-            max_model_turns=3,
-            max_tool_calls=4,
-            max_history_messages=10,
-        )
-        import json
-        resp = FakeHttpResponse({
-            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-        })
-        client = FakeHttpClient(resp)
-        provider = OpenAICompatibleProvider(openai_settings)
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
-            provider.complete(ModelRequest("gpt-test", (), (), 32))
-        self.assertNotIn("keep_alive", client.request[2])
 
     def test_invalid_keep_alive_config_raises_provider_error(self):
         """Negative INSIGHTOS_OLLAMA_KEEP_ALIVE must raise ProviderError."""

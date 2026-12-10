@@ -2,10 +2,14 @@ import copy
 import json
 import math
 import unittest
+from decimal import Decimal
 from dataclasses import replace
+from datetime import date
 from unittest.mock import patch
 
 import pyarrow as pa
+
+from app.main import _comparison_numeric_summary
 
 from app.preprocessing import (
     DEFAULT_TRANSFORMATION_REGISTRY,
@@ -65,10 +69,14 @@ class TransformationRegistryTests(unittest.TestCase):
                 "ba.business_rule_validation",
                 "ba.category_mapping",
                 "ba.derived_business_metric",
+                "da.column_removal",
                 "da.missing_value_handling",
+                "da.numeric_outlier_detection",
                 "da.numeric_outlier_handling",
                 "da.numeric_scaling",
+                "da.remove_duplicate_rows",
                 "da.string_normalization",
+                "da.type_conversion",
             ],
         )
         self.assertEqual({item.status for item in operations}, {"implemented"})
@@ -143,6 +151,53 @@ class DATransformationTests(unittest.TestCase):
             configuration=configuration,
             available_prerequisites=operation.prerequisites,
             approved_approvals=operation.required_approvals,
+        )
+
+    def test_type_conversion_is_null_preserving_and_rejects_invalid_or_lossy_values(self):
+        config = {"columns": ["amount"], "target_type": "integer"}
+        table = pa.table(
+            {"amount": pa.array(["1", "2", None], type=pa.string())}
+        )
+        executor = self.executor("da.type_conversion", config)
+        fitted = executor.fit(table, configuration=config)
+        converted = executor.transform(table, configuration=config, context=fitted)
+        self.assertEqual(converted.schema.field("amount").type, pa.int64())
+        self.assertEqual(converted.column("amount").to_pylist(), [1, 2, None])
+        self.assertEqual(table.column("amount").to_pylist(), ["1", "2", None])
+
+        invalid = pa.table({"amount": ["1", "not-a-number", None]})
+        with self.assertRaisesRegex(
+            TransformationRegistryError,
+            "1 value that cannot be safely converted",
+        ):
+            executor.fit(invalid, configuration=config)
+
+        lossy_config = {"columns": ["amount"], "target_type": "floating"}
+        lossy = self.executor("da.type_conversion", lossy_config)
+        with self.assertRaisesRegex(
+            TransformationRegistryError,
+            "1 value that cannot be safely converted",
+        ):
+            lossy.fit(
+                pa.table({"amount": pa.array([2**53 + 1], type=pa.int64())}),
+                configuration=lossy_config,
+            )
+
+    def test_text_date_conversion_requires_an_explicit_unambiguous_format(self):
+        table = pa.table({"event_date": ["03/04/2025", None]})
+        config = {"columns": ["event_date"], "target_type": "date"}
+        executor = self.executor("da.type_conversion", config)
+        with self.assertRaisesRegex(TransformationRegistryError, "explicit format"):
+            executor.fit(table, configuration=config)
+
+        config["date_format"] = "%d/%m/%Y"
+        executor = self.executor("da.type_conversion", config)
+        fitted = executor.fit(table, configuration=config)
+        converted = executor.transform(table, configuration=config, context=fitted)
+        self.assertEqual(converted.schema.field("event_date").type, pa.date32())
+        self.assertEqual(
+            converted.column("event_date").to_pylist(),
+            [date(2025, 4, 3), None],
         )
 
     def test_string_normalization_is_explicit_deterministic_and_non_mutating(self):
@@ -335,12 +390,14 @@ class DATransformationTests(unittest.TestCase):
             {
                 "amount": pa.array([1.0, 4.0, 9.0, None]),
                 "category": ["z", "a", "z", None],
+                "active": pa.array([True, True, False, None], type=pa.bool_()),
             }
         )
         evaluation = pa.table(
             {
                 "amount": pa.array([None], type=pa.float64()),
                 "category": pa.array([None], type=pa.string()),
+                "active": pa.array([None], type=pa.bool_()),
             }
         )
         median_config = {"columns": ["amount"], "strategy": "median"}
@@ -367,6 +424,19 @@ class DATransformationTests(unittest.TestCase):
                 context=mode_state,
             ).column("category").to_pylist(),
             ["z"],
+        )
+
+        bool_config = {"columns": ["active"], "strategy": "most_frequent"}
+        bool_mode = self.executor("da.missing_value_handling", bool_config)
+        bool_state = bool_mode.fit(training, configuration=bool_config)
+        self.assertEqual(bool_state["parameters"]["active"], True)
+        self.assertEqual(
+            bool_mode.transform(
+                evaluation,
+                configuration=bool_config,
+                context=bool_state,
+            ).column("active").to_pylist(),
+            [True],
         )
 
     def test_imputation_rejects_unfitted_empty_all_null_and_unsupported_inputs(self):
@@ -461,6 +531,60 @@ class DATransformationTests(unittest.TestCase):
         clipped = executor.transform(table, configuration=config, context=state)
         self.assertEqual(clipped.column("amount").to_pylist(), [1.0, 10.0, None])
         self.assertEqual(table.column("amount").to_pylist(), [1.0, 100.0, None])
+
+    def test_iqr_and_z_score_detection_report_counts_without_changing_values(self):
+        table = pa.table(
+            {"amount": pa.array([1.0, 1.0, 1.0, 1.0, 100.0, None])}
+        )
+        for config, expected_count in (
+            ({"columns": ["amount"], "method": "iqr"}, 1),
+            (
+                {
+                    "columns": ["amount"],
+                    "method": "z_score",
+                    "z_score_threshold": 1.5,
+                },
+                1,
+            ),
+        ):
+            with self.subTest(method=config["method"]):
+                executor = self.executor("da.numeric_outlier_detection", config)
+                fitted = executor.fit(table, configuration=config)
+                detected = executor.transform(
+                    table,
+                    configuration=config,
+                    context=fitted,
+                )
+                self.assertEqual(
+                    detected.column("amount").to_pylist(),
+                    table.column("amount").to_pylist(),
+                )
+                lineage = json.loads(
+                    detected.schema.metadata[b"insightos.transformation_lineage"]
+                )
+                self.assertEqual(
+                    lineage[-1]["summary"]["outliers_detected"],
+                    expected_count,
+                )
+
+    def test_iqr_removal_requires_explicit_strategy_and_preserves_nulls(self):
+        table = pa.table(
+            {"amount": pa.array([1.0, 1.0, 1.0, 1.0, 100.0, None])}
+        )
+        config = {
+            "columns": ["amount"],
+            "strategy": "iqr_remove",
+            "iqr_multiplier": 1.5,
+        }
+        executor = self.executor("da.numeric_outlier_handling", config)
+        fitted = executor.fit(table, configuration=config)
+        cleaned = executor.transform(table, configuration=config, context=fitted)
+        self.assertEqual(cleaned.num_rows, 5)
+        self.assertEqual(
+            cleaned.column("amount").to_pylist(),
+            [1.0, 1.0, 1.0, 1.0, None],
+        )
+        self.assertEqual(table.num_rows, 6)
 
     def test_iqr_bounds_are_fit_on_training_and_reused_on_evaluation(self):
         training = pa.table(
@@ -1533,6 +1657,47 @@ class TransformationRegistryContractTests(unittest.TestCase):
             "Unknown transformation",
         ):
             registry.resolve_executor("da.missing")
+
+
+class ComparisonNumericSummaryTests(unittest.TestCase):
+    def test_decimal_only_mixed_empty_and_all_null_statistics(self):
+        decimal_table = pa.table({
+            "amount": pa.array(
+                [Decimal("1.25"), Decimal("2.50"), None],
+                type=pa.decimal128(10, 2),
+            )
+        })
+        result = _comparison_numeric_summary(decimal_table)
+        self.assertEqual(result["amount"]["status"], "available")
+        self.assertEqual(result["amount"]["valid_count"], 2)
+        self.assertEqual(result["amount"]["min"], 1.25)
+        self.assertEqual(result["amount"]["max"], 2.5)
+        self.assertEqual(result["amount"]["mean"], 1.875)
+        self.assertEqual(result["amount"]["median"], 1.875)
+
+        all_null = pa.table({
+            "amount": pa.array([None, None], type=pa.float64()),
+        })
+        self.assertEqual(
+            _comparison_numeric_summary(all_null)["amount"],
+            {"status": "unavailable", "valid_count": 0},
+        )
+
+        empty = pa.table({
+            "amount": pa.array([], type=pa.int64()),
+        })
+        self.assertEqual(
+            _comparison_numeric_summary(empty)["amount"],
+            {"status": "unavailable", "valid_count": 0},
+        )
+
+        mixed = pa.table({
+            "integer": pa.array([1, 2]),
+            "floating": pa.array([1.5, 2.5]),
+        })
+        result = _comparison_numeric_summary(mixed)
+        self.assertEqual(result["integer"]["mean"], 1.5)
+        self.assertEqual(result["floating"]["median"], 2.0)
 
 
 if __name__ == "__main__":

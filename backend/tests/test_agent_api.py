@@ -4,14 +4,16 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticate_as, authenticated_client
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main
+from app.agent import account_budget
 from app.agent import api as chat_api
+from app.agent import dashboard_quota
 from app.agent.config import AgentSettings
 from app.agent.contracts import (
     AgentOutcome,
@@ -36,6 +38,7 @@ from app.models import (
     ConversationMessage,
     Dataset,
     DatasetFile,
+    Dashboard,
     Project,
     User,
     WorkflowExecution,
@@ -88,7 +91,20 @@ class ConversationApiTests(unittest.TestCase):
 
         self.session_patch = patch.object(chat_api, "SessionLocal", self.session_factory)
         self.session_patch.start()
-        self.client = TestClient(main.app)
+        main_session = patch.object(main, "SessionLocal", self.session_factory)
+        main_session.start()
+        self.addCleanup(main_session.stop)
+        budget_session = patch.object(account_budget, "SessionLocal", self.session_factory)
+        budget_session.start()
+        self.addCleanup(budget_session.stop)
+        quota_session = patch.object(
+            dashboard_quota,
+            "SessionLocal",
+            self.session_factory,
+        )
+        quota_session.start()
+        self.addCleanup(quota_session.stop)
+        self.client = authenticated_client(self, main.app)
 
     def tearDown(self):
         self.session_patch.stop()
@@ -102,6 +118,377 @@ class ConversationApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
+
+    def test_initial_greeting_persists_without_provider_or_dataset_execution(self):
+        for prompt, expected in (
+            ("Hi", "Hi! How can I help?"),
+            ("Hello!", "Hi! How can I help?"),
+            ("How are you?", "I'm ready to help. What would you like to work on?"),
+            ("¡Hola!", "¡Hola! ¿En qué puedo ayudarte?"),
+        ):
+            with (
+                self.subTest(prompt=prompt),
+                patch.object(chat_api, "execute_agent_request", side_effect=AssertionError("model called")),
+                patch.object(chat_api, "clean_chat_dataset", side_effect=AssertionError("dataset inspected")),
+                patch.object(chat_api, "automatic_chat_dashboard", side_effect=AssertionError("dashboard called")),
+                patch.object(chat_api, "get_initialized_postgres_checkpoint_saver",
+                             side_effect=AssertionError("checkpointer acquired")),
+            ):
+                conversation = self._create_conversation({"dataset_id": self.dataset_id})
+                response = self.client.post(
+                    f"/api/v1/chat/conversations/{conversation['id']}/messages", json={"content": prompt},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                turn = response.json()
+                self.assertEqual(turn["assistant_message"]["content"], expected)
+                self.assertEqual(turn["assistant_message"]["metadata"]["usage"], {"input_tokens": 0, "output_tokens": 0})
+                self.assertEqual(turn["assistant_message"]["metadata"]["model_telemetry"], [])
+                self.assertNotIn("execute;", response.headers["Server-Timing"])
+                self.assertEqual(turn["conversation"]["status"], "Active")
+                with self.session_factory() as session:
+                    workflow = session.get(WorkflowExecution, turn["workflow_id"])
+                    self.assertEqual((workflow.owner_user_id, workflow.status, workflow.tasks),
+                                     (self.user_id, "completed", []))
+                    messages = session.query(ConversationMessage).filter_by(
+                        conversation_id=conversation["id"],
+                    ).order_by(ConversationMessage.sequence).all()
+                    self.assertEqual([(message.sequence, message.content) for message in messages],
+                                     [(1, prompt), (2, expected)])
+
+    def test_greeting_with_an_analytical_question_uses_the_normal_route(self):
+        prompts = (
+            "Hey, how many missing values are there?",
+            (
+                "Hello InsightOS! I'm ready to analyze my student dataset today. "
+                "How many missing values are there?"
+            ),
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                conversation = self._create_conversation({"dataset_id": self.dataset_id})
+                outcome = AgentOutcome("completed", "Analysis result", (), (), (), UsageMetadata())
+                with patch.object(
+                    chat_api,
+                    "execute_agent_request",
+                    return_value=outcome,
+                ) as execute:
+                    response = self.client.post(
+                        f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                        json={"content": prompt},
+                    )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(execute.call_args.kwargs["user_message"], prompt)
+                self.assertEqual(
+                    execute.call_args.kwargs["context"]["dataset_id"],
+                    self.dataset_id,
+                )
+                self.assertIn("execute;", response.headers["Server-Timing"])
+
+    def test_acceptance_dataset_ready_greeting_uses_fast_path(self):
+        prompts = (
+            "Hello InsightOS! I'm ready to analyze my student dataset today.",
+            "hello   insightos,   I'M ready to analyze my student dataset today!!!",
+            "  HELLO, InsightOS! I am ready to analyze my student dataset today?  ",
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                conversation = self._create_conversation({"dataset_id": self.dataset_id})
+                with (
+                    patch.object(
+                        chat_api,
+                        "execute_agent_request",
+                        side_effect=AssertionError("agent orchestration invoked"),
+                    ) as execute_agent,
+                    patch.object(
+                        agent_runtime,
+                        "execute_orchestrated_inspection",
+                        side_effect=AssertionError("dataset inspection invoked"),
+                    ) as inspect_dataset,
+                    patch.object(
+                        agent_runtime,
+                        "ToolRegistry",
+                        side_effect=AssertionError("analytics tool registry invoked"),
+                    ) as tool_registry,
+                    patch.object(
+                        agent_runtime,
+                        "create_provider",
+                        side_effect=AssertionError("model provider invoked"),
+                    ) as create_provider,
+                    patch.object(
+                        agent_runtime,
+                        "AgentModelRouter",
+                        side_effect=AssertionError("model router invoked"),
+                    ) as model_router,
+                    patch.object(
+                        chat_api,
+                        "_workflow_tool_scheduler",
+                        side_effect=AssertionError("analytics execution invoked"),
+                    ) as scheduler,
+                    patch.object(
+                        chat_api,
+                        "clean_chat_dataset",
+                        side_effect=AssertionError("cleaning invoked"),
+                    ) as cleaning,
+                    patch.object(
+                        chat_api,
+                        "automatic_chat_dashboard",
+                        side_effect=AssertionError("dashboard generation invoked"),
+                    ) as dashboard,
+                    patch.object(
+                        chat_api,
+                        "get_initialized_postgres_checkpoint_saver",
+                        side_effect=AssertionError("checkpoint saver invoked"),
+                    ) as checkpointer,
+                ):
+                    response = self.client.post(
+                        f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                        json={"content": prompt},
+                    )
+
+                self.assertEqual(response.status_code, 200, response.text)
+                turn = response.json()
+                self.assertEqual(turn["execution_status"], "completed")
+                self.assertEqual(
+                    turn["assistant_message"]["content"],
+                    "Hi! How can I help?",
+                )
+                self.assertIsNone(turn["error_code"])
+                self.assertNotIn("execute;", response.headers["Server-Timing"])
+                self.assertEqual(turn["conversation"]["status"], "Active")
+                for dependency in (
+                    execute_agent,
+                    inspect_dataset,
+                    tool_registry,
+                    create_provider,
+                    model_router,
+                    scheduler,
+                    cleaning,
+                    dashboard,
+                    checkpointer,
+                ):
+                    dependency.assert_not_called()
+
+                with self.session_factory() as session:
+                    workflow = session.get(WorkflowExecution, turn["workflow_id"])
+                    self.assertEqual(
+                        (workflow.owner_user_id, workflow.status, workflow.tasks),
+                        (self.user_id, "completed", []),
+                    )
+                    messages = (
+                        session.query(ConversationMessage)
+                        .filter_by(conversation_id=conversation["id"])
+                        .order_by(ConversationMessage.sequence)
+                        .all()
+                    )
+                    self.assertEqual(
+                        [
+                            (message.sequence, message.role, message.content)
+                            for message in messages
+                        ],
+                        [
+                            (1, "user", prompt.strip()),
+                            (2, "assistant", "Hi! How can I help?"),
+                        ],
+                    )
+
+    def test_automatic_dashboard_generation_enforces_successful_weekly_quota(self):
+        with self.session_factory.begin() as session:
+            session.add(Dashboard(
+                id="0" * 32,
+                owner_user_id=self.user_id,
+                title="Existing dashboard",
+                description=None,
+                definition={"automatic_snapshot": {"summary": "Keep me."}},
+            ))
+        failed = AgentOutcome(
+            status="failed",
+            assistant_text="Dashboard generation failed.",
+            activities=(),
+            structured_results=(),
+            warnings=(),
+            usage=UsageMetadata(input_tokens=0, output_tokens=0),
+            error_code="dashboard_source_unavailable",
+        )
+        generated = AgentOutcome(
+            status="completed",
+            assistant_text="Dashboard created.",
+            activities=(),
+            structured_results=({
+                "tool": "automatic_dashboard",
+                "status": "succeeded",
+                "summary": "Test dashboard",
+                "data": {
+                    "summary": "Fixture report.",
+                    "metrics": [],
+                    "charts": [],
+                    "provenance": {},
+                },
+            },),
+            warnings=(),
+            usage=UsageMetadata(input_tokens=0, output_tokens=0),
+        )
+
+        with (
+            patch.object(chat_api, "clean_chat_dataset", return_value=None),
+            patch.object(chat_api, "automatic_chat_dashboard", return_value=failed) as generate,
+        ):
+            failed_conversation = self._create_conversation({"dataset_id": self.dataset_id})
+            failed_response = self.client.post(
+                f"/api/v1/chat/conversations/{failed_conversation['id']}/messages",
+                json={"content": "Create a dashboard"},
+            )
+            self.assertEqual(failed_response.status_code, 200, failed_response.text)
+            self.assertEqual(
+                self.client.get("/api/v1/dashboards/quota").json()["remaining"],
+                5,
+            )
+
+            generate.return_value = generated
+            generated_dashboard_ids = []
+            for index in range(5):
+                conversation = self._create_conversation({"dataset_id": self.dataset_id})
+                response = self.client.post(
+                    f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                    json={"content": f"Create dashboard {index + 1}"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["execution_status"], "completed")
+                generated_dashboard_ids.append(response.json()["workflow_id"])
+
+            sixth_conversation = self._create_conversation({"dataset_id": self.dataset_id})
+            sixth = self.client.post(
+                f"/api/v1/chat/conversations/{sixth_conversation['id']}/messages",
+                json={"content": "Create another dashboard"},
+            )
+
+        self.assertEqual(sixth.status_code, 200, sixth.text)
+        self.assertEqual(sixth.json()["execution_status"], "blocked")
+        self.assertEqual(sixth.json()["error_code"], "dashboard_generation_quota_exceeded")
+        self.assertIn("next slot opens", sixth.json()["assistant_message"]["content"])
+        self.assertEqual(generate.call_count, 6)
+        with self.session_factory() as session:
+            self.assertEqual(session.query(Dashboard).count(), 6)
+            self.assertEqual(session.get(Dashboard, "0" * 32).title, "Existing dashboard")
+        self.assertEqual(self.client.get("/api/v1/dashboards/quota").json()["used"], 5)
+
+        renamed = self.client.patch(
+            "/api/v1/dashboards/" + ("0" * 32) + "/presentation",
+            json={"title": "Still available"},
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        deleted = self.client.delete(
+            f"/api/v1/dashboards/{generated_dashboard_ids[0]}"
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(len(self.client.get("/api/v1/dashboards").json()), 5)
+        after_deletion_conversation = self._create_conversation({"dataset_id": self.dataset_id})
+        after_deletion = self.client.post(
+            f"/api/v1/chat/conversations/{after_deletion_conversation['id']}/messages",
+            json={"content": "Create a replacement dashboard"},
+        )
+        self.assertEqual(after_deletion.status_code, 200, after_deletion.text)
+        self.assertEqual(
+            after_deletion.json()["error_code"],
+            "dashboard_generation_quota_exceeded",
+        )
+        self.assertEqual(
+            self.client.get("/api/v1/dashboards/quota").json()["used"],
+            5,
+        )
+
+    def test_superseded_dashboard_generation_releases_its_reservation(self):
+        generated = AgentOutcome(
+            status="completed",
+            assistant_text="Dashboard created.",
+            activities=(),
+            structured_results=({
+                "tool": "automatic_dashboard",
+                "status": "succeeded",
+                "summary": "Test dashboard",
+                "data": {"summary": "Fixture report.", "metrics": [], "charts": [], "provenance": {}},
+            },),
+            warnings=(),
+            usage=UsageMetadata(input_tokens=0, output_tokens=0),
+        )
+
+        def supersede_request(*_args, **_kwargs):
+            with self.session_factory.begin() as session:
+                conversation = (
+                    session.query(Conversation)
+                    .filter(
+                        Conversation.owner_user_id == self.user_id,
+                        Conversation.status == "Processing",
+                    )
+                    .one()
+                )
+                conversation.processing_token = "f" * 32
+            return generated
+
+        conversation = self._create_conversation({"dataset_id": self.dataset_id})
+        with (
+            patch.object(chat_api, "clean_chat_dataset", return_value=None),
+            patch.object(chat_api, "automatic_chat_dashboard", side_effect=supersede_request),
+        ):
+            response = self.client.post(
+                f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                json={"content": "Create a dashboard"},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        quota = self.client.get("/api/v1/dashboards/quota")
+        self.assertEqual(quota.status_code, 200, quota.text)
+        self.assertEqual(quota.json()["remaining"], 5)
+        self.assertEqual(quota.json()["reserved"], 0)
+        with self.session_factory() as session:
+            self.assertEqual(session.query(Dashboard).count(), 0)
+
+    def test_chat_automatically_saves_a_fee_dashboard_without_calling_the_model(self):
+        import pyarrow as pa
+        from app.models import Dashboard
+        from app.multi_dataset_analytics import AnalyticsSource
+
+        with self.session_factory.begin() as session:
+            file = DatasetFile(dataset_id=self.dataset_id, filename="payments.csv", storage_key="test-source",
+                               file_size_bytes=50, status="Ready")
+            session.add(file)
+            session.flush()
+            file_id = file.id
+        source = AnalyticsSource("selected", self.dataset_id, file_id, 0, pa.table({
+            "price": ["20.50", "30", "100", "2"],
+            "state": ["North", "North", "South", "South"],
+            "payment_status": ["captured", "captured", "failed", "refunded"],
+            "course_name": ["A", "B", "A", "B"],
+            "payment_date": ["23-01-2026", "05-02-2026", "07-02-2026", "08-02-2026"],
+            "email": ["private@example.invalid"] * 4,
+        }), "a" * 64, "b" * 64)
+        conversation = self._create_conversation({"dataset_id": self.dataset_id})
+        with patch.object(main, "_load_multi_dataset_sources", return_value=[source]) as loader, patch.object(
+            chat_api, "execute_agent_request", side_effect=AssertionError("Dashboard invoked a model"),
+        ):
+            response = self.client.post(f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                                        json={"content": "Build a dashboard based on total fee paid at different states"})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["execution_status"], "completed")
+        snapshot = result["structured_results"][0]["data"]
+        self.assertEqual(snapshot["metrics"][0]["value"], 50.5)
+        self.assertEqual(snapshot["charts"][0]["data"]["labels"], ["North"])
+        self.assertEqual(snapshot["charts"][1]["data"]["labels"], ["2026-01", "2026-02"])
+        self.assertEqual(snapshot["charts"][0]["chart_type"], "horizontal_bar")
+        self.assertEqual(snapshot["charts"][1]["chart_type"], "combo")
+        self.assertEqual(snapshot["charts"][2]["chart_type"], "horizontal_bar")
+        self.assertEqual(snapshot["charts"][3]["chart_type"], "donut")
+        latest_month = next(metric for metric in snapshot["metrics"] if metric["label"] == "Latest month recorded paid fees")
+        self.assertEqual(latest_month["value"], 30.0)
+        self.assertEqual(latest_month["sparkline"], [20.5, 30.0])
+        self.assertAlmostEqual(latest_month["comparison_percent"], 46.3414634146)
+        self.assertEqual(latest_month["comparison_label"], "vs previous month")
+        self.assertNotIn("private@example.invalid", response.text)
+        self.assertEqual(loader.call_args.args[2].id, self.user_id)
+        with self.session_factory() as session:
+            dashboard = session.get(Dashboard, snapshot["dashboard_id"])
+            self.assertEqual(dashboard.owner_user_id, self.user_id)
+            self.assertEqual(dashboard.definition["automatic_snapshot"], snapshot)
 
     def test_create_list_and_paginate_conversation_messages(self):
         conversation = self._create_conversation({
@@ -344,7 +731,6 @@ class ConversationApiTests(unittest.TestCase):
     def test_conversation_access_rechecks_project_ownership(self):
         conversation = self._create_conversation()
         with self.session_factory() as session:
-            owner = session.query(User).one()
             foreign_user = User(email="foreign-owner@example.invalid")
             session.add(foreign_user)
             session.flush()
@@ -357,22 +743,12 @@ class ConversationApiTests(unittest.TestCase):
             stored_conversation = session.get(Conversation, conversation["id"])
             stored_conversation.project_id = foreign_project.id
             session.commit()
-            owner_id = owner.id
 
-        # Exercise the resource-scope check with a fixed selected owner. In the
-        # real local-profile flow, multiple profiles are rejected before access.
-        with patch.object(
-            chat_api,
-            "_require_workspace_owner",
-            side_effect=lambda session: session.get(User, owner_id),
-        ):
-            retrieved = self.client.get(
-                f"/api/v1/chat/conversations/{conversation['id']}"
-            )
-            sent = self.client.post(
-                f"/api/v1/chat/conversations/{conversation['id']}/messages",
-                json={"content": "Read this conversation"},
-            )
+        retrieved = self.client.get(f"/api/v1/chat/conversations/{conversation['id']}")
+        sent = self.client.post(
+            f"/api/v1/chat/conversations/{conversation['id']}/messages",
+            json={"content": "Read this conversation"},
+        )
 
         self.assertEqual(retrieved.status_code, 404)
         self.assertEqual(sent.status_code, 404)
@@ -424,23 +800,6 @@ class ConversationApiTests(unittest.TestCase):
                             role="assistant",
                             content=json.dumps(
                                 {
-                                    "decision": "answer",
-                                    "intent": "Greet the user.",
-                                    "plan": [],
-                                    "tool_calls": [],
-                                    "handoff_request": None,
-                                    "response": "Hello from the configured model.",
-                                    "clarification_questions": [],
-                                }
-                            ),
-                        ),
-                        finish_reason="stop",
-                    ),
-                    ModelResponse(
-                        ProviderMessage(
-                            role="assistant",
-                            content=json.dumps(
-                                {
                                     "decision": "continue",
                                     "intent": "List the projects.",
                                     "plan": ["Use the registered project lookup."],
@@ -454,6 +813,7 @@ class ConversationApiTests(unittest.TestCase):
                             ),
                         ),
                         finish_reason="tool_calls",
+                        usage=UsageMetadata(input_tokens=10, output_tokens=10),
                     ),
                     ModelResponse(
                         ProviderMessage(
@@ -474,6 +834,7 @@ class ConversationApiTests(unittest.TestCase):
                             ),
                         ),
                         finish_reason="stop",
+                        usage=UsageMetadata(input_tokens=10, output_tokens=10),
                     ),
                 ))
                 self.requests = []
@@ -515,7 +876,7 @@ class ConversationApiTests(unittest.TestCase):
         self.assertEqual(greeting.status_code, 200, greeting.text)
         self.assertEqual(
             greeting.json()["assistant_message"]["content"],
-            "Hello from the configured model.",
+            "Hi! How can I help?",
         )
         self.assertEqual(tool_turn.status_code, 200, tool_turn.text)
         self.assertEqual(tool_turn.json()["execution_status"], "completed")
@@ -548,14 +909,15 @@ class ConversationApiTests(unittest.TestCase):
             "completed",
         )
         self.assertEqual(
-            [(message.role, message.content) for message in provider.requests[1].messages[-3:]],
+            [(message.role, message.content) for message in provider.requests[0].messages[-3:]],
             [
                 ("user", "Hello"),
-                ("assistant", "Hello from the configured model."),
+                ("assistant", "Hi! How can I help?"),
                 ("user", "List my projects"),
             ],
         )
-        self.assertEqual(provider.requests[2].messages[-1].role, "tool")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(provider.requests[1].messages[-1].role, "tool")
         detail = self.client.get(
             f"/api/v1/chat/conversations/{conversation['id']}"
         ).json()
@@ -1404,7 +1766,7 @@ class ConversationApiTests(unittest.TestCase):
             self.assertEqual(downstream.status, "blocked")
             self.assertEqual(downstream.error_code, "recovery_source_changed")
 
-    def test_workflow_retrieval_rejects_ambiguous_workspace_ownership(self):
+    def test_workflow_retrieval_uses_authenticated_owner_with_multiple_accounts(self):
         conversation = self._create_conversation()
         with patch.object(
             chat_api,
@@ -1424,20 +1786,12 @@ class ConversationApiTests(unittest.TestCase):
         workflow_response = self.client.get(
             f"/api/v1/chat/workflows/{response.json()['workflow_id']}"
         )
-        self.assertEqual(workflow_response.status_code, 409)
-        self.assertEqual(
-            workflow_response.json()["detail"]["code"],
-            "authentication_required",
-        )
+        self.assertEqual(workflow_response.status_code, 200)
         with self.session_factory() as session:
             other_owner = session.query(User).filter(
                 User.email == "second-owner@example.invalid"
             ).one()
-        with patch.object(
-            chat_api,
-            "_require_workspace_owner",
-            return_value=other_owner,
-        ), patch.object(
+        with authenticate_as(main.app, other_owner), patch.object(
             chat_api,
             "get_initialized_postgres_checkpoint_saver",
         ) as checkpoint_getter:
@@ -1536,7 +1890,7 @@ class ConversationApiTests(unittest.TestCase):
         ):
             response = self.client.post(
                 f"/api/v1/chat/conversations/{conversation['id']}/messages",
-                json={"content": "Hello"},
+                json={"content": "Tell me a joke."},
             )
 
         self.assertEqual(response.status_code, 200, response.text)
@@ -1775,8 +2129,8 @@ class ConversationApiTests(unittest.TestCase):
 
     def test_provider_status_sanitizes_health_check_failures(self):
         settings = AgentSettings(
-            provider="openai_compatible",
-            base_url="https://provider.invalid/v1",
+            provider="ollama",
+            base_url="http://provider.invalid",
             model="fixture-model",
             api_key="fixture-secret",
             timeout_seconds=1,
@@ -1895,16 +2249,6 @@ class ConversationApiTests(unittest.TestCase):
         self.assertEqual(payload["plan_limits"]["maximum_operations"], 5)
         self.assertEqual(payload["plan_limits"]["maximum_dependency_depth"], 4)
 
-    def test_analytics_capabilities_without_user_returns_conflict(self):
-        with self.session_factory() as session:
-            session.query(DatasetFile).delete()
-            session.query(Dataset).delete()
-            session.query(Project).delete()
-            session.query(User).delete()
-            session.commit()
-        response = self.client.get("/api/v1/chat/analytics/capabilities")
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("workspace", str(response.json()).lower())
 
     def test_analytics_capabilities_route_prefix_is_chat_not_root(self):
         """Regression: endpoint must be reachable at /api/v1/chat/analytics/capabilities."""
@@ -1921,21 +2265,6 @@ class ConversationApiTests(unittest.TestCase):
         correct = self.client.get("/api/v1/chat/analytics/capabilities")
         self.assertEqual(correct.status_code, 200)
 
-    def test_analytics_capabilities_409_includes_workspace_profile_code(self):
-        """Regression: 409 response must carry workspace_profile_required error code."""
-        with self.session_factory() as session:
-            session.query(DatasetFile).delete()
-            session.query(Dataset).delete()
-            session.query(Project).delete()
-            session.query(User).delete()
-            session.commit()
-        response = self.client.get("/api/v1/chat/analytics/capabilities")
-        self.assertEqual(response.status_code, 409)
-        payload = response.json()
-        detail = payload.get("detail", {})
-        self.assertIsInstance(detail, dict)
-        self.assertEqual(detail.get("code"), "workspace_profile_required")
-        self.assertIn("message", detail)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,31 @@ describe('workspace pages', () => {
     expect(onSelectConversation).toHaveBeenCalledWith(8)
   })
 
+  it('opens project-linked history items in the project workspace', async () => {
+    const projectConversation = {
+      id: 8,
+      title: 'Quarterly sales review',
+      status: 'Active',
+      project_id: 31,
+      updated_at: '2026-10-30T12:00:00Z',
+    }
+    globalThis.fetch = vi.fn(async () => jsonResponse([projectConversation]))
+    const onSelectConversation = vi.fn()
+    const onOpenProjectWorkspace = vi.fn()
+    render(
+      <HistoryPage
+        onSelectConversation={onSelectConversation}
+        onOpenProjectWorkspace={onOpenProjectWorkspace}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /Quarterly sales review/ }))
+
+    expect(onOpenProjectWorkspace).toHaveBeenCalledWith(projectConversation)
+    expect(onSelectConversation).not.toHaveBeenCalled()
+    expect(screen.getByText(/Project workspace/)).toBeTruthy()
+  })
+
   it('loads the next paginated conversation page from History', async () => {
     const firstPage = Array.from({ length: 25 }, (_, index) => ({
       id: index + 1,

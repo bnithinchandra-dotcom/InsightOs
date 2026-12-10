@@ -49,14 +49,14 @@ def upgrade() -> None:
         "UPDATE dataset_files SET quality_analysis_status = 'NotStarted' "
         "WHERE quality_analysis_status IS NULL"
     )
-    op.alter_column("dataset_files", "quality_analysis_status", nullable=False)
-    op.create_check_constraint(
-        "ck_dataset_files_quality_analysis_status",
-        "dataset_files",
-        "quality_analysis_status IN "
-        "('NotStarted', 'Requested', 'Running', 'Completed', "
-        "'PartiallyCompleted', 'Failed')",
-    )
+    with op.batch_alter_table("dataset_files") as batch_op:
+        batch_op.alter_column("quality_analysis_status", nullable=False)
+        batch_op.create_check_constraint(
+            "ck_dataset_files_quality_analysis_status",
+            "quality_analysis_status IN "
+            "('NotStarted', 'Requested', 'Running', 'Completed', "
+            "'PartiallyCompleted', 'Failed')",
+        )
 
 
 def downgrade() -> None:

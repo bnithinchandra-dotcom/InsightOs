@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
+import { salesPresentationKey } from './salesDashboardPresentation'
 
 vi.mock('./BrowserExecution', () => ({ default: () => <div data-testid="browser-execution" /> }))
 vi.mock('./ConversationWorkspace', async () => {
@@ -23,15 +24,36 @@ vi.mock('./ConversationWorkspace', async () => {
   }
 })
 vi.mock('./DataWorkspace', () => ({
-  default: ({ page }) => <div data-testid={`page-${page}`}>Data {page}</div>,
+  default: ({ page, initialProjectId, initialDatasetId }) => (
+    <div
+      data-testid={`page-${page}`}
+      data-project-id={initialProjectId}
+      data-dataset-id={initialDatasetId}
+    >
+      Data {page}
+    </div>
+  ),
 }))
 vi.mock('./Dashboards', () => ({ default: () => <div data-testid="page-dashboards">Dashboards</div> }))
 vi.mock('./Overview', () => ({ default: () => <div data-testid="page-overview">Overview</div> }))
+vi.mock('./ProjectWorkspace', () => ({
+  default: ({ projectId, conversationId }) => (
+    <div data-testid="page-project-workspace">
+      Project {projectId}, conversation {conversationId}
+    </div>
+  ),
+}))
 vi.mock('./SchemaArchitect', () => ({ default: () => <div data-testid="page-schema">Schema Architect</div> }))
 vi.mock('./WorkspacePages', () => ({
-  HistoryPage: ({ onSelectConversation }) => (
+  HistoryPage: ({ onSelectConversation, onOpenProjectWorkspace }) => (
     <div data-testid="page-history">
       <button type="button" onClick={() => onSelectConversation?.(8)}>Previous conversation</button>
+      <button
+        type="button"
+        onClick={() => onOpenProjectWorkspace?.({ id: 9, project_id: 31 })}
+      >
+        Project conversation
+      </button>
     </div>
   ),
   ModelsAgentsPage: () => <div data-testid="page-models">Models</div>,
@@ -118,6 +140,28 @@ describe('application shell', () => {
     expect(screen.getByTestId('page-assistant').getAttribute('data-instance')).toBe(instance)
   })
 
+  it('restores the edited Sales Dashboard pie after navigating away and back', async () => {
+    window.location.hash = '#sales-dashboard'
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'Design dashboard' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Dashboard design prompt' }), {
+      target: { value: 'Change Sales mix by category to a pie chart.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply prompt' }))
+    await screen.findByText('Changed "Sales mix by category" to a pie chart.')
+    const pie = screen.getByRole('img', { name: /Pie chart of recorded sales by category/ })
+    const saved = localStorage.getItem(salesPresentationKey())
+    expect(JSON.parse(saved).chart_types).toEqual({ 'category-mix': 'pie' })
+
+    window.location.hash = '#dashboards'
+    await screen.findByTestId('page-dashboards')
+    expect(pie.isConnected).toBe(false)
+    window.location.hash = '#sales-dashboard'
+    const restored = await screen.findByRole('img', { name: /Pie chart of recorded sales by category/ })
+    expect(restored.outerHTML).toBe(pie.outerHTML)
+    expect(localStorage.getItem(salesPresentationKey())).toBe(saved)
+  })
+
   it('keeps the history toggle available on the legacy route', () => {
     window.location.hash = '#history'
     render(<App />)
@@ -150,6 +194,24 @@ describe('application shell', () => {
     await waitFor(() => expect(window.location.hash).toBe('#chat'))
     expect(screen.getByTestId('page-assistant').textContent).toContain('Assistant 8')
     expect(screen.queryByTestId('page-history')).toBeNull()
+  })
+
+  it('opens project-linked history in its dedicated workspace', async () => {
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'History' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Project conversation' }))
+
+    await waitFor(() => expect(window.location.hash).toBe('#project-workspace?projectId=31&conversationId=9'))
+    expect(screen.getByTestId('page-project-workspace').textContent).toContain('Project 31, conversation 9')
+    expect(screen.queryByTestId('page-history')).toBeNull()
+  })
+
+  it('passes project and dataset query selections to the data workspace', () => {
+    window.location.hash = '#datasets?projectId=31&datasetId=42'
+    render(<App />)
+
+    expect(screen.getByTestId('page-datasets').getAttribute('data-project-id')).toBe('31')
+    expect(screen.getByTestId('page-datasets').getAttribute('data-dataset-id')).toBe('42')
   })
 
   it('starts a new conversation from the sidebar and returns to chat', async () => {

@@ -4,12 +4,13 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pyarrow as pa
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticate_as, authenticated_client
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main
+from app.agent import dashboard_quota
 from app.agent import api as chat_api
 from app.agent.contracts import ToolResult
 from app.database import Base
@@ -177,37 +178,30 @@ class DashboardApiTests(unittest.TestCase):
             ),
         ]
         self.session_patch = patch.object(main, "SessionLocal", self.session_factory)
-        self.owner_patch = patch.object(
-            main,
-            "_require_workspace_user",
-            return_value=self.owner,
-        )
         self.source_patch = patch.object(
             main,
             "_load_multi_dataset_sources",
             return_value=self.sources,
         )
         self.session_patch.start()
-        self.owner_patch.start()
         self.source_patch.start()
         self.addCleanup(self.source_patch.stop)
-        self.addCleanup(self.owner_patch.stop)
         self.addCleanup(self.session_patch.stop)
         self.chat_session_patch = patch.object(
             chat_api,
             "SessionLocal",
             self.session_factory,
         )
-        self.chat_owner_patch = patch.object(
-            chat_api,
-            "_require_workspace_owner",
-            return_value=self.owner,
-        )
         self.chat_session_patch.start()
-        self.chat_owner_patch.start()
-        self.addCleanup(self.chat_owner_patch.stop)
         self.addCleanup(self.chat_session_patch.stop)
-        self.client = TestClient(main.app)
+        self.quota_session_patch = patch.object(
+            dashboard_quota,
+            "SessionLocal",
+            self.session_factory,
+        )
+        self.quota_session_patch.start()
+        self.addCleanup(self.quota_session_patch.stop)
+        self.client = authenticated_client(self, main.app)
         self.definition = {
             "title": "Revenue by region",
             "description": "Explicitly joined customer and sales data.",
@@ -297,9 +291,68 @@ class DashboardApiTests(unittest.TestCase):
     def test_dashboard_retrieval_is_owner_scoped(self):
         created = self.client.post("/api/v1/dashboards", json=self.definition)
         dashboard_id = created.json()["id"]
-        with patch.object(main, "_require_workspace_user", return_value=self.other_owner):
+        with authenticate_as(main.app, self.other_owner):
             response = self.client.get(f"/api/v1/dashboards/{dashboard_id}")
         self.assertEqual(response.status_code, 404)
+
+    def test_five_dashboards_persist_independently_and_edits_or_deletion_do_not_affect_others(self):
+        created = []
+        for index in range(5):
+            response = self.client.post("/api/v1/dashboards", json={
+                "title": f"Dashboard {index + 1}",
+                "description": None,
+                "analysis_request": None,
+                "chart_requests": [],
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            created.append(response.json())
+
+        listed = self.client.get("/api/v1/dashboards")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual({item["id"] for item in listed.json()}, {item["id"] for item in created})
+        for item in created:
+            retrieved = self.client.get(f"/api/v1/dashboards/{item['id']}")
+            self.assertEqual(retrieved.status_code, 200)
+            self.assertEqual(retrieved.json()["title"], item["title"])
+
+        edited = self.client.patch(
+            f"/api/v1/dashboards/{created[0]['id']}/presentation",
+            json={"title": "Renamed dashboard"},
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(
+            self.client.get(f"/api/v1/dashboards/{created[1]['id']}").json()["title"],
+            "Dashboard 2",
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/v1/dashboards/{created[2]['id']}").status_code,
+            200,
+        )
+        remaining = self.client.get("/api/v1/dashboards").json()
+        self.assertEqual(len(remaining), 4)
+        self.assertEqual(len({item["id"] for item in remaining}), 4)
+        self.assertTrue(all(
+            self.client.get(f"/api/v1/dashboards/{item['id']}").status_code == 200
+            for item in remaining
+        ))
+
+    def test_dashboard_quota_is_owner_scoped_and_manual_crud_does_not_consume_generation_quota(self):
+        initial = self.client.get("/api/v1/dashboards/quota")
+        self.assertEqual(initial.status_code, 200, initial.text)
+        self.assertEqual(initial.json()["remaining"], 5)
+
+        created = self.client.post("/api/v1/dashboards", json={
+            "title": "Saved analysis",
+            "description": None,
+            "analysis_request": None,
+            "chart_requests": [],
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(self.client.get("/api/v1/dashboards/quota").json()["remaining"], 5)
+        with authenticate_as(main.app, self.other_owner):
+            other_quota = self.client.get("/api/v1/dashboards/quota")
+        self.assertEqual(other_quota.status_code, 200)
+        self.assertEqual(other_quota.json()["used"], 0)
 
     def test_presentation_edits_preserve_evidence_and_require_dashboard_access(self):
         dashboard = self.client.post("/api/v1/dashboards", json=self.definition).json()
@@ -319,7 +372,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(self.client.patch(f"{url}/presentation", json={
             "chart_color": "red",
         }).status_code, 422)
-        with patch.object(main, "_require_workspace_user", return_value=self.other_owner):
+        with authenticate_as(main.app, self.other_owner):
             self.assertEqual(self.client.patch(f"{url}/presentation", json={
                 "title": "Foreign change",
             }).status_code, 404)
@@ -471,11 +524,7 @@ class DashboardApiTests(unittest.TestCase):
                 "chart_requests": [],
             },
         )
-        with patch.object(
-            main,
-            "_require_workspace_user",
-            return_value=self.other_owner,
-        ):
+        with authenticate_as(main.app, self.other_owner):
             foreign_dashboard = self.client.post(
                 f"/api/v1/dashboards/{dashboard_response.json()['id']}/analytics-results",
                 json={"workflow_id": "0" * 32, "task_id": "missing"},
@@ -647,11 +696,7 @@ class DashboardApiTests(unittest.TestCase):
                 "charts": self.definition["chart_requests"],
             },
         }
-        with patch.object(
-            chat_api,
-            "_require_workspace_owner",
-            return_value=self.other_owner,
-        ):
+        with authenticate_as(main.app, self.other_owner):
             response = self.client.post(
                 "/api/v1/chat/analytics/executions",
                 json=payload,
@@ -1095,11 +1140,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(stale.json()["detail"]["code"], "analytics_output_stale")
 
     def test_analytics_plan_rechecks_source_ownership_before_persisting(self):
-        with patch.object(
-            chat_api,
-            "_require_workspace_owner",
-            return_value=self.other_owner,
-        ):
+        with authenticate_as(main.app, self.other_owner):
             response = self.client.post(
                 "/api/v1/chat/analytics/plans",
                 json={"operations": [self._plan_operation("unauthorized")]},
@@ -1214,7 +1255,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(stale.json()["detail"]["code"], "eda_result_stale")
 
     def test_stored_eda_report_enforces_source_ownership(self):
-        with patch.object(main, "_require_workspace_user", return_value=self.other_owner):
+        with authenticate_as(main.app, self.other_owner):
             response = self.client.post(
                 "/api/v1/analytics/eda-reports",
                 json={

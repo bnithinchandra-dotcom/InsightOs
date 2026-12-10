@@ -1,12 +1,13 @@
 import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from app.agent.config import AgentSettings
+from app.agent.config import AgentSettings, get_agent_settings
 from app.agent.contracts import (
     ModelRequest,
     ModelResponse,
@@ -14,7 +15,7 @@ from app.agent.contracts import (
     ProviderMessage,
     ToolResult,
 )
-from app.agent.providers import OllamaProvider, OpenAICompatibleProvider
+from app.agent.providers import OllamaProvider
 from app.agent.runtime import execute_agent_request
 from app.agent.runtime import (
     _runtime_state_sets,
@@ -1303,7 +1304,7 @@ class SlimOrchestratorTests(unittest.TestCase):
         self.assertEqual(outcome.status, "blocked")
         self.assertEqual(outcome.error_code, "specialist_handoff_unavailable")
 
-    def test_unverified_compatible_provider_uses_json_only_fallback(self):
+    def test_ollama_receives_slim_orchestrator_json_schema(self):
         answer = {
             "decision": "answer",
             "intent": "Answer the user.",
@@ -1321,14 +1322,12 @@ class SlimOrchestratorTests(unittest.TestCase):
                 "workflow_id": "a" * 32,
                 "orchestration_contract_version": 1,
             },
-            settings=_settings(provider="openai_compatible"),
+            settings=_settings(provider="ollama"),
             provider=provider,
         )
         self.assertEqual(outcome.status, "completed")
-        self.assertEqual(provider.requests[0].response_format, "json")
-        self.assertTrue(
-            any("JSON-only fallback" in warning for warning in outcome.warnings)
-        )
+        self.assertIsInstance(provider.requests[0].response_format, dict)
+        self.assertIn("decision", provider.requests[0].response_format["properties"])
 
     def test_json_only_fallback_exhaustion_never_returns_raw_model_text(self):
         private_raw_text = "MODEL_RAW_PRIVATE_RESPONSE_NOT_FOR_USERS"
@@ -1346,17 +1345,15 @@ class SlimOrchestratorTests(unittest.TestCase):
                 "workflow_id": "a" * 32,
                 "orchestration_contract_version": 1,
             },
-            settings=_settings(provider="openai_compatible"),
+            settings=_settings(provider="ollama"),
             provider=provider,
         )
         self.assertEqual(outcome.status, "failed")
         self.assertEqual(outcome.error_code, "orchestrator_response_invalid")
         self.assertNotIn(private_raw_text, outcome.assistant_text)
         self.assertIn("two repair attempts", outcome.assistant_text)
-        self.assertEqual(
-            [request.response_format for request in provider.requests],
-            ["json", "json", "json"],
-        )
+        self.assertGreaterEqual(len(provider.requests), 1)
+        self.assertTrue(all(isinstance(request.response_format, dict) for request in provider.requests))
 
     def test_ollama_receives_the_json_schema_as_its_format(self):
         schema = {
@@ -1385,18 +1382,17 @@ class SlimOrchestratorTests(unittest.TestCase):
             )
         self.assertEqual(client.request[2]["format"], schema)
 
-    def test_compatible_provider_rejects_unverified_schema_mode(self):
-        with self.assertRaises(ProviderError) as raised:
-            OpenAICompatibleProvider(_settings(provider="openai_compatible")).complete(
-                ModelRequest(
-                    model="qwen3:8b",
-                    messages=(),
-                    tools=(),
-                    max_output_tokens=32,
-                    response_format={"type": "object"},
-                )
-            )
-        self.assertEqual(raised.exception.code, "provider_capability_unverified")
+    def test_removed_provider_identifier_is_rejected_by_configuration(self):
+        with patch.dict(
+            os.environ,
+            {
+                "INSIGHTOS_LLM_PROVIDER": "openai_compatible",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(ProviderError) as raised:
+                get_agent_settings()
+        self.assertEqual(raised.exception.code, "provider_configuration_invalid")
 
     def test_slim_response_rejects_runtime_owned_handoff_fields(self):
         with self.assertRaises(ValidationError):

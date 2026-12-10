@@ -38,17 +38,16 @@ def upgrade() -> None:
         sa.Column("error_message", sa.Text(), nullable=True),
     )
     op.execute("UPDATE dataset_files SET status = 'Ready' WHERE status IS NULL")
-    op.alter_column("dataset_files", "status", nullable=False)
-    op.create_check_constraint(
-        "ck_dataset_files_status",
-        "dataset_files",
-        "status IN ('Processing', 'Ready', 'Failed')",
-    )
-    op.create_unique_constraint(
-        "uq_dataset_files_idempotency",
-        "dataset_files",
-        ["dataset_id", "idempotency_key"],
-    )
+    with op.batch_alter_table("dataset_files") as batch_op:
+        batch_op.alter_column("status", nullable=False)
+        batch_op.create_check_constraint(
+            "ck_dataset_files_status",
+            "status IN ('Processing', 'Ready', 'Failed')",
+        )
+        batch_op.create_unique_constraint(
+            "uq_dataset_files_idempotency",
+            ["dataset_id", "idempotency_key"],
+        )
 
 
 def downgrade() -> None:

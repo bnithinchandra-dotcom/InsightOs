@@ -26,25 +26,14 @@ afterEach(() => {
 })
 
 describe('data workspace upload flow', () => {
-  it('creates a local profile and project through the existing APIs', async () => {
+  it('creates a project for the signed-in workspace', async () => {
     const projects = []
-    let profileCreated = false
     globalThis.fetch = vi.fn(async (input, options = {}) => {
       const url = new URL(String(input), window.location.origin)
-      if (url.pathname === '/api/v1/workspace/profile' && options.method === 'POST') {
-        profileCreated = true
-        return jsonResponse({
-          id: 1,
-          display_name: 'Local analyst',
-          email: 'analyst@example.invalid',
-        }, 201)
-      }
       if (url.pathname === '/api/v1/workspace/profile') {
         return jsonResponse({
-          configured: profileCreated,
-          profile: profileCreated
-            ? { id: 1, display_name: 'Local analyst', email: 'analyst@example.invalid' }
-            : null,
+          configured: true,
+          profile: { id: 1, display_name: 'Local analyst', email: 'analyst@example.invalid' },
         })
       }
       if (url.pathname === '/api/v1/projects' && options.method === 'POST') {
@@ -57,14 +46,6 @@ describe('data workspace upload flow', () => {
     })
 
     render(<DataWorkspace page="projects" />)
-    fireEvent.change(await screen.findByLabelText('Display name'), {
-      target: { value: 'Local analyst' },
-    })
-    fireEvent.change(screen.getByLabelText('Email identity'), {
-      target: { value: 'analyst@example.invalid' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Create local profile' }))
-
     await screen.findByText('Local analyst')
     fireEvent.change(screen.getByLabelText('Project name'), {
       target: { value: 'Sample project' },
@@ -101,7 +82,7 @@ describe('data workspace upload flow', () => {
       if (url.pathname === `/api/v1/datasets/${dataset.id}/files` && options.method === 'POST') {
         uploaded = true
         expect(options.body).toBeInstanceOf(FormData)
-        expect(options.headers).toBeUndefined()
+        expect(options.headers).toEqual({ 'X-InsightOS-Request': '1' })
         return jsonResponse({
           file: { id: 39, filename: 'sales.csv', status: 'Ready' },
         }, 201)

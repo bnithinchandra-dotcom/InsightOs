@@ -31,8 +31,14 @@ function jsonResponse(body) {
 describe('adaptive data explorer', () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn(async (input) => {
-      const path = new URL(String(input), window.location.origin).pathname
+      const url = new URL(String(input), window.location.origin)
+      const path = url.pathname
       if (path === `/api/v1/datasets/${dataset.id}/files`) return jsonResponse([file])
+      if (path === `/api/v1/datasets/${dataset.id}/files/${file.id}/preview`) {
+        const offset = Number(url.searchParams.get('offset'))
+        return jsonResponse({ columns: ['order_id', 'revenue'], rows: [[String(offset + 1), '25']],
+          total_rows: 42, total_columns: 2, offset })
+      }
       return jsonResponse({ detail: `Unexpected request: ${path}` }, 500)
     })
   })
@@ -77,11 +83,14 @@ describe('adaptive data explorer', () => {
     )
   })
 
-  it('states that source rows are unavailable instead of inventing a preview', () => {
+  it('loads real rows and pages through the selected table', async () => {
     render(
       <VisualizationCanvas
         artifacts={[]}
         selectedTable={{
+          datasetId: dataset.id,
+          fileId: file.id,
+          tableIndex: 0,
           fileName: file.filename,
           name: 'orders',
           rowCount: 42,
@@ -95,8 +104,10 @@ describe('adaptive data explorer', () => {
       />,
     )
 
-    expect(screen.getByText(/Row preview is not provided by the current dataset API/)).toBeTruthy()
-    expect(screen.queryByText('Sample order')).toBeNull()
+    expect(await screen.findByRole('table', { name: 'orders row preview' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: 'revenue' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Next rows' }))
+    expect(await screen.findByRole('cell', { name: '26' })).toBeTruthy()
   })
 
   it('keeps an active conversation scope unchanged while browsing dataset metadata', async () => {

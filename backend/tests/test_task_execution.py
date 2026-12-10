@@ -272,7 +272,7 @@ class TaskExecutionTests(unittest.TestCase):
 
     def test_existing_agent_tool_runs_through_backend_placement_boundary(self):
         with patch("app.main.list_projects", return_value=[{"id": 4, "name": "Orders"}]):
-            output, result, _label = ToolRegistry().execute("list_projects", {})
+            output, result, _label = ToolRegistry().execute("list_projects", {}, context={"owner_user_id": 1})
 
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(result.data, [{"id": 4, "name": "Orders"}])

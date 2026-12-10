@@ -145,13 +145,36 @@ class ModelLifecycleTests(unittest.TestCase):
         )
         self.assertIsNone(router.model_lifecycle.active_model)
 
+    def test_loaded_model_census_rejects_invalid_entries_fail_closed(self):
+        provider = OllamaProvider(replace(_settings(), num_ctx=8192))
+        invalid_payloads = (
+            {},
+            {"models": {}},
+            {"models": [{}]},
+            {"models": [{"name": ""}]},
+            {"models": [{"name": 42}]},
+            {"models": [{"name": "qwen3:8b"}, {}]},
+            {"models": [{"name": "qwen3:8b", "model": "other"}]},
+        )
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                provider._get = lambda _url, _headers, payload=payload: payload
+                with self.assertRaises(ProviderError) as raised:
+                    provider.loaded_models()
+                self.assertEqual(raised.exception.code, "provider_response_invalid")
+
+        provider._get = lambda _url, _headers: {"models": []}
+        self.assertEqual(provider.loaded_models(), frozenset())
+        provider._get = lambda _url, _headers: {"models": [{"name": "qwen3:8b"}]}
+        self.assertEqual(provider.loaded_models(), frozenset({"qwen3:8b"}))
+
     def test_ollama_provider_uses_load_unload_and_residency_endpoints(self):
         provider = OllamaProvider(replace(_settings(), num_ctx=8192))
         posted: list[tuple[str, dict]] = []
 
         def post(url, payload, _headers, **_kwargs):
             posted.append((url, payload))
-            return {}
+            return {"done": True, "done_reason": "unload"}
 
         provider._post = post
         provider.unload_model("qwen3:8b")
@@ -163,6 +186,15 @@ class ModelLifecycleTests(unittest.TestCase):
         }
         self.assertEqual(provider.loaded_models(), frozenset({"qwen3:8b"}))
         self.assertEqual(provider.installed_models(), frozenset({"qwen3:8b"}))
+
+    def test_ollama_unload_requires_positive_acknowledgement(self):
+        provider = OllamaProvider(_settings())
+        for payload in ({}, {"done": True}, {"done": True, "done_reason": "stop"}):
+            with self.subTest(payload=payload):
+                provider._post = lambda *args, **kwargs: payload
+                with self.assertRaises(ProviderError) as raised:
+                    provider.unload_model("qwen3:8b")
+                self.assertEqual(raised.exception.code, "provider_model_release_unverified")
 
     def test_process_lifecycle_is_shared_by_provider_key(self):
         from app.agent.model_lifecycle import process_model_lifecycle

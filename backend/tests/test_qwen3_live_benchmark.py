@@ -22,6 +22,7 @@ from scripts.benchmarks.qwen3_live_benchmark import (
     _parse_linux_memory,
     _performance_summary,
     _percentile,
+    _valid_measurement,
     _required_free_gb,
     _role_recommendations,
     _route_completion,
@@ -240,6 +241,59 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
                 {"free_gb": 2.0, "memory_load_percent": 98}
             )
         )
+
+    def test_memory_admission_requires_valid_available_ram_and_headroom(self):
+        admit = qwen3_live_benchmark._memory_admission_error
+        for memory in (None, {}, {"free_gb": True}, {"free_gb": float("nan")}, {"free_gb": 5.9}):
+            with self.subTest(memory=memory):
+                self.assertIsNotNone(admit(memory, 6.0))
+        self.assertIsNotNone(admit({"free_gb": 7.0, "commit_headroom_gb": 0.5}, 6.0))
+        self.assertIsNone(admit({"free_gb": 6.0}, 6.0))
+
+    def test_memory_floor_cannot_be_lowered_or_disabled(self):
+        for floor in (3.9, float("inf"), float("nan"), True):
+            with self.subTest(floor=floor), self.assertRaises(ValueError):
+                qwen3_live_benchmark.run_benchmark(min_free_ram_gb=floor)
+
+    def test_invalid_measurements_are_not_used_in_summary_calculations(self):
+        self.assertIsNone(_valid_measurement(True))
+        self.assertIsNone(_valid_measurement(-1))
+        self.assertIsNone(_valid_measurement(float("nan")))
+        self.assertIsNone(_valid_measurement(float("inf")))
+        self.assertEqual(_valid_measurement(0), 0)
+        results = [
+            {
+                "model": "qwen3:8b",
+                "workload": "business_summary",
+                "status": "completed",
+                "measurements": {
+                    "request_latency_ms": 10.0,
+                    "queue_wait_duration_ms": -5,
+                    "retry_delay_duration_ms": float("inf"),
+                    "model_calls": True,
+                    "system_memory_minimum_during_gb": float("nan"),
+                },
+            },
+            {
+                "model": "qwen3:8b",
+                "workload": "business_summary",
+                "status": "completed",
+                "measurements": {
+                    "request_latency_ms": 20.0,
+                    "queue_wait_duration_ms": 3.0,
+                    "retry_delay_duration_ms": 0.0,
+                    "model_calls": 1,
+                    "system_memory_minimum_during_gb": 4.0,
+                },
+            },
+        ]
+        summary = _performance_summary(results)[0]
+        self.assertEqual(summary["completed_samples"], 2)
+        self.assertEqual(summary["p50_request_latency_ms"], 10.0)
+        self.assertEqual(summary["mean_queue_wait_duration_ms"], 3.0)
+        self.assertEqual(summary["mean_retry_delay_duration_ms"], 0.0)
+        self.assertEqual(summary["model_calls"], 1)
+        self.assertEqual(summary["minimum_free_ram_gb"], 4.0)
 
     def test_percentiles_use_nearest_rank_and_withhold_p95_without_30_samples(self):
         self.assertEqual(_percentile([4.0, 1.0, 3.0, 2.0], 0.50), 2.0)

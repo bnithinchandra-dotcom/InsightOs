@@ -6,7 +6,7 @@ from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from fastapi.testclient import TestClient
+from tests.auth_support import authenticated_client
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -135,7 +135,7 @@ class UploadFlowTests(unittest.TestCase):
         ]
         for active_patch in self.patches:
             active_patch.start()
-        self.client = TestClient(main.app)
+        self.client = authenticated_client(self, main.app)
 
     def tearDown(self):
         for active_patch in reversed(self.patches):

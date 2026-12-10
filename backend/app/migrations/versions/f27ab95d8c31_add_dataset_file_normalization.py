@@ -37,12 +37,12 @@ def upgrade() -> None:
         "UPDATE dataset_files SET normalization_status = 'NotStarted' "
         "WHERE normalization_status IS NULL"
     )
-    op.alter_column("dataset_files", "normalization_status", nullable=False)
-    op.create_check_constraint(
-        "ck_dataset_files_normalization_status",
-        "dataset_files",
-        "normalization_status IN ('NotStarted', 'Processing', 'Ready', 'Failed')",
-    )
+    with op.batch_alter_table("dataset_files") as batch_op:
+        batch_op.alter_column("normalization_status", nullable=False)
+        batch_op.create_check_constraint(
+            "ck_dataset_files_normalization_status",
+            "normalization_status IN ('NotStarted', 'Processing', 'Ready', 'Failed')",
+        )
 
 
 def downgrade() -> None:
