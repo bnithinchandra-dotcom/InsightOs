@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -10,6 +11,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,12 +39,26 @@ class Conversation(Base):
             "processing_started_at IS NOT NULL)",
             name="ck_conversations_processing_state",
         ),
+        CheckConstraint(
+            "history_class IN ('normal', 'stream_test', 'legacy_unverified')",
+            name="ck_conversations_history_class",
+        ),
         Index("ix_conversations_updated_at", "updated_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"), index=True,
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="Active")
+    is_stream_test: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false(), default=False)
+    history_class: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'normal'"),
+        default="normal",
+    )
     project_id: Mapped[int | None] = mapped_column(
         ForeignKey("projects.id", ondelete="SET NULL"),
         nullable=True,

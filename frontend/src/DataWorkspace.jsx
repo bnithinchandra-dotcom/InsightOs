@@ -3,7 +3,6 @@ import {
   createDataset,
   createDatasetEda,
   createDashboard,
-  createLocalWorkspaceProfile,
   createProject,
   createMonthlyForecast,
   createSupervisedEvaluation,
@@ -22,6 +21,8 @@ import {
   uploadDatasetFile,
 } from './api'
 import { ChartCard } from './Dashboards'
+import DatasetTablePreview from './DatasetTablePreview'
+import { fileTables } from './datasetTables'
 
 const supportedFormats = '.csv, .tsv, .xlsx, .json, .parquet, .xml'
 import DataJourney, { FileTrack } from './DataJourney'
@@ -47,17 +48,15 @@ function libraryFileStatus(file) {
   return 'Uploaded'
 }
 
-function DataWorkspace({ page }) {
+function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
   const [profile, setProfile] = useState(null)
   const [profileConfigured, setProfileConfigured] = useState(false)
-  const [profileMessage, setProfileMessage] = useState('')
-  const [profileName, setProfileName] = useState('')
-  const [profileEmail, setProfileEmail] = useState('')
   const [projects, setProjects] = useState([])
-  const [projectId, setProjectId] = useState('')
+  const [projectId, setProjectId] = useState(String(initialProjectId ?? ''))
   const [datasets, setDatasets] = useState([])
   const [datasetId, setDatasetId] = useState('')
   const [files, setFiles] = useState([])
+  const [previewTableId, setPreviewTableId] = useState('')
   const [loadedFilesDatasetId, setLoadedFilesDatasetId] = useState('')
   const [filesError, setFilesError] = useState('')
   const [projectName, setProjectName] = useState('')
@@ -86,7 +85,7 @@ function DataWorkspace({ page }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [savedDashboardHref, setSavedDashboardHref] = useState('')
-  const selectedDatasetId = useRef('')
+  const selectedDatasetId = useRef(String(initialDatasetId ?? ''))
   const filesLoading = Boolean(datasetId) && loadedFilesDatasetId !== datasetId
 
   useEffect(() => {
@@ -99,7 +98,6 @@ function DataWorkspace({ page }) {
         if (controller.signal.aborted) return
         setProfileConfigured(workspace.configured)
         setProfile(workspace.profile)
-        setProfileMessage(workspace.message ?? '')
         setProjects(projectList)
         setProjectId((current) => (
           projectList.some((project) => String(project.id) === current)
@@ -227,37 +225,6 @@ function DataWorkspace({ page }) {
         setFilesError(errorMessage(requestError))
         setError(`File status could not be refreshed after ${action.toLowerCase()}: ${errorMessage(requestError)}`)
       }
-    }
-  }
-
-  async function handleCreateProfile(event) {
-    event.preventDefault()
-    setBusy('profile')
-    setError('')
-    setNotice('')
-    try {
-      const created = await createLocalWorkspaceProfile({
-        display_name: profileName,
-        email: profileEmail,
-      })
-      setProfile(created)
-      setProfileConfigured(true)
-      setNotice('Local workspace profile created. This is not an authenticated account.')
-      try {
-        const projectList = await getProjects()
-        setProjects(projectList)
-        setProjectId((current) => (
-          projectList.some((project) => String(project.id) === current)
-            ? current
-            : String(projectList[0]?.id ?? '')
-        ))
-      } catch (requestError) {
-        setError(`Profile created, but projects could not be loaded: ${errorMessage(requestError)}`)
-      }
-    } catch (requestError) {
-      setError(errorMessage(requestError))
-    } finally {
-      setBusy('')
     }
   }
 
@@ -735,6 +702,13 @@ function DataWorkspace({ page }) {
   }
 
   if (page === 'datasets' && !showTools) {
+    const previewTables = files.filter((file) => file.status === 'Ready').flatMap((file) => (
+      fileTables(file).map((table) => ({
+        ...table, fileId: file.id, datasetId, tableIndex: table.index,
+        name: `${file.filename} · ${table.name}`,
+      }))
+    ))
+    const preview = previewTables.find((table) => table.id === previewTableId) ?? previewTables[0]
     return (
       <section className="panel data-panel">
         <div className="data-panel-heading">
@@ -744,8 +718,7 @@ function DataWorkspace({ page }) {
           </div>
           <a className="button button-primary" href="#chat">Open chat</a>
         </div>
-        {(error || profileMessage) && <p className="data-alert data-alert-error" role="alert">{error || profileMessage}</p>}
-        {!profileConfigured && <a className="text-link" href="#projects">Set up the local workspace</a>}
+        {error && <p className="data-alert data-alert-error" role="alert">{error}</p>}
         {projects.length > 0 && (
           <label className="data-field">
             Project
@@ -790,6 +763,19 @@ function DataWorkspace({ page }) {
             </li>
           ))}
         </ul>
+        {preview && !filesLoading && (
+          <>
+            {previewTables.length > 1 && (
+              <label className="data-field">
+                Table to preview
+                <select value={preview.id} onChange={(event) => setPreviewTableId(event.target.value)}>
+                  {previewTables.map((table) => <option key={table.id} value={table.id}>{table.name}</option>)}
+                </select>
+              </label>
+            )}
+            <DatasetTablePreview key={preview.id} table={preview} />
+          </>
+        )}
         <button className="button button-secondary" type="button" onClick={() => setShowTools(true)}>
           Advanced dataset tools
         </button>
@@ -815,49 +801,9 @@ function DataWorkspace({ page }) {
         </p>
       )}
 
-      {!profileConfigured && (
-        <section className="panel data-panel">
-          <p className="eyebrow">First-time setup</p>
-          <h2>Create a local workspace profile</h2>
-          <p className="muted">
-            This local-only foundation has no sign-in or authentication. The profile is stored
-            in the existing InsightOS database and owns projects created in this workspace.
-          </p>
-          <form className="data-form" onSubmit={handleCreateProfile}>
-            <label>
-              Display name
-              <input
-                required
-                maxLength={255}
-                value={profileName}
-                onChange={(event) => setProfileName(event.target.value)}
-                autoComplete="name"
-              />
-            </label>
-            <label>
-              Email identity
-              <input
-                required
-                type="email"
-                maxLength={255}
-                value={profileEmail}
-                onChange={(event) => setProfileEmail(event.target.value)}
-                autoComplete="email"
-              />
-            </label>
-            <button className="button button-primary" type="submit" disabled={busy === 'profile'}>
-              {busy === 'profile' ? 'Creating profile…' : 'Create local profile'}
-            </button>
-          </form>
-        </section>
-      )}
-
-      {profileMessage && <p className="data-alert data-alert-error" role="alert">{profileMessage}</p>}
-
       {profileConfigured && profile && (
         <p className="data-profile-note">
-          Local workspace owner: <strong>{profile.display_name || profile.email}</strong>
-          <span>No authentication is configured.</span>
+          Signed in as <strong>{profile.display_name || profile.email}</strong>
         </p>
       )}
 
@@ -889,7 +835,7 @@ function DataWorkspace({ page }) {
             ) : profileConfigured ? (
               <p className="muted">No projects yet. Create one to organize uploaded datasets.</p>
             ) : (
-              <p className="muted">Create a local profile above before creating your first project.</p>
+              <p className="muted">Sign in before creating a project.</p>
             )}
             <form className="data-form data-inline-form" onSubmit={handleCreateProject}>
               <label>
@@ -974,7 +920,7 @@ function DataWorkspace({ page }) {
               <p className="muted">
                 {profileConfigured
                   ? 'Create a project before uploading a dataset.'
-                  : 'Set up the local profile above, then create a project to upload data.'}
+                  : 'Sign in and create a project to upload data.'}
               </p>
             )}
           </section>

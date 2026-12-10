@@ -2677,6 +2677,115 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
   line-height: 1.6;
 }
 
+.dashboard-report-section {
+  margin-top: 20px;
+}
+
+.dashboard-report-section > h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.dashboard-section-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  align-items: stretch;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.dashboard-section-chart-grid > div {
+  min-width: 0;
+}
+
+.dashboard-section-chart-grid.has-saved-layout {
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-auto-rows: 40px;
+}
+
+.dashboard-section-chart-grid.has-saved-layout > div:not(.dashboard-chart-placement) {
+  grid-column: span 6;
+  grid-row: span 6;
+}
+
+.dashboard-section-chart-grid .dashboard-chart-card {
+  height: auto;
+  min-height: 250px;
+}
+
+.dashboard-kpi-grid {
+  margin-top: 12px;
+}
+
+.dashboard-kpi-grid > div {
+  min-width: 0;
+}
+
+.dashboard-kpi-comparison {
+  font-size: 11px;
+}
+
+.dashboard-kpi-progress {
+  display: grid;
+  gap: 5px;
+  font-size: 10px;
+}
+
+.dashboard-kpi-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--dashboard-chart-color, #2563eb);
+}
+
+.dashboard-kpi-sparkline {
+  display: block;
+  width: 100%;
+  max-width: 120px;
+  height: 32px;
+}
+
+.dashboard-kpi-sparkline polyline {
+  fill: none;
+  stroke: var(--dashboard-chart-color, #2563eb);
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.dashboard-details-table-wrap {
+  margin-top: 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.dashboard-details-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  text-align: left;
+}
+
+.dashboard-details-table th,
+.dashboard-details-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.dashboard-details-table thead {
+  background: var(--surface-muted);
+}
+
+.dashboard-details-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.dashboard-details-value {
+  background: linear-gradient(90deg, var(--accent-soft) var(--value-fill), transparent var(--value-fill));
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .dashboard-chart-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -2724,6 +2833,16 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 .dashboard-chart-svg text {
   fill: var(--text-secondary);
   font-size: 9px;
+}
+
+.dashboard-donut-total {
+  fill: var(--text-primary) !important;
+  font-size: 12px !important;
+  font-weight: 700;
+}
+
+.dashboard-horizontal-bar-svg {
+  max-height: 420px;
 }
 
 .dashboard-pie-layout {
@@ -2813,6 +2932,79 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 .data-workspace {
   display: grid;
   gap: 14px;
+}
+
+.project-workspace {
+  display: grid;
+  gap: 18px;
+}
+
+.project-workspace-state {
+  padding: 18px;
+}
+
+.project-workspace-overview {
+  padding: 20px;
+}
+
+.project-workspace-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.project-workspace-heading h2 {
+  margin: 0;
+  font-size: 19px;
+}
+
+.project-workspace-heading .muted {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.project-workspace-heading nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.project-workspace-datasets {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.project-workspace-datasets h3 {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+
+.project-dataset-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project-dataset-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  font-size: 11px;
+}
+
+.project-workspace-conversation > h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
 }
 
 .data-panel {

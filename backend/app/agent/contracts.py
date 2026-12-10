@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from datetime import datetime, timezone
+from uuid import uuid4
 
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -14,6 +16,228 @@ AgentExecutionStatus = Literal[
     "blocked",
     "unsupported",
 ]
+
+
+AssistantStreamEventType = Literal[
+    "status",
+    "progress",
+    "tool_started",
+    "tool_completed",
+    "validation",
+    "text_delta",
+    "completed",
+    "error",
+    "cancelled",
+]
+
+ASSISTANT_STREAM_EVENT_MAX_BYTES = 16 * 1024
+ASSISTANT_STREAM_TOTAL_PAYLOAD_MAX_BYTES = 1 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class AssistantStreamEvent:
+    event_id: str
+    conversation_id: int
+    workflow_id: str | None
+    sequence: int
+    event_type: AssistantStreamEventType
+    payload: dict[str, Any]
+    timestamp: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_id, str) or not self.event_id:
+            raise ValueError("Assistant stream event_id must be a non-empty string.")
+        if isinstance(self.conversation_id, bool) or not isinstance(self.conversation_id, int):
+            raise ValueError("Assistant stream conversation_id must be an integer.")
+        if self.conversation_id <= 0:
+            raise ValueError("Assistant stream conversation_id must be positive.")
+        if self.workflow_id is not None and (
+            not isinstance(self.workflow_id, str) or not self.workflow_id
+        ):
+            raise ValueError("Assistant stream workflow_id must be a non-empty string or None.")
+        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int):
+            raise ValueError("Assistant stream sequence must be an integer.")
+        if self.sequence < 1:
+            raise ValueError("Assistant stream sequence must be positive.")
+        if not isinstance(self.event_type, str):
+            raise ValueError("Assistant stream event_type must be a string.")
+        if self.event_type not in {
+            "status",
+            "progress",
+            "tool_started",
+            "tool_completed",
+            "validation",
+            "completed",
+            "error",
+            "cancelled",
+        }:
+            raise ValueError("Assistant stream event_type is unsupported.")
+        if not isinstance(self.payload, dict):
+            raise ValueError("Assistant stream payload must be an object.")
+        unsafe_payload_keys = {
+            "content",
+            "text",
+            "thinking",
+            "raw",
+            "tool_arguments",
+            "tool_result",
+            "model_json",
+            "draft",
+            "analytics",
+        }
+        if set(self.payload).intersection(unsafe_payload_keys):
+            raise ValueError("Assistant stream payload contains an unsafe internal field.")
+        safe_payload_keys = {
+            "stage",
+            "status",
+            "code",
+            "message",
+            "tool",
+            "tool_status",
+            "validated",
+            "completed",
+            "duration_ms",
+        }
+        if not set(self.payload).issubset(safe_payload_keys):
+            raise ValueError("Assistant stream payload contains an unknown public field.")
+        for key, value in self.payload.items():
+            if key == "duration_ms":
+                valid = value is None or type(value) in (int, float) and value >= 0
+            elif key in {"validated", "completed"}:
+                valid = isinstance(value, bool)
+            else:
+                valid = isinstance(value, str)
+            if not valid:
+                raise ValueError("Assistant stream payload fields must contain public scalar metadata.")
+        if not isinstance(self.timestamp, str) or not self.timestamp:
+            raise ValueError("Assistant stream timestamp must be a non-empty string.")
+        try:
+            import json
+
+            encoded = json.dumps(
+                self.as_dict(),
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError) as error:
+            raise ValueError("Assistant stream event payload is not JSON-safe.") from error
+        if len(encoded) > ASSISTANT_STREAM_EVENT_MAX_BYTES:
+            raise ValueError("Assistant stream event exceeds the bounded event size.")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "conversation_id": self.conversation_id,
+            "workflow_id": self.workflow_id,
+            "sequence": self.sequence,
+            "event_type": self.event_type,
+            "payload": self.payload,
+            "timestamp": self.timestamp,
+        }
+
+
+class AssistantStreamEventEmitter:
+    TERMINAL_TYPES = frozenset({"completed", "error", "cancelled"})
+    SAFE_PAYLOAD_KEYS = frozenset({
+        "stage",
+        "status",
+        "code",
+        "message",
+        "tool",
+        "tool_status",
+        "validated",
+        "completed",
+        "duration_ms",
+    })
+    UNSAFE_PAYLOAD_KEYS = frozenset({
+        "content",
+        "text",
+        "thinking",
+        "raw",
+        "tool_arguments",
+        "tool_result",
+        "model_json",
+        "draft",
+        "analytics",
+    })
+
+    def __init__(
+        self,
+        *,
+        conversation_id: int,
+        workflow_id: str | None = None,
+    ) -> None:
+        if isinstance(conversation_id, bool) or not isinstance(conversation_id, int):
+            raise ValueError("Assistant stream conversation_id must be an integer.")
+        if conversation_id <= 0:
+            raise ValueError("Assistant stream conversation_id must be positive.")
+        self.conversation_id = conversation_id
+        self.workflow_id = workflow_id
+        self.sequence = 0
+        self._terminal_emitted = False
+        self._total_payload_bytes = 0
+
+    @property
+    def terminal_emitted(self) -> bool:
+        return self._terminal_emitted
+
+    def emit(
+        self,
+        event_type: AssistantStreamEventType,
+        payload: dict[str, Any] | None = None,
+    ) -> AssistantStreamEvent:
+        if event_type not in {
+            "status",
+            "progress",
+            "tool_started",
+            "tool_completed",
+            "validation",
+            "completed",
+            "error",
+            "cancelled",
+        }:
+            raise ValueError(
+                "text_delta is not supported by the safe assistant stream foundation."
+            )
+        if self._terminal_emitted:
+            raise RuntimeError("Only one terminal assistant stream event may be emitted.")
+        public_payload = payload.copy() if isinstance(payload, dict) else {} if payload is None else payload
+        if not isinstance(public_payload, dict):
+            raise ValueError("Assistant stream payload must be an object.")
+        if set(public_payload).intersection(self.UNSAFE_PAYLOAD_KEYS):
+            raise ValueError("Assistant stream payload contains an unsafe internal field.")
+        if not set(public_payload).issubset(self.SAFE_PAYLOAD_KEYS):
+            raise ValueError("Assistant stream payload contains an unknown public field.")
+        event = AssistantStreamEvent(
+            event_id=uuid4().hex,
+            conversation_id=self.conversation_id,
+            workflow_id=self.workflow_id,
+            sequence=self.sequence + 1,
+            event_type=event_type,
+            payload=public_payload,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            import json
+
+            payload_bytes = len(
+                json.dumps(
+                    public_payload,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+        except (TypeError, ValueError, UnicodeError) as error:
+            raise ValueError("Assistant stream payload is not JSON-safe.") from error
+        if self._total_payload_bytes + payload_bytes > ASSISTANT_STREAM_TOTAL_PAYLOAD_MAX_BYTES:
+            raise ValueError("Assistant stream exceeded its bounded total payload size.")
+        self._total_payload_bytes += payload_bytes
+        self.sequence = event.sequence
+        if event_type in self.TERMINAL_TYPES:
+            self._terminal_emitted = True
+        return event
 
 
 @dataclass(frozen=True)
@@ -72,6 +296,7 @@ class RequestTelemetry:
     cached_tokens: int | None = None
     output_tokens: int | None = None
     thinking_tokens: int | None = None
+    model_selection_duration_ms: float | None = None
     model_load_duration_ms: float | None = None
     queue_wait_duration_ms: float | None = None
     retry_delay_duration_ms: float | None = None
@@ -106,6 +331,7 @@ class RequestTelemetry:
             "cached_tokens": self.cached_tokens,
             "output_tokens": self.output_tokens,
             "thinking_tokens": self.thinking_tokens,
+            "model_selection_duration_ms": self.model_selection_duration_ms,
             "model_load_duration_ms": self.model_load_duration_ms,
             "queue_wait_duration_ms": self.queue_wait_duration_ms,
             "retry_delay_duration_ms": self.retry_delay_duration_ms,

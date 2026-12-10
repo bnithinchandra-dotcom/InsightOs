@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
+import sys
 import time
-from typing import Any, Protocol
-from urllib.parse import urlparse
+import asyncio
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Iterator, Protocol
 
 import httpx2
+from anyio import CancelScope, fail_after
 
 from app.agent.config import AgentSettings
+from app.agent.model_lifecycle import wait_for_owned_worker
 from app.agent.contracts import (
     ModelIdentity,
     ModelRequest,
@@ -24,10 +31,288 @@ from app.agent.contracts import (
 
 
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
+logger = logging.getLogger(__name__)
 _RESOURCE_FAILURE_PATTERN = re.compile(
     r"out of memory|memory allocation|failed to allocate|insufficient memory|not enough memory",
     re.IGNORECASE,
 )
+
+
+def _unique_json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _reject_nonstandard_json_constant(value: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {value}")
+
+
+@dataclass(frozen=True)
+class OllamaStreamChunk:
+    content: str = ""
+    thinking: str | None = None
+    done: bool = False
+    done_reason: str | None = None
+    usage: UsageMetadata = field(default_factory=UsageMetadata)
+
+
+class OllamaStreamChunkParser:
+    """Parse isolated Ollama NDJSON streams without changing buffered provider behavior."""
+
+    def __init__(
+        self,
+        *,
+        max_chunk_bytes: int = 512 * 1024,
+        max_record_bytes: int = 512 * 1024,
+        max_input_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+        max_output_bytes: int = 1024 * 1024,
+    ) -> None:
+        if min(max_chunk_bytes, max_record_bytes, max_input_bytes, max_output_bytes) <= 0:
+            raise ValueError("Ollama stream limits must be positive.")
+        self.max_chunk_bytes = max_chunk_bytes
+        self.max_record_bytes = max_record_bytes
+        self.max_input_bytes = max_input_bytes
+        self.max_output_bytes = max_output_bytes
+        self._buffer = bytearray()
+        self._output_bytes = 0
+        self._input_bytes = 0
+        self._done_seen = False
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._buffer.clear()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def feed(self, chunk: bytes | bytearray | str) -> list[OllamaStreamChunk]:
+        return list(self.iter_records(chunk))
+
+    def iter_records(self, chunk: bytes | bytearray | str) -> Iterator[OllamaStreamChunk]:
+        if self._cancelled:
+            raise ProviderError("provider_request_cancelled", "The Ollama stream was cancelled.")
+        if isinstance(chunk, str):
+            try:
+                raw = chunk.encode("utf-8")
+            except UnicodeError:
+                raise ProviderError("provider_response_invalid", "The Ollama stream returned invalid UTF-8.") from None
+        elif isinstance(chunk, (bytes, bytearray)):
+            raw = bytes(chunk)
+        else:
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream returned an invalid chunk type.",
+            )
+        if len(raw) > self.max_chunk_bytes:
+            raise ProviderError(
+                "provider_response_too_large",
+                "The Ollama stream returned an oversized network chunk.",
+            )
+        self._input_bytes += len(raw)
+        if self._input_bytes > self.max_input_bytes:
+            raise ProviderError(
+                "provider_response_too_large",
+                "The Ollama stream exceeded the bounded input size.",
+            )
+        self._buffer.extend(raw)
+        start = 0
+        while True:
+            newline = self._buffer.find(b"\n", start)
+            if newline < 0:
+                break
+            self._check_record_size(newline - start)
+            line = bytes(self._buffer[start:newline]).strip()
+            start = newline + 1
+            if not line:
+                continue
+            yield from self._parse_line(line)
+        del self._buffer[:start]
+        self._check_record_size(len(self._buffer))
+
+    def finish(self) -> list[OllamaStreamChunk]:
+        if self._cancelled:
+            raise ProviderError("provider_request_cancelled", "The Ollama stream was cancelled.")
+        final: list[OllamaStreamChunk] = []
+        if self._buffer.strip():
+            line = bytes(self._buffer).strip()
+            self._buffer.clear()
+            final = self._parse_line(line)
+            if not final:
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "The Ollama stream ended with an invalid final chunk.",
+                )
+        if not self._done_seen:
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream ended without a completion marker.",
+            )
+        return final
+
+    def _check_record_size(self, size: int) -> None:
+        if size > self.max_record_bytes:
+            raise ProviderError(
+                "provider_response_too_large",
+                "The Ollama stream returned an oversized JSON line.",
+            )
+
+    def _parse_line(self, line: bytes) -> list[OllamaStreamChunk]:
+        if self._done_seen:
+            raise ProviderError("provider_response_invalid", "The Ollama stream returned data after completion.")
+        try:
+            payload = json.loads(
+                line.decode("utf-8"),
+                object_pairs_hook=_unique_json_members,
+                parse_constant=_reject_nonstandard_json_constant,
+            )
+        except (ValueError, UnicodeError, RecursionError):
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream returned malformed JSON.",
+            ) from None
+        if not isinstance(payload, dict):
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream returned an invalid JSON object.",
+            )
+        usage = _usage(
+            payload,
+            input_key="prompt_eval_count",
+            output_key="eval_count",
+            cached_key="prompt_eval_cached",
+        )
+        telemetry = RequestTelemetry(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens)
+        error = payload.get("error")
+        if isinstance(error, str) and error:
+            raise ProviderError(
+                "provider_inference_failed",
+                "Ollama reported an inference failure.",
+                telemetry=telemetry,
+            )
+
+        content = ""
+        thinking = None
+        message = payload.get("message")
+        if message is not None:
+            if not isinstance(message, dict):
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "The Ollama stream returned an invalid message.",
+                )
+            raw_content = message.get("content")
+            if raw_content is not None:
+                if not isinstance(raw_content, str):
+                    raise ProviderError(
+                        "provider_response_invalid",
+                        "The Ollama stream returned invalid message content.",
+                    )
+                content = raw_content
+            raw_thinking = message.get("thinking")
+            if raw_thinking is not None:
+                if not isinstance(raw_thinking, str):
+                    raise ProviderError(
+                        "provider_response_invalid",
+                        "The Ollama stream returned invalid thinking content.",
+                    )
+                thinking = raw_thinking
+        try:
+            self._output_bytes += len(content.encode("utf-8")) + len((thinking or "").encode("utf-8"))
+        except UnicodeError:
+            raise ProviderError("provider_response_invalid", "The Ollama stream returned invalid Unicode text.") from None
+        if self._output_bytes > self.max_output_bytes:
+            raise ProviderError(
+                "provider_response_too_large", "The Ollama stream exceeded the bounded output size.", telemetry=telemetry,
+            )
+
+        done = payload.get("done")
+        if done is not None and not isinstance(done, bool):
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream returned an invalid completion marker.",
+                telemetry=telemetry,
+            )
+        done = bool(done)
+        if done:
+            self._done_seen = True
+        done_reason = payload.get("done_reason")
+        if done_reason is not None and not isinstance(done_reason, str):
+            raise ProviderError(
+                "provider_response_invalid",
+                "The Ollama stream returned an invalid completion reason.",
+                telemetry=telemetry,
+            )
+        return [
+            OllamaStreamChunk(
+                content=content,
+                thinking=thinking,
+                done=done,
+                done_reason=done_reason,
+                usage=usage,
+            )
+        ]
+
+
+class OllamaStreamAsyncReader:
+    """Mockable async transport adapter; it is not used by the buffered provider."""
+
+    def __init__(
+        self,
+        source: AsyncIterator[bytes | bytearray | str],
+        *,
+        timeout_seconds: float,
+        parser: OllamaStreamChunkParser | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError("Ollama stream timeout must be positive.")
+        self.source = source
+        self.timeout_seconds = timeout_seconds
+        self.parser = parser or OllamaStreamChunkParser()
+        self.deadline = deadline
+
+    async def __aiter__(self) -> AsyncIterator[OllamaStreamChunk]:
+        iterator = self.source.__aiter__()
+        loop = asyncio.get_running_loop()
+        deadline = self.deadline if self.deadline is not None else loop.time() + self.timeout_seconds
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ProviderError(
+                        "provider_timeout",
+                        "The Ollama stream exceeded its request deadline.",
+                    )
+                try:
+                    raw = await asyncio.wait_for(iterator.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    raise ProviderError(
+                        "provider_timeout",
+                        "The Ollama stream exceeded its request deadline.",
+                    ) from None
+                for item in self.parser.iter_records(raw):
+                    yield item
+            for item in self.parser.finish():
+                yield item
+        except (GeneratorExit, asyncio.CancelledError, ProviderError):
+            self.parser.cancel()
+            raise
+        finally:
+            close = getattr(iterator, "aclose", None)
+            if close is not None:
+                try:
+                    with CancelScope(shield=True):
+                        await close()
+                except Exception:
+                    # Cleanup must not replace the generation, timeout, or cancellation outcome.
+                    pass
 
 
 class ModelProvider(Protocol):
@@ -38,13 +323,32 @@ class ModelProvider(Protocol):
     def check_health(self) -> ProviderHealth: ...
 
 
+class StreamingModelProvider(ModelProvider, Protocol):
+    def stream_complete(
+        self,
+        request: ModelRequest,
+    ) -> AsyncIterator[OllamaStreamChunk]: ...
+
+
+def resolve_streaming_provider(provider: ModelProvider) -> StreamingModelProvider | None:
+    """Expose an opt-in streaming implementation without activating it."""
+    streaming = getattr(provider, "stream_complete", None)
+    if (
+        callable(streaming)
+        and getattr(provider, "capabilities", None) is not None
+        and provider.capabilities.streaming == "supported"
+    ):
+        return provider
+    return None
+
+
 def _tool_call_id(value: Any, fallback: str) -> str:
     if isinstance(value, str) and value and len(value) <= 128:
         return value
     return fallback
 
 
-def _parse_tool_calls(raw_calls: Any, *, openai_format: bool) -> tuple[ToolCall, ...]:
+def _parse_tool_calls(raw_calls: Any) -> tuple[ToolCall, ...]:
     if raw_calls is None:
         return ()
     if not isinstance(raw_calls, list) or len(raw_calls) > 32:
@@ -59,14 +363,9 @@ def _parse_tool_calls(raw_calls: Any, *, openai_format: bool) -> tuple[ToolCall,
                 "provider_response_invalid",
                 "The configured model returned an unsupported tool-call response.",
             )
-        if openai_format:
-            function = raw_call.get("function")
-            arguments = function.get("arguments") if isinstance(function, dict) else None
-            name = function.get("name") if isinstance(function, dict) else None
-        else:
-            function = raw_call.get("function")
-            arguments = function.get("arguments") if isinstance(function, dict) else None
-            name = function.get("name") if isinstance(function, dict) else None
+        function = raw_call.get("function")
+        arguments = function.get("arguments") if isinstance(function, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
         if isinstance(arguments, str):
             if len(arguments) > 32 * 1024:
                 raise ProviderError(
@@ -93,6 +392,14 @@ def _parse_tool_calls(raw_calls: Any, *, openai_format: bool) -> tuple[ToolCall,
             )
         )
     return tuple(parsed)
+
+
+def _finite_nonnegative_number(value: Any) -> float | int | None:
+   if isinstance(value, bool) or not isinstance(value, (int, float)):
+       return None
+   if not math.isfinite(value) or value < 0:
+       return None
+   return value
 
 
 def _usage(raw_usage: Any, *, input_key: str, output_key: str, cached_key: str | None = None, reasoning_key: str | None = None) -> UsageMetadata:
@@ -126,7 +433,7 @@ def _usage(raw_usage: Any, *, input_key: str, output_key: str, cached_key: str |
     )
 
 
-def _provider_message(raw_message: Any, *, openai_format: bool) -> ProviderMessage:
+def _provider_message(raw_message: Any) -> ProviderMessage:
     if not isinstance(raw_message, dict) or raw_message.get("role") != "assistant":
         raise ProviderError(
             "provider_response_invalid",
@@ -140,7 +447,7 @@ def _provider_message(raw_message: Any, *, openai_format: bool) -> ProviderMessa
             "provider_response_invalid",
             "The configured model returned an invalid response.",
         )
-    thinking = raw_message.get("thinking") if not openai_format else None
+    thinking = raw_message.get("thinking")
     if thinking is not None and (
         not isinstance(thinking, str) or len(thinking) > 64 * 1024
     ):
@@ -149,20 +456,10 @@ def _provider_message(raw_message: Any, *, openai_format: bool) -> ProviderMessa
             "The configured model returned an invalid response.",
         )
     raw_calls = raw_message.get("tool_calls")
-    if openai_format and isinstance(raw_calls, list):
-        raw_calls = [
-            {
-                "id": item.get("id"),
-                "function": item.get("function"),
-            }
-            if isinstance(item, dict)
-            else item
-            for item in raw_calls
-        ]
     return ProviderMessage(
         role="assistant",
         content=content,
-        tool_calls=_parse_tool_calls(raw_calls, openai_format=openai_format),
+        tool_calls=_parse_tool_calls(raw_calls),
         thinking=thinking,
     )
 
@@ -467,13 +764,48 @@ class OllamaProvider(_HttpProvider):
                 "provider_response_invalid",
                 "Ollama returned an invalid resident-model list.",
             )
-        names = {
-            name
-            for item in models
-            if isinstance(item, dict)
-            for name in (item.get("name"), item.get("model"))
-            if isinstance(name, str) and name
-        }
+        names: set[str] = set()
+        for item in models:
+            if not isinstance(item, dict):
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned an invalid resident-model entry.",
+                )
+            name = item.get("name")
+            model = item.get("model")
+            name_valid = isinstance(name, str) and bool(name.strip())
+            model_valid = isinstance(model, str) and bool(model.strip())
+            if not name_valid and not model_valid:
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned an invalid resident-model entry.",
+                )
+            if name is not None and not name_valid:
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned an invalid resident-model entry.",
+                )
+            if model is not None and not model_valid:
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned an invalid resident-model entry.",
+                )
+            if name_valid and model_valid and name.strip() != model.strip():
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned inconsistent resident-model entries.",
+                )
+            candidate = name if name_valid else model
+            if (
+                not isinstance(candidate, str)
+                or not candidate.strip()
+                or len(candidate) > 512
+            ):
+                raise ProviderError(
+                    "provider_response_invalid",
+                    "Ollama returned an invalid resident-model entry.",
+                )
+            names.add(candidate.strip())
         return frozenset(names)
 
     def unload_model(self, model: str) -> None:
@@ -494,6 +826,11 @@ class OllamaProvider(_HttpProvider):
             timeout_seconds=self.settings.timeout_seconds,
         )
         self._raise_lifecycle_error(payload, "release")
+        if payload.get("done") is not True or payload.get("done_reason") != "unload":
+            raise ProviderError(
+                "provider_model_release_unverified",
+                "Ollama did not acknowledge model release.",
+            )
 
     @staticmethod
     def _raise_lifecycle_error(payload: dict[str, Any], action: str) -> None:
@@ -503,6 +840,183 @@ class OllamaProvider(_HttpProvider):
                 "provider_model_lifecycle_failed",
                 f"Ollama could not complete model {action}.",
             )
+
+    async def stream_complete(
+        self,
+        request: ModelRequest,
+    ) -> AsyncIterator[OllamaStreamChunk]:
+        self._validate_request_capabilities(request)
+        if not isinstance(request.model, str) or not request.model.strip():
+            raise ProviderError(
+                "provider_not_configured",
+                "Configure a model before using the local model provider.",
+            )
+
+        configured_num_ctx = getattr(self.settings, "num_ctx", None)
+        request_num_ctx = request.context_token_limit
+        num_ctx = (
+            min(configured_num_ctx, request_num_ctx)
+            if isinstance(configured_num_ctx, int)
+            and configured_num_ctx > 0
+            and isinstance(request_num_ctx, int)
+            and request_num_ctx > 0
+            else request_num_ctx
+            if isinstance(request_num_ctx, int)
+            and request_num_ctx > 0
+            else configured_num_ctx
+        )
+        options = {"num_predict": request.max_output_tokens}
+        if isinstance(num_ctx, int) and num_ctx > 0:
+            options["num_ctx"] = num_ctx
+        thinking_option = (
+            {"think": request.reasoning_enabled}
+            if request.model.casefold().startswith("qwen3")
+            else {}
+        )
+        payload = {
+            "model": request.model,
+            "messages": [
+                _ollama_message_dict(message) for message in request.messages
+            ],
+            "tools": list(request.tools),
+            "stream": True,
+            "options": options,
+            "keep_alive": 0,
+            **thinking_option,
+        }
+        timeout = (
+            request.timeout_seconds
+            if isinstance(request.timeout_seconds, (int, float))
+            and request.timeout_seconds > 0
+            else self.settings.timeout_seconds
+        )
+
+        deadline = asyncio.get_running_loop().time() + timeout
+        transport = AsyncExitStack()
+        try:
+            async with asyncio.timeout_at(deadline):
+                client = await transport.enter_async_context(httpx2.AsyncClient(
+                    timeout=timeout,
+                    transport=self.transport,
+                    follow_redirects=False,
+                ))
+                response = await transport.enter_async_context(client.stream(
+                    "POST",
+                    f"{self.settings.base_url}/api/chat",
+                    headers={},
+                    json=payload,
+                ))
+            if response.status_code == 429:
+                raise ProviderError(
+                    "provider_rate_limited",
+                    "The configured model provider is rate limiting requests.",
+                    retryable=True,
+                )
+            if response.status_code in {401, 403}:
+                raise ProviderError(
+                    "provider_authentication_failed",
+                    "The configured model provider rejected its credentials.",
+                )
+            if response.status_code == 404:
+                raise ProviderError(
+                    "provider_model_unavailable",
+                    "The configured Ollama model is unavailable.",
+                )
+            if response.status_code >= 500:
+                async with asyncio.timeout_at(deadline):
+                    error_text = await self._async_error_response_text(response)
+                if _RESOURCE_FAILURE_PATTERN.search(error_text):
+                    raise ProviderError(
+                        "provider_resource_exhausted",
+                        "The configured model runtime lacks sufficient memory for this request.",
+                    )
+                raise ProviderError(
+                    "provider_inference_failed",
+                    "Ollama could not generate a streamed response.",
+                )
+            if not response.is_success:
+                raise ProviderError(
+                    "provider_request_rejected",
+                    "The configured model provider rejected the request.",
+                )
+
+            async def byte_source():
+                async for chunk in response.aiter_bytes():
+                    yield chunk
+
+            reader = OllamaStreamAsyncReader(
+                byte_source(),
+                timeout_seconds=timeout,
+                deadline=deadline,
+            )
+            iterator = reader.__aiter__()
+            transport.push_async_callback(iterator.aclose)
+            async for chunk in iterator:
+                yield chunk
+        except (httpx2.ConnectTimeout, httpx2.PoolTimeout):
+            raise ProviderError(
+                "provider_not_dispatched",
+                "A connection to the configured model provider could not be established.",
+                retryable=True,
+            ) from None
+        except httpx2.ConnectError:
+            raise ProviderError(
+                "provider_not_dispatched",
+                "A connection to the configured model provider could not be established.",
+                retryable=True,
+            ) from None
+        except (httpx2.TimeoutException, TimeoutError):
+            raise ProviderError(
+                "provider_timeout",
+                "The configured model did not respond before the request timed out.",
+                retryable=False,
+            ) from None
+        except httpx2.RequestError:
+            raise ProviderError(
+                "provider_unavailable",
+                "The configured model provider is unavailable.",
+                retryable=False,
+            ) from None
+        finally:
+            primary_error = sys.exception()
+
+            async def close_transport():
+                with fail_after(timeout):
+                    await transport.aclose()
+
+            # A second raw Task.cancel() cannot interrupt the owned close task.
+            cleanup = asyncio.create_task(close_transport())
+            try:
+                cancellation = await wait_for_owned_worker(cleanup)
+                cleanup.result()
+            except Exception as error:
+                logger.warning("Ollama stream cleanup failed (%s)", type(error).__name__)
+                if primary_error is None:
+                    raise ProviderError(
+                        "provider_stream_cleanup_failed", "The Ollama stream could not be closed cleanly."
+                    ) from None
+            else:
+                if cancellation is not None and primary_error is None:
+                    raise cancellation
+
+    async def _async_error_response_text(self, response: Any) -> str:
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            remaining = 4096 - len(body)
+            if remaining <= 0:
+                break
+            body.extend(chunk[:remaining])
+        try:
+            parsed = json.loads(
+                body,
+                object_pairs_hook=_unique_json_members,
+                parse_constant=_reject_nonstandard_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError):
+            return body.decode("utf-8", errors="replace")
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            return parsed["error"]
+        return ""
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         self._validate_request_capabilities(request)
@@ -573,7 +1087,7 @@ class OllamaProvider(_HttpProvider):
                     incomplete=True,
                 ),
             )
-        message = _provider_message(payload.get("message"), openai_format=False)
+        message = _provider_message(payload.get("message"))
         if not message.tool_calls and not message.content.strip():
             raise ProviderError(
                 "provider_response_invalid",
@@ -606,20 +1120,17 @@ class OllamaProvider(_HttpProvider):
         model_load_duration_ms = payload.get("load_duration")
         prompt_eval_duration_ms = (
             prompt_eval_duration_ms / 1_000_000
-            if isinstance(prompt_eval_duration_ms, (int, float))
-            and prompt_eval_duration_ms >= 0
+            if _finite_nonnegative_number(prompt_eval_duration_ms) is not None
             else None
         )
         generation_duration_ms = (
             generation_duration_ms / 1_000_000
-            if isinstance(generation_duration_ms, (int, float))
-            and generation_duration_ms >= 0
+            if _finite_nonnegative_number(generation_duration_ms) is not None
             else None
         )
         model_load_duration_ms = (
             model_load_duration_ms / 1_000_000
-            if isinstance(model_load_duration_ms, (int, float))
-            and model_load_duration_ms >= 0
+            if _finite_nonnegative_number(model_load_duration_ms) is not None
             else None
         )
         tokens_per_second = (
@@ -653,199 +1164,10 @@ class OllamaProvider(_HttpProvider):
         )
 
 
-class OpenAICompatibleProvider(_HttpProvider):
-    capabilities = ProviderCapabilities(
-        text_generation="supported",
-        tool_calling="supported",
-        structured_output="supported",
-        streaming="unsupported",
-        local_inference="unverified",
-    )
-
-    def _endpoint(self, resource: str) -> str:
-        base_url = self.settings.base_url
-        if base_url is None:
-            raise ProviderError(
-                "provider_configuration_invalid",
-                "OPENAI_COMPATIBLE_BASE_URL must be configured.",
-            )
-        hostname = (urlparse(base_url).hostname or "").lower().rstrip(".")
-        if hostname == "openai.com" or hostname.endswith(".openai.com"):
-            raise ProviderError(
-                "provider_configuration_invalid",
-                "The generic compatible adapter cannot target OpenAI's hosted service; configure a local or self-hosted endpoint.",
-            )
-        base_url = base_url.removesuffix("/chat/completions").rstrip("/")
-        if base_url.endswith(f"/{resource}"):
-            return base_url
-        return f"{base_url}/{resource}"
-
-    def _headers(self) -> dict[str, str]:
-        if not self.settings.api_key:
-            raise ProviderError(
-                "provider_not_configured",
-                "Configure OPENAI_COMPATIBLE_API_KEY before using this provider.",
-            )
-        return {"Authorization": f"Bearer {self.settings.api_key}"}
-
-    def check_health(self) -> ProviderHealth:
-        if not self.settings.model:
-            raise ProviderError(
-                "provider_not_configured",
-                "Configure OPENAI_COMPATIBLE_MODEL before using this provider.",
-            )
-        payload = self._get(self._endpoint("models"), self._headers())
-        models = payload.get("data")
-        if not isinstance(models, list):
-            raise ProviderError(
-                "provider_response_invalid",
-                "The configured model provider returned an invalid model list.",
-            )
-        available = any(
-            isinstance(item, dict) and item.get("id") == self.settings.model
-            for item in models
-        )
-        return ProviderHealth(
-            status="healthy" if available else "unavailable",
-            model_identity=(
-                ModelIdentity(
-                    provider="openai_compatible",
-                    model=self.settings.model,
-                )
-                if available
-                else None
-            ),
-            capabilities=self.capabilities,
-        )
-
-    def complete(self, request: ModelRequest) -> ModelResponse:
-        self._validate_request_capabilities(request)
-        if isinstance(request.response_format, dict):
-            raise ProviderError(
-                "provider_capability_unverified",
-                "The configured OpenAI-compatible provider has not been verified for JSON Schema constrained output; use JSON-only mode instead.",
-            )
-        if (
-            not isinstance(request.model, str)
-            or not request.model.strip()
-            or not self.settings.api_key
-        ):
-            raise ProviderError(
-                "provider_not_configured",
-                "A model and API key are required for the OpenAI-compatible provider.",
-            )
-        endpoint = self._endpoint("chat/completions")
-        start = time.perf_counter()
-        payload = self._post_for_request(
-            request,
-            endpoint,
-            {
-                "model": request.model,
-                "messages": [_message_dict(message) for message in request.messages],
-                "tools": list(request.tools),
-                "tool_choice": "auto",
-                "max_tokens": request.max_output_tokens,
-                **(
-                    {"response_format": {"type": "json_object"}}
-                    if request.response_format == "json"
-                    else {}
-                ),
-            },
-            {"Authorization": f"Bearer {self.settings.api_key}"},
-        )
-        request_duration_ms = (time.perf_counter() - start) * 1000.0
-        choices = payload.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError(
-                "provider_response_invalid",
-                "The configured model returned an invalid response.",
-                telemetry=RequestTelemetry(
-                    provider="openai_compatible",
-                    model=request.model,
-                    request_duration_ms=request_duration_ms,
-                    finish_reason="invalid_response",
-                    failure_reason="invalid_response",
-                    incomplete=True,
-                ),
-            )
-        choice = choices[0]
-        message = _provider_message(choice.get("message"), openai_format=True)
-        if not message.tool_calls and not message.content.strip():
-            raise ProviderError(
-                "provider_response_invalid",
-                "The configured model returned an empty response.",
-                telemetry=RequestTelemetry(
-                    provider="openai_compatible",
-                    model=request.model,
-                    request_duration_ms=request_duration_ms,
-                    finish_reason=str(choice.get("finish_reason") or "empty"),
-                    failure_reason="empty_response",
-                    incomplete=True,
-                ),
-            )
-        usage = _usage(
-            payload.get("usage"),
-            input_key="prompt_tokens",
-            output_key="completion_tokens",
-        )
-        if isinstance(payload.get("usage"), dict):
-            details = payload["usage"].get("prompt_tokens_details")
-            if isinstance(details, dict):
-                cached = details.get("cached_tokens")
-                if (
-                    isinstance(cached, int)
-                    and not isinstance(cached, bool)
-                    and cached >= 0
-                ):
-                    usage = UsageMetadata(
-                        input_tokens=usage.input_tokens,
-                        output_tokens=usage.output_tokens,
-                        cached_tokens=cached,
-                        reasoning_tokens=None,
-                    )
-            completion_details = payload["usage"].get("completion_tokens_details")
-            if isinstance(completion_details, dict):
-                reasoning_tokens = completion_details.get("reasoning_tokens")
-                if (
-                    isinstance(reasoning_tokens, int)
-                    and not isinstance(reasoning_tokens, bool)
-                    and reasoning_tokens >= 0
-                ):
-                    usage = UsageMetadata(
-                        input_tokens=usage.input_tokens,
-                        output_tokens=usage.output_tokens,
-                        cached_tokens=usage.cached_tokens,
-                        reasoning_tokens=reasoning_tokens,
-                    )
-        tokens_per_second = None
-        if usage.output_tokens is not None and request_duration_ms > 0:
-            tokens_per_second = usage.output_tokens / (request_duration_ms / 1000.0)
-        return ModelResponse(
-            message=message,
-            finish_reason=str(choice.get("finish_reason") or "stop"),
-            usage=usage,
-            telemetry=RequestTelemetry(
-                provider="openai_compatible",
-                model=request.model,
-                input_tokens=usage.input_tokens,
-                cached_tokens=usage.cached_tokens,
-                output_tokens=usage.output_tokens,
-                request_duration_ms=request_duration_ms,
-                tokens_per_second=tokens_per_second,
-                tool_calls=len(message.tool_calls),
-                finish_reason=str(choice.get("finish_reason") or "stop"),
-                incomplete=str(choice.get("finish_reason") or "").lower()
-                in {"length", "max_tokens"},
-            ),
-        )
-
-
 def create_provider(settings: AgentSettings, *, transport=None) -> ModelProvider:
     if settings.provider == "ollama":
         return OllamaProvider(settings, transport=transport)
-    if settings.provider == "openai_compatible":
-        return OpenAICompatibleProvider(settings, transport=transport)
     raise ProviderError(
         "provider_not_configured",
-        "No model provider is configured. Configure Ollama or an OpenAI-compatible provider to use the assistant.",
+        "No model provider is configured. Configure Ollama to use the assistant.",
     )

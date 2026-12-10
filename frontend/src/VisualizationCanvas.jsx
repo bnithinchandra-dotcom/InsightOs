@@ -1,4 +1,5 @@
 import { ChartCard } from './Dashboards'
+import DatasetTablePreview from './DatasetTablePreview'
 
 export default function VisualizationCanvas({
   artifacts,
@@ -10,6 +11,8 @@ export default function VisualizationCanvas({
   onReturnToConversation,
   onOpenDataExplorer,
   dataExplorerOpen,
+  onOpenAssistant,
+  assistantOpen = true,
 }) {
   const activeArtifact = artifacts.find((artifact) => artifact.id === activeArtifactId)
     ?? artifacts[artifacts.length - 1]
@@ -32,8 +35,19 @@ export default function VisualizationCanvas({
               Open Data Explorer
             </button>
           )}
-          <button type="button" className="button button-secondary" onClick={onReturnToConversation}>
-            Conversation
+          {!assistantOpen && (
+            <button type="button" className="button button-secondary" onClick={onOpenAssistant}>
+              Open Assistant
+            </button>
+          )}
+          <button
+            type="button"
+            className="adaptive-icon-button"
+            aria-label="Close workspace"
+            title="Close workspace and return to chat"
+            onClick={onReturnToConversation}
+          >
+            <span aria-hidden="true">×</span>
           </button>
         </div>
       </header>
@@ -53,9 +67,10 @@ export default function VisualizationCanvas({
           ) : (
             <p className="adaptive-panel-empty">Column details are not present in the available dataset metadata.</p>
           )}
-          <p className="adaptive-preview-unavailable">
-            Row preview is not provided by the current dataset API. No sample records are being inferred.
-          </p>
+          <DatasetTablePreview
+            key={`${selectedTable.datasetId}/${selectedTable.fileId}/${selectedTable.tableIndex}`}
+            table={selectedTable}
+          />
           {conversationScopeFixed && (
             <p className="adaptive-scope-notice" role="note">
               This table selection is for inspection only; it does not change the active conversation&apos;s data scope.
@@ -85,6 +100,11 @@ export default function VisualizationCanvas({
           )}
           {activeArtifact && (
             <article className="adaptive-artifact">
+              {activeArtifact.dashboardId && (
+                <a className="button button-secondary" href={`#dashboards?dashboardId=${encodeURIComponent(activeArtifact.dashboardId)}`}>
+                  Open saved dashboard
+                </a>
+              )}
               {activeArtifact.reference && (
                 <button
                   className="button button-secondary adaptive-artifact-save"

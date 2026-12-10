@@ -5,8 +5,10 @@ import os
 import threading
 import time
 from dataclasses import dataclass, replace
+from contextlib import nullcontext
 from typing import Callable, Literal
 
+from app.agent.account_budget import account_generation
 from app.agent.config import (
     MAX_HISTORY_MESSAGES,
     MAX_OUTPUT_TOKENS,
@@ -119,8 +121,10 @@ class AgentModelRouter:
         telemetry_callback: Callable[[RequestTelemetry], None] | None = None,
         model_lifecycle: ModelLifecycleManager | None = None,
         manage_model_lifecycle: bool = False,
+        account_owner_id: int | None = None,
     ) -> None:
         self._settings = settings
+        self._account_owner_id = account_owner_id
         self._provider = provider
         self._model_overrides = model_overrides or {}
         self._workflow_budget = workflow_budget or WorkflowTokenBudget(
@@ -139,17 +143,9 @@ class AgentModelRouter:
             )
         ):
             if isinstance(provider, OllamaProvider):
-                lifecycle_key = "|".join(
-                    (
-                        settings.provider,
-                        settings.base_url or "",
-                        str(settings.timeout_seconds),
-                        str(settings.num_ctx or ""),
-                    )
-                )
                 self._model_lifecycle = process_model_lifecycle(
                     provider,
-                    lifecycle_key,
+                    settings.base_url.rstrip("/"),
                 )
             else:
                 self._model_lifecycle = ModelLifecycleManager(provider)
@@ -177,8 +173,7 @@ class AgentModelRouter:
                 "provider_configuration_invalid",
                 f"The configured model identifier for {role} is too long.",
             )
-        # Registry gate: only applies to the Ollama provider.
-        # OpenAI-compatible providers manage their own model namespaces.
+        # Registry gate applies to the Ollama-only local provider.
         if self._settings.provider == "ollama":
             entry = REGISTRY.require_eligible(model, role)
             if warn_candidate and entry.validation_status == "candidate":
@@ -199,7 +194,9 @@ class AgentModelRouter:
         role: AgentRole,
         request: ModelRequest,
     ) -> RoutedCompletion:
+        selection_started = time.perf_counter()
         model = self.model_for(role)
+        model_selection_ms = (time.perf_counter() - selection_started) * 1000.0
         category = request.task_category or "lightweight"
         profile = resolve_task_budget(
             category,
@@ -213,6 +210,14 @@ class AgentModelRouter:
         output_limit = self._workflow_budget.reserve_output(
             requested_tokens,
             is_final=request.is_final,
+        )
+        context_limit = profile.context_tokens
+        if request.context_token_limit is not None and request.context_token_limit > 0:
+            context_limit = min(context_limit, request.context_token_limit)
+        configured_context = (
+            min(self._settings.num_ctx, context_limit)
+            if self._settings.num_ctx is not None
+            else None
         )
         bounded_request = replace(
             request,
@@ -228,7 +233,7 @@ class AgentModelRouter:
                 and profile.reasoning_allowed
                 and request.response_format is None
             ),
-            context_token_limit=profile.context_tokens,
+            context_token_limit=context_limit,
         )
         message_limit = min(
             self._settings.max_history_messages,
@@ -257,16 +262,17 @@ class AgentModelRouter:
                 agent_role=role,
                 workflow_id=request.workflow_id,
                 task_category=category,
+                model_selection_duration_ms=model_selection_ms,
                 retries=0,
                 request_duration_ms=(time.perf_counter() - started) * 1000.0,
                 queue_wait_duration_ms=(time.perf_counter() - started) * 1000.0,
-                failure_reason="provider_timeout",
+                failure_reason="provider_queue_timeout",
                 incomplete=True,
                 context_truncation=request.context_truncated,
             )
             self._emit(failure)
             raise ProviderError(
-                "provider_timeout",
+                "provider_queue_timeout",
                 "The model request timed out waiting for an available inference slot.",
                 retryable=True,
                 telemetry=failure,
@@ -300,12 +306,9 @@ class AgentModelRouter:
                     "agent_role": role,
                     "workflow_id": request.workflow_id,
                     "task_category": category,
-                    "context_allocation_tokens": profile.context_tokens,
-                    "configured_context_tokens": (
-                        min(self._settings.num_ctx, profile.context_tokens)
-                        if self._settings.num_ctx is not None
-                        else None
-                    ),
+                    "context_allocation_tokens": context_limit,
+                    "configured_context_tokens": configured_context,
+                    "model_selection_duration_ms": model_selection_ms,
                     "output_token_limit": output_limit,
                     "request_duration_ms": elapsed_ms,
                     "retries": error_telemetry.retries or 0,
@@ -339,12 +342,9 @@ class AgentModelRouter:
                 agent_role=role,
                 workflow_id=request.workflow_id,
                 task_category=category,
-                context_allocation_tokens=profile.context_tokens,
-                configured_context_tokens=(
-                    min(self._settings.num_ctx, profile.context_tokens)
-                    if self._settings.num_ctx is not None
-                    else None
-                ),
+                context_allocation_tokens=context_limit,
+                configured_context_tokens=configured_context,
+                model_selection_duration_ms=model_selection_ms,
                 output_token_limit=bounded_request.max_output_tokens,
                 request_duration_ms=elapsed_ms,
                 retries=retries,
@@ -382,12 +382,9 @@ class AgentModelRouter:
             agent_role=role,
             workflow_id=request.workflow_id,
             task_category=category,
-            context_allocation_tokens=profile.context_tokens,
-            configured_context_tokens=(
-                min(self._settings.num_ctx, profile.context_tokens)
-                if self._settings.num_ctx is not None
-                else None
-            ),
+            context_allocation_tokens=context_limit,
+            configured_context_tokens=configured_context,
+            model_selection_duration_ms=model_selection_ms,
             output_token_limit=bounded_request.max_output_tokens,
             input_tokens=response.usage.input_tokens,
             cached_tokens=response.usage.cached_tokens,
@@ -439,11 +436,25 @@ class AgentModelRouter:
                 )
             attempt_request = replace(request, timeout_seconds=remaining)
             try:
-                if self._model_lifecycle is None:
-                    response = self._provider.complete(attempt_request)
-                else:
-                    with self._model_lifecycle.generation_lease(model):
-                        response = self._provider.complete(attempt_request)
+                with (
+                    account_generation(self._account_owner_id)
+                    if self._account_owner_id is not None else nullcontext()
+                ) as meter:
+                    with (
+                        self._model_lifecycle.generation_lease(model)
+                        if self._model_lifecycle is not None else nullcontext()
+                    ):
+                        try:
+                            response = self._provider.complete(attempt_request)
+                        except ProviderError as error:
+                            if meter is not None and error.telemetry is not None:
+                                meter(UsageMetadata(
+                                    input_tokens=error.telemetry.input_tokens,
+                                    output_tokens=error.telemetry.output_tokens,
+                                ))
+                            raise
+                        if meter is not None:
+                            meter(response.usage, unmetered_output=attempt_request.max_output_tokens)
                 return response, retries, retry_delay_ms
             except ProviderError as error:
                 cleanup_safe = (

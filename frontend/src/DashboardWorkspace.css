@@ -9,6 +9,37 @@
   margin: 0 0 12px;
 }
 
+.dashboard-pdf-copy {
+  position: fixed;
+  inset: 0 auto auto -12000px;
+  width: 1000px;
+  padding: 20px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+.dashboard-pdf-copy > h2 {
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+
+.dashboard-pdf-copy.dashboard-studio-canvas .dashboard-chart-grid,
+.dashboard-pdf-copy .sales-charts {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: auto;
+}
+
+.dashboard-pdf-copy .dashboard-chart-svg text,
+.dashboard-pdf-copy .sales-plot text {
+  fill: var(--text-primary);
+  font-size: 13px;
+}
+
+.dashboard-pdf-copy .dashboard-chart-placement {
+  grid-area: auto !important;
+}
+
 .dashboard-studio-panel-controls {
   display: flex;
   flex-wrap: wrap;
@@ -98,7 +129,7 @@
   border: 0;
 }
 
-.dashboard-studio-canvas .dashboard-chart-grid:has(> .dashboard-chart-card) {
+.dashboard-studio-canvas:not(.dashboard-pdf-copy) .dashboard-chart-grid:has(> .dashboard-chart-card) {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
   grid-auto-rows: auto;
 }

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.auth import Principal
+
 import json
 import logging
 import re
@@ -127,9 +129,20 @@ class MultiDatasetRecommendationArguments(StrictArguments):
 
 
 class MultiDatasetAnalysisArguments(MultiDatasetRecommendationArguments):
-    joins: list[MultiDatasetJoinArguments] = Field(min_length=1, max_length=3)
+    sources: list[MultiDatasetSourceArguments] = Field(min_length=1, max_length=4)
+    joins: list[MultiDatasetJoinArguments] = Field(min_length=0, max_length=3)
     dimensions: list[MultiDatasetKeyArguments] = Field(default_factory=list, max_length=16)
     metrics: list[MultiDatasetMetricArguments] = Field(min_length=1, max_length=16)
+
+
+class SingleSourceAnalysisArguments(StrictArguments):
+    source: MultiDatasetSourceArguments
+    operation: Literal[
+        "overview", "missing", "duplicates", "sum", "average",
+        "minimum", "maximum", "distribution", "date_range", "monthly_count",
+    ]
+    column: StrictStr | None = Field(default=None, min_length=1, max_length=255)
+    limit: StrictInt | None = Field(default=None, ge=1, le=100)
 
 
 class ChartSpecificationArguments(StrictArguments):
@@ -141,6 +154,8 @@ class ChartSpecificationArguments(StrictArguments):
 
 
 class EvidenceReportArguments(MultiDatasetAnalysisArguments):
+    sources: list[MultiDatasetSourceArguments] = Field(min_length=2, max_length=4)
+    joins: list[MultiDatasetJoinArguments] = Field(min_length=1, max_length=3)
     charts: list[ChartSpecificationArguments] = Field(default_factory=list, max_length=8)
 
 
@@ -168,7 +183,7 @@ class ToolDefinition:
     label: str
     description: str
     arguments_model: type[StrictArguments]
-    execute: Callable[[dict[str, Any]], ToolResult]
+    execute: Callable[..., ToolResult]
     engine_operation: bool = False
     capability: str = "readonly_agent_tool"
     analytics_scope: str | None = None
@@ -392,24 +407,25 @@ def _main():
     return main
 
 
-def _list_projects(_arguments: dict[str, Any]) -> ToolResult:
+def _list_projects(_arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
-    return _call_api_tool(main.list_projects, name="list_projects")
+    return _call_api_tool(main.list_projects, name="list_projects", owner=owner)
 
 
-def _list_datasets(arguments: dict[str, Any]) -> ToolResult:
+def _list_datasets(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     return _call_api_tool(
         main.list_project_datasets,
         arguments["project_id"],
         name="list_datasets",
+        owner=owner,
     )
 
 
-def _list_files(arguments: dict[str, Any]) -> ToolResult:
+def _list_files(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     try:
-        files = main.list_dataset_files(arguments["dataset_id"])
+        files = main.list_dataset_files(arguments["dataset_id"], owner=owner)
     except HTTPException as error:
         code, message = _http_detail(error)
         return ToolResult(status="failed", summary=message, error_code=code)
@@ -428,13 +444,14 @@ def _list_files(arguments: dict[str, Any]) -> ToolResult:
     )
 
 
-def _get_profile(arguments: dict[str, Any]) -> ToolResult:
+def _get_profile(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     result = _call_api_tool(
         main.get_dataset_file_profile,
         arguments["dataset_id"],
         arguments["file_id"],
         name="get_profile",
+        owner=owner,
     )
     if result.status == "failed" or not isinstance(result.data, dict):
         return result
@@ -442,13 +459,14 @@ def _get_profile(arguments: dict[str, Any]) -> ToolResult:
     return ToolResult(status="succeeded", summary="Retrieved the stored dataset profile.", data=_bound(summary, "get_profile"))
 
 
-def _get_quality(arguments: dict[str, Any]) -> ToolResult:
+def _get_quality(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     result = _call_api_tool(
         main.get_dataset_file_quality_analysis,
         arguments["dataset_id"],
         arguments["file_id"],
         name="get_quality_report",
+        owner=owner,
     )
     if result.status == "failed" or not isinstance(result.data, dict):
         return result
@@ -464,25 +482,28 @@ def _get_quality(arguments: dict[str, Any]) -> ToolResult:
     )
 
 
-def _get_inspection_handoff(arguments: dict[str, Any]) -> ToolResult:
+def _get_inspection_handoff(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     file_result = _call_api_tool(
         main.get_dataset_file,
         arguments["dataset_id"],
         arguments["file_id"],
         name="get_inspection_file",
+        owner=owner,
     )
     profile_result = _call_api_tool(
         main.get_dataset_file_profile,
         arguments["dataset_id"],
         arguments["file_id"],
         name="get_inspection_profile",
+        owner=owner,
     )
     quality_result = _call_api_tool(
         main.get_dataset_file_quality_analysis,
         arguments["dataset_id"],
         arguments["file_id"],
         name="get_inspection_quality",
+        owner=owner,
     )
     schema_list_result = _call_api_tool(
         main.list_dataset_schema_analyses,
@@ -490,6 +511,7 @@ def _get_inspection_handoff(arguments: dict[str, Any]) -> ToolResult:
         limit=100,
         offset=0,
         name="list_inspection_schema_analyses",
+        owner=owner,
     )
     for result in (
         file_result,
@@ -525,6 +547,7 @@ def _get_inspection_handoff(arguments: dict[str, Any]) -> ToolResult:
                 arguments["dataset_id"],
                 current_analysis["id"],
                 name="get_inspection_schema_analysis",
+                owner=owner,
             )
             if detail.status == "failed":
                 return detail
@@ -548,6 +571,7 @@ def _get_inspection_handoff(arguments: dict[str, Any]) -> ToolResult:
         catalog = _call_api_tool(
             main.list_preprocessing_operations,
             name="list_preprocessing_operations",
+            owner=owner,
         )
         if catalog.status == "failed":
             return catalog
@@ -589,7 +613,7 @@ def _get_inspection_handoff(arguments: dict[str, Any]) -> ToolResult:
     )
 
 
-def _get_eda(arguments: dict[str, Any]) -> ToolResult:
+def _get_eda(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     return _call_api_tool(
         main.get_dataset_file_eda_analysis,
@@ -597,6 +621,7 @@ def _get_eda(arguments: dict[str, Any]) -> ToolResult:
         arguments["file_id"],
         arguments["analysis_id"],
         name="get_eda_result",
+        owner=owner,
     )
 
 
@@ -605,12 +630,14 @@ def _authorized_engine_file(
     arguments: dict[str, Any],
     *,
     tool_name: str,
+    owner: Principal,
 ) -> ToolResult:
     file_result = _call_api_tool(
         main.get_dataset_file,
         arguments["dataset_id"],
         arguments["file_id"],
         name=tool_name,
+        owner=owner,
     )
     if file_result.status == "failed":
         return file_result
@@ -693,12 +720,13 @@ def _attach_inspection(
     )
 
 
-def _run_normalization(arguments: dict[str, Any]) -> ToolResult:
+def _run_normalization(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     inspection = _authorized_engine_file(
         main,
         arguments,
         tool_name="normalize_file",
+        owner=owner,
     )
     if inspection.status != "succeeded":
         return inspection
@@ -707,6 +735,7 @@ def _run_normalization(arguments: dict[str, Any]) -> ToolResult:
         arguments["dataset_id"],
         arguments["file_id"],
         name="normalize_file",
+        owner=owner,
     )
     if result.status == "failed":
         return _attach_inspection(result, inspection)
@@ -727,12 +756,13 @@ def _run_normalization(arguments: dict[str, Any]) -> ToolResult:
     ), inspection)
 
 
-def _run_quality_analysis(arguments: dict[str, Any]) -> ToolResult:
+def _run_quality_analysis(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     inspection = _authorized_engine_file(
         main,
         arguments,
         tool_name="run_quality_analysis",
+        owner=owner,
     )
     if inspection.status != "succeeded":
         return inspection
@@ -741,6 +771,7 @@ def _run_quality_analysis(arguments: dict[str, Any]) -> ToolResult:
         arguments["dataset_id"],
         arguments["file_id"],
         name="run_quality_analysis",
+        owner=owner,
     )
     if result.status == "failed":
         return _attach_inspection(result, inspection)
@@ -766,12 +797,13 @@ def _run_quality_analysis(arguments: dict[str, Any]) -> ToolResult:
     ), inspection)
 
 
-def _run_eda_analysis(arguments: dict[str, Any]) -> ToolResult:
+def _run_eda_analysis(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     inspection = _authorized_engine_file(
         main,
         arguments,
         tool_name="run_eda_analysis",
+        owner=owner,
     )
     if inspection.status != "succeeded":
         return inspection
@@ -787,6 +819,7 @@ def _run_eda_analysis(arguments: dict[str, Any]) -> ToolResult:
         arguments["file_id"],
         request=request,
         name="run_eda_analysis",
+        owner=owner,
     )
     if result.status == "failed":
         return _attach_inspection(result, inspection)
@@ -812,12 +845,13 @@ def _run_eda_analysis(arguments: dict[str, Any]) -> ToolResult:
     ), inspection)
 
 
-def _run_monthly_forecast(arguments: dict[str, Any]) -> ToolResult:
+def _run_monthly_forecast(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     inspection = _authorized_engine_file(
         main,
         arguments,
         tool_name="run_monthly_forecast",
+        owner=owner,
     )
     if inspection.status != "succeeded":
         return inspection
@@ -836,6 +870,7 @@ def _run_monthly_forecast(arguments: dict[str, Any]) -> ToolResult:
         main.create_monthly_forecast,
         request,
         name="run_monthly_forecast",
+        owner=owner,
     )
     if created.status != "succeeded" or not isinstance(created.data, dict):
         return _attach_inspection(created, inspection)
@@ -853,6 +888,7 @@ def _run_monthly_forecast(arguments: dict[str, Any]) -> ToolResult:
         main.get_monthly_forecast,
         workflow_id,
         name="run_monthly_forecast",
+        owner=owner,
     )
     if persisted.status != "succeeded" or not isinstance(persisted.data, dict):
         return _attach_inspection(persisted, inspection)
@@ -910,7 +946,7 @@ def _run_monthly_forecast(arguments: dict[str, Any]) -> ToolResult:
     )
 
 
-def _list_eda(arguments: dict[str, Any]) -> ToolResult:
+def _list_eda(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     return _call_api_tool(
         main.list_dataset_file_eda_analyses,
@@ -919,10 +955,11 @@ def _list_eda(arguments: dict[str, Any]) -> ToolResult:
         limit=arguments["limit"],
         offset=arguments["offset"],
         name="list_eda_results",
+        owner=owner,
     )
 
 
-def _list_schema(arguments: dict[str, Any]) -> ToolResult:
+def _list_schema(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     return _call_api_tool(
         main.list_dataset_schema_analyses,
@@ -930,20 +967,22 @@ def _list_schema(arguments: dict[str, Any]) -> ToolResult:
         limit=arguments["limit"],
         offset=arguments["offset"],
         name="list_schema_analyses",
+        owner=owner,
     )
 
 
-def _get_schema(arguments: dict[str, Any]) -> ToolResult:
+def _get_schema(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     return _call_api_tool(
         main.get_dataset_schema_analysis,
         arguments["dataset_id"],
         arguments["analysis_id"],
         name="get_schema_analysis",
+        owner=owner,
     )
 
 
-def _recommend_multi_dataset_joins(arguments: dict[str, Any]) -> ToolResult:
+def _recommend_multi_dataset_joins(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     try:
         request = main.MultiDatasetRecommendationRequest.model_validate(arguments)
@@ -957,11 +996,12 @@ def _recommend_multi_dataset_joins(arguments: dict[str, Any]) -> ToolResult:
         main.recommend_multi_dataset_relationships,
         request,
         name="recommend_multi_dataset_joins",
+        owner=owner,
     )
     return _attach_multi_dataset_references(result)
 
 
-def _analyze_multiple_datasets(arguments: dict[str, Any]) -> ToolResult:
+def _analyze_multiple_datasets(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     try:
         request = main.MultiDatasetAnalysisRequest.model_validate(arguments)
@@ -975,11 +1015,23 @@ def _analyze_multiple_datasets(arguments: dict[str, Any]) -> ToolResult:
         main.analyze_multiple_datasets,
         request,
         name="analyze_multiple_datasets",
+        owner=owner,
     )
     return _attach_multi_dataset_references(result)
 
 
-def _generate_evidence_report(arguments: dict[str, Any]) -> ToolResult:
+def _analyze_single_source(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
+    main = _main()
+    try:
+        request = main.SingleSourceAnalysisRequest.model_validate(arguments)
+    except ValidationError:
+        return ToolResult(status="failed", summary="The single-source request is invalid.", error_code="invalid_arguments")
+    return _attach_multi_dataset_references(
+        _call_api_tool(main.analyze_single_source, request, name="analyze_single_source", owner=owner)
+    )
+
+
+def _generate_evidence_report(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     try:
         request = main.MultiDatasetReportRequest.model_validate(arguments)
@@ -994,11 +1046,12 @@ def _generate_evidence_report(arguments: dict[str, Any]) -> ToolResult:
             main.generate_analytics_report,
             request,
             name="generate_evidence_report",
+            owner=owner,
         )
     )
 
 
-def _generate_eda_evidence_report(arguments: dict[str, Any]) -> ToolResult:
+def _generate_eda_evidence_report(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
     try:
         request = main.EDAReportRequest.model_validate(arguments)
@@ -1012,6 +1065,7 @@ def _generate_eda_evidence_report(arguments: dict[str, Any]) -> ToolResult:
         main.generate_eda_evidence_report,
         request,
         name="generate_eda_evidence_report",
+        owner=owner,
     )
 
 
@@ -1040,6 +1094,18 @@ def _attach_multi_dataset_references(result: ToolResult) -> ToolResult:
             }
         )
     return replace(result, references=tuple(references))
+
+
+_SINGLE_SOURCE_INTERNAL_TOOL = ToolDefinition(
+    "analyze_single_source",
+    "Analyzing one selected dataset file",
+    "Compute verified analytics from one selected normalized table.",
+    SingleSourceAnalysisArguments,
+    _analyze_single_source,
+    analytics_scope="one_dataset",
+    analytics_execution="deterministic",
+    analytics_outputs=("metrics", "source_evidence"),
+)
 
 
 TOOL_DEFINITIONS = (
@@ -1077,7 +1143,7 @@ TOOL_DEFINITIONS = (
     ToolDefinition(
         "analyze_multiple_datasets",
         "Joining and aggregating datasets",
-        "Execute explicitly supplied inner/left join keys across 2 to 4 authorized dataset tables, then calculate deterministic grouped metrics. Use only user-approved exact keys; many-to-many joins require explicit approval and remain row-limited.",
+        "Calculate deterministic grouped metrics from one selected authorized table with no joins, or join 2 to 4 authorized tables using explicitly supplied inner/left keys. Use only user-approved exact keys; many-to-many joins require explicit approval and remain row-limited.",
         MultiDatasetAnalysisArguments,
         _analyze_multiple_datasets,
         analytics_scope="multiple_datasets",
@@ -1236,12 +1302,78 @@ _REPORT_INTENT = re.compile(
     r"\b(?:dashboard|chart|visuali[sz]|report|insight|findings?)\b",
     re.IGNORECASE,
 )
+_SINGLE_DATASET_GROUPED_AGGREGATION_INTENT = re.compile(
+    r"\b(?:how\s+many|count|number\s+of|sum|total)\b.{0,160}"
+    r"\b(?:by|per|each)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def single_dataset_grouped_aggregation_requested(message: str) -> bool:
+    return bool(_SINGLE_DATASET_GROUPED_AGGREGATION_INTENT.search(message))
+
+
+_SINGLE_SOURCE_ANALYSIS_INTENT = re.compile(
+    r"\b(?:overview|structure|schema|columns?|data\s+types?|missing|"
+    r"nulls?|duplicates?|sum|total|average|mean|minimum|maximum|"
+    r"earliest|latest|date\s+range|per\s+month|by\s+month|"
+    r"top\s+\S+|distribution|frequenc(?:y|ies)|most\s+frequent(?:ly)?)\b",
+    re.IGNORECASE,
+)
+
+
+def single_source_analysis_requested(message: str) -> bool:
+    return bool(_SINGLE_SOURCE_ANALYSIS_INTENT.search(message))
+
+
+def _tool_owner(context: dict[str, Any] | None) -> Principal | None:
+    owner_id = (context or {}).get("owner_user_id")
+    if type(owner_id) is int and owner_id > 0:
+        return Principal(owner_id)
+    return None
 
 
 def _multi_dataset_intent_allowed(context: dict[str, Any] | None) -> bool:
     message = context.get("user_message") if isinstance(context, dict) else None
     return isinstance(message, str) and bool(
         _MULTI_DATASET_INTENT.search(message) or _REPORT_INTENT.search(message)
+    )
+
+
+def _single_dataset_aggregation_intent_allowed(
+    context: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(context, dict):
+        return False
+    dataset_id = context.get("dataset_id")
+    file_id = context.get("file_id")
+    message = context.get("user_message")
+    return (
+        isinstance(dataset_id, int)
+        and not isinstance(dataset_id, bool)
+        and dataset_id > 0
+        and isinstance(file_id, int)
+        and not isinstance(file_id, bool)
+        and file_id > 0
+        and isinstance(message, str)
+        and single_dataset_grouped_aggregation_requested(message)
+    )
+
+
+def _analytics_tool_allowed(
+    name: str,
+    context: dict[str, Any] | None,
+) -> bool:
+    return _multi_dataset_intent_allowed(context) or (
+        name == "analyze_multiple_datasets"
+        and _single_dataset_aggregation_intent_allowed(context)
+    ) or (
+        name == "analyze_single_source"
+        and isinstance(context, dict)
+        and type(context.get("dataset_id")) is int
+        and type(context.get("file_id")) is int
+        and isinstance(context.get("user_message"), str)
+        and single_source_analysis_requested(context["user_message"])
     )
 
 
@@ -1266,6 +1398,8 @@ class ToolRegistry:
         execution_targets: CapabilityRegistry | None = None,
     ):
         self._definitions = {definition.name: definition for definition in definitions}
+        if definitions is TOOL_DEFINITIONS:
+            self._definitions[_SINGLE_SOURCE_INTERNAL_TOOL.name] = _SINGLE_SOURCE_INTERNAL_TOOL
         self._execution_targets = execution_targets or backend_agent_registry()
 
     def provider_schemas(
@@ -1276,15 +1410,17 @@ class ToolRegistry:
         return tuple(
             definition.provider_schema()
             for definition in self._definitions.values()
-            if (
+            if definition is not _SINGLE_SOURCE_INTERNAL_TOOL
+            and (
                 definition.name
                 not in {
                     "recommend_multi_dataset_joins",
                     "analyze_multiple_datasets",
+                    "analyze_single_source",
                     "generate_evidence_report",
                     "generate_eda_evidence_report",
                 }
-                or _multi_dataset_intent_allowed(context)
+                or _analytics_tool_allowed(definition.name, context)
             )
             and (
                 not definition.engine_operation
@@ -1388,10 +1524,14 @@ class ToolRegistry:
                 summary="The requested operation is outside the conversation dataset scope.",
                 error_code="dataset_scope_mismatch",
             )
+        owner = _tool_owner(context)
+        if owner is None:
+            return ToolResult(status="failed", summary="Authentication is required.", error_code="authentication_required")
         inspection = _authorized_engine_file(
             _main(),
             arguments.model_dump(),
             tool_name=name,
+            owner=owner,
         )
         if (
             inspection.status == "succeeded"
@@ -1427,14 +1567,15 @@ class ToolRegistry:
         if name in {
             "recommend_multi_dataset_joins",
             "analyze_multiple_datasets",
+            "analyze_single_source",
             "generate_evidence_report",
             "generate_eda_evidence_report",
-        } and not _multi_dataset_intent_allowed(context):
+        } and not _analytics_tool_allowed(name, context):
             return (
-                "Analytics tools require an explicit report, visualization, join, or relationship request.",
+                "Analytics tools require an explicit grouped-aggregation, report, visualization, join, or relationship request.",
                 ToolResult(
                     status="failed",
-                    summary="Analytics tools require an explicit report, visualization, join, or relationship request.",
+                    summary="Analytics tools require an explicit grouped-aggregation, report, visualization, join, or relationship request.",
                     error_code="multi_dataset_intent_required",
                 ),
                 definition.label,
@@ -1552,6 +1693,48 @@ class ToolRegistry:
                 ),
                 definition.label,
             )
+        if (
+            name == "analyze_multiple_datasets"
+            and _single_dataset_aggregation_intent_allowed(context)
+            and not _multi_dataset_intent_allowed(context)
+        ):
+            if len(arguments.sources) != 1 or arguments.joins:
+                return (
+                    "A single-dataset grouped aggregation must use one source and no joins.",
+                    ToolResult(
+                        status="failed",
+                        summary="The requested grouped aggregation must use one selected dataset file and no joins.",
+                        error_code="invalid_single_dataset_plan",
+                    ),
+                    definition.label,
+                )
+            pinned_file_id = context.get("file_id") if isinstance(context, dict) else None
+            if (
+                isinstance(pinned_file_id, int)
+                and not isinstance(pinned_file_id, bool)
+                and arguments.sources[0].file_id != pinned_file_id
+            ):
+                return (
+                    "The requested file is outside the conversation dataset scope.",
+                    ToolResult(
+                        status="failed",
+                        summary="The requested operation is outside the conversation file scope.",
+                        error_code="dataset_scope_mismatch",
+                    ),
+                    definition.label,
+                )
+        if name == "analyze_single_source":
+            source = arguments.source
+            if (
+                not isinstance(context, dict)
+                or source.dataset_id != context.get("dataset_id")
+                or source.file_id != context.get("file_id")
+            ):
+                return (
+                    "The requested source is outside the selected conversation file.",
+                    ToolResult(status="failed", summary="The selected file does not match the request.", error_code="dataset_scope_mismatch"),
+                    definition.label,
+                )
         def execute_tool(
             task_context: ExecutionContext,
             tool_arguments: dict[str, Any],
@@ -1561,7 +1744,13 @@ class ToolRegistry:
                 if definition.engine_operation:
                     if isinstance(request_context, dict):
                         request_context["_engine_operation_executed"] = True
-                result = definition.execute(tool_arguments)
+                if definition in TOOL_DEFINITIONS or definition is _SINGLE_SOURCE_INTERNAL_TOOL:
+                    owner = _tool_owner(request_context)
+                    if owner is None:
+                        return ToolResult(status="failed", summary="Authentication is required.", error_code="authentication_required")
+                    result = definition.execute(tool_arguments, owner=owner)
+                else:
+                    result = definition.execute(tool_arguments)
             except ToolExecutionError as error:
                 result = ToolResult(
                     status="failed",

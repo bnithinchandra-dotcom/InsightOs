@@ -5,6 +5,7 @@ import ConversationWorkspace from './ConversationWorkspace'
 import DataWorkspace from './DataWorkspace'
 import Dashboards from './Dashboards'
 import Overview from './Overview'
+import ProjectWorkspace from './ProjectWorkspace'
 import SalesDashboard from './SalesDashboard'
 import SchemaArchitect from './SchemaArchitect'
 import { HistoryPage, ModelsAgentsPage } from './WorkspacePages'
@@ -37,6 +38,10 @@ const pageDetails = {
     title: 'Projects',
     description: 'Organize datasets, analysis, and dashboards in one place.',
   },
+  'project-workspace': {
+    title: 'Project Workspace',
+    description: 'Continue a project-linked conversation alongside its datasets.',
+  },
   datasets: {
     title: 'My Data',
     description: 'Bring your files together and choose the data you want to explore.',
@@ -63,7 +68,7 @@ const pageDetails = {
   },
   'sales-dashboard': {
     title: 'Sales Dashboard',
-    description: 'Sales performance from Dataset1.xlsx.',
+    description: 'Sales performance for a synthetic example.',
   },
   system: {
     title: 'System',
@@ -84,9 +89,13 @@ function getCurrentHash() {
   return window.location.hash.slice(1).split('?')[0].split('/')[0]
 }
 
+function getCurrentHashQuery() {
+  return window.location.hash.split('?').slice(1).join('?')
+}
+
 function getNavigationPage(page) {
   if (['overview', 'assistant', 'chat', 'history'].includes(page)) return 'assistant'
-  if (['projects', 'datasets', 'data'].includes(page)) return 'datasets'
+  if (['projects', 'datasets', 'data', 'project-workspace'].includes(page)) return 'datasets'
   if (['dashboards', 'reports', 'sales-dashboard'].includes(page)) return 'dashboards'
   if (['models', 'agents', 'models-agents', 'settings'].includes(page)) return 'settings'
   return page
@@ -310,7 +319,7 @@ function SettingsPage({ systemInfo, themePreference, onThemeChange, showModels =
       <section className="panel settings-section">
         <p className="eyebrow">Account</p>
         <h2>Authentication</h2>
-        <p className="muted">Account and authentication settings will be introduced in a later foundation stage.</p>
+        <p className="muted">Manage your session from the workspace settings menu.</p>
         <span className="subtle-badge">Not configured</span>
       </section>
     </div>
@@ -320,7 +329,17 @@ function SettingsPage({ systemInfo, themePreference, onThemeChange, showModels =
 function PageContent({ page, props }) {
   if (page === 'overview') return <Overview {...props} />
   if (page === 'projects' || page === 'datasets' || page === 'data') {
-    return <DataWorkspace page={page === 'projects' ? 'projects' : 'datasets'} />
+    return (
+      <DataWorkspace
+        key={`${page}:${props.projectId}:${props.datasetId}`}
+        page={page === 'projects' ? 'projects' : 'datasets'}
+        initialProjectId={props.projectId}
+        initialDatasetId={props.datasetId}
+      />
+    )
+  }
+  if (page === 'project-workspace') {
+    return <ProjectWorkspace projectId={props.projectId} conversationId={props.projectConversationId} />
   }
   if (page === 'history') return null
   if (page === 'models') {
@@ -336,8 +355,8 @@ function PageContent({ page, props }) {
   if (page === 'analysis') {
     return <SchemaArchitect />
   }
-  if (page === 'dashboards') return <Dashboards />
-  if (page === 'sales-dashboard') return <SalesDashboard />
+  if (page === 'dashboards') return <Dashboards accountId={props.accountId} />
+  if (page === 'sales-dashboard') return <SalesDashboard accountId={props.accountId} />
   if (page === 'system') return <SystemPage {...props} />
   return (
     <SettingsPage
@@ -348,8 +367,10 @@ function PageContent({ page, props }) {
   )
 }
 
-function App() {
+function App({ accountId, onSignOut, sessionBusy, sessionError } = {}) {
   const currentHash = useSyncExternalStore(subscribeToHash, getCurrentHash, () => '')
+  const hashQuery = useSyncExternalStore(subscribeToHash, getCurrentHashQuery, () => '')
+  const routeParams = new URLSearchParams(hashQuery)
   const page = pageDetails[currentHash] ? currentHash : 'chat'
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true)
@@ -444,6 +465,7 @@ function App() {
     title: sidebarCollapsed ? item.label : undefined,
   })
   const pageProps = {
+    accountId,
     health,
     systemInfo,
     loading,
@@ -452,12 +474,26 @@ function App() {
     themePreference,
     onThemeChange: setThemePreference,
     selectedConversationId,
+    projectId: routeParams.get('projectId') ?? '',
+    datasetId: routeParams.get('datasetId') ?? '',
+    projectConversationId: routeParams.get('conversationId') ?? '',
     setSelectedConversationId,
     onNewConversation: clearConversationSelection,
     onHistoryChanged: refreshSidebarHistory,
     onSelectConversation: (id) => {
       setSelectedConversationId(id)
       window.location.hash = '#chat'
+    },
+    onOpenProjectWorkspace: (conversation) => {
+      const projectId = Number(conversation?.project_id)
+      const conversationId = Number(conversation?.id)
+      if (!Number.isSafeInteger(projectId) || projectId < 1 || !Number.isSafeInteger(conversationId) || conversationId < 1) {
+        setSelectedConversationId(conversation?.id ?? null)
+        window.location.hash = '#chat'
+        return
+      }
+      setSelectedConversationId(conversationId)
+      window.location.hash = `#project-workspace?projectId=${projectId}&conversationId=${conversationId}`
     },
   }
 
@@ -537,6 +573,11 @@ function App() {
                   setSidebarHistoryOpen(false)
                   navigate()
                 }}
+                onOpenProjectWorkspace={(conversation) => {
+                  pageProps.onOpenProjectWorkspace(conversation)
+                  setSidebarHistoryOpen(false)
+                  navigate()
+                }}
               />
             )}
           </div>
@@ -549,6 +590,8 @@ function App() {
           <div className="sidebar-settings-links">
             <a href="#settings" onClick={() => navigate('settings')}>Preferences</a>
             <a href="#models" onClick={() => navigate('models')}>Models &amp; Agents</a>
+            {onSignOut && <button type="button" onClick={onSignOut} disabled={sessionBusy}>Sign out</button>}
+            {sessionError && <p role="alert">{sessionError}</p>}
           </div>
         </details>
         <div className="sidebar-footer">

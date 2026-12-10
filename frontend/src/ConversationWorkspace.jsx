@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   cleanedDatasetDownloadUrl,
   createDashboard,
@@ -11,6 +11,7 @@ import {
   getDashboards,
   getChatProviderStatus,
   getConversation,
+  getCleaningComparison,
   getProjectDatasets,
   getProjects,
   normalizeDatasetFile,
@@ -26,10 +27,10 @@ import VisualizationCanvas from './VisualizationCanvas'
 const MESSAGE_PAGE_SIZE = 25
 
 const MODEL_ROLES = [
-  { key: 'orchestrator', label: 'Tool selection', stage: 'planning' },
-  { key: 'data_intelligence', label: 'Data intelligence', stage: 'data_understanding' },
-  { key: 'analytics_modelling', label: 'Analytics', stage: 'analytics' },
-  { key: 'insights_visualization', label: 'Visualization', stage: 'presentation' },
+  { key: 'orchestrator', label: 'Tool selection' },
+  { key: 'data_intelligence', label: 'Data intelligence' },
+  { key: 'analytics_modelling', label: 'Analytics' },
+  { key: 'insights_visualization', label: 'Visualization' },
 ]
 
 const GENERAL_EXAMPLE_GOALS = [
@@ -49,6 +50,54 @@ const REPORT_TOOLS = new Set([
   'generate_evidence_report',
   'generate_eda_evidence_report',
 ])
+
+const INTERNAL_CHAT_RESULTS = new Set([
+  'orchestration_trace',
+  'orchestrator_contract_repair',
+  'specialist_handoff',
+  'claim_validator',
+  'list_projects',
+  'list_datasets',
+  'list_files',
+])
+
+const UNSUPPORTED_CHAT_MESSAGE = 'I couldn’t complete that analysis in chat. Try asking for a dataset summary or a data quality check.'
+
+function assistantMessageText(message, results) {
+  const { execution_status: status, error_code: errorCode } = message.metadata ?? {}
+  const trace = results.find((result) => result.tool === 'orchestration_trace')
+  if (results.some((result) => result.type === 'pending_clarification'
+    && Array.isArray(result.questions)
+    && result.questions.some((question) => typeof question === 'string' && question.trim()))) {
+    return 'I need one more detail before I can continue.'
+  }
+  if (status === 'unsupported' || errorCode === 'unsupported_capability'
+    || trace?.data?.outcome === 'unsupported'
+    || message.content?.startsWith('This chat path cannot compute')) {
+    return UNSUPPORTED_CHAT_MESSAGE
+  }
+  if (errorCode === 'provider_timeout') {
+    if (results.some((result) => result.error_code === 'invalid_join_order'
+      || result.summary === 'Join steps must add sources in the selected order.')) {
+      return 'I couldn’t build the report because the tables could not be joined. Specify the starting table and the matching columns, then try again.'
+    }
+    return 'The AI assistant took too long to respond. Try again or ask a smaller question.'
+  }
+  if (errorCode === 'provider_queue_timeout') {
+    return 'The AI model was busy. Wait for the other request to finish, then try again.'
+  }
+  if (['specialist_handoff_not_dispatched', 'specialist_handoff_unavailable'].includes(errorCode)) {
+    return 'I couldn’t start that analysis. Try a narrower request with the metric and columns you want to use.'
+  }
+  if (status === 'failed' || status === 'provider_unavailable') {
+    if (['account_model_cooldown', 'preprocessing_input_limit'].includes(errorCode) && message.content?.trim()) {
+      return message.content
+    }
+    if (errorCode === 'provider_not_configured') return 'Connect an AI model to use the assistant.'
+    return 'I couldn’t complete this request. Please try again.'
+  }
+  return message.content?.trim() ? message.content : 'No response was generated. Please try again.'
+}
 
 function toVisualizationArtifact(id, tool, data, summary, references = [], warnings = []) {
   const charts = Array.isArray(data?.charts) ? data.charts : []
@@ -108,6 +157,8 @@ function toVisualizationArtifact(id, tool, data, summary, references = [], warni
       ? summary
       : tool.replaceAll('_', ' '),
     summary: typeof data?.summary === 'string' ? data.summary : '',
+    metrics: Array.isArray(data?.metrics) ? data.metrics : [],
+    dashboardId: tool === 'automatic_dashboard' ? data?.dashboard_id : null,
     charts,
     findings,
     warnings: Array.isArray(warnings) ? warnings : [],
@@ -115,14 +166,22 @@ function toVisualizationArtifact(id, tool, data, summary, references = [], warni
   }
 }
 
+function structuredResults(message) {
+  const results = message.metadata?.structured_results
+  return Array.isArray(results)
+    ? results.filter((result) => result && typeof result === 'object' && !Array.isArray(result))
+    : []
+}
+
 function artifactsFromMessages(items) {
   return items.flatMap((message) => {
     if (message.role !== 'assistant') return []
-    return (message.metadata?.structured_results ?? []).flatMap((result, index) => {
-      if (result.status === 'failed' || result.status === 'blocked') return []
+    return structuredResults(message).flatMap((result, index) => {
+      if (INTERNAL_CHAT_RESULTS.has(result.tool) || result.type === 'pending_clarification'
+        || result.status === 'failed' || result.status === 'blocked') return []
       const artifact = toVisualizationArtifact(
         `message-${message.id}-${index}`,
-        result.tool ?? 'assistant result',
+        typeof result.tool === 'string' && result.tool ? result.tool : 'assistant result',
         result.data,
         result.summary,
         result.references,
@@ -242,16 +301,13 @@ function ToolActivityTimeline({ activities }) {
   )
 }
 
-function ModelRoles({ models, stages, modelStatuses }) {
-  const roles = MODEL_ROLES.filter(({ key, stage }) => (
-    models?.[key] || stages?.some((item) => item.phase === stage)
-  ))
+function ModelRoles({ models, modelStatuses }) {
+  const roles = MODEL_ROLES.filter(({ key }) => models?.[key])
   if (!roles.length) return null
 
   return (
-    <dl className="assistant-model-roles" aria-label={stages ? 'Workflow model roles' : 'Configured model roles'}>
-      {roles.map(({ key, label, stage }) => {
-        const status = stages?.find((item) => item.phase === stage)?.status
+    <dl className="assistant-model-roles" aria-label="Configured model roles">
+      {roles.map(({ key, label }) => {
         const modelStatus = modelStatuses?.[key]
         return (
           <div className="assistant-model-role" key={key}>
@@ -266,7 +322,6 @@ function ModelRoles({ models, stages, modelStatuses }) {
               {modelStatus?.availability === 'missing' && (
                 <span className="assistant-model-status tool-failed">not installed</span>
               )}
-              {status && <span className={`assistant-model-status tool-${status}`}>{status.replaceAll('_', ' ')}</span>}
             </dd>
           </div>
         )
@@ -275,41 +330,168 @@ function ModelRoles({ models, stages, modelStatuses }) {
   )
 }
 
-function StructuredResultCard({ result, onSave, showCharts = true, modelStatuses }) {
-  const [expanded, setExpanded] = useState(false)
-  if (result.tool === 'clean_dataset' && result.status === 'succeeded') {
-    const artifact = result.data
+export function CleaningArtifactCard({ artifact }) {
+  const [comparison, setComparison] = useState(null)
+  const [comparisonError, setComparisonError] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const loadComparison = async () => {
+    if (!artifact?.execution_id) return
+    setLoading(true)
+    setComparisonError('')
+    try {
+      const result = await getCleaningComparison(
+        artifact.dataset_id,
+        artifact.file_id,
+        artifact.execution_id,
+      )
+      setComparison(result)
+    } catch (error) {
+      setComparisonError(error?.message || 'Comparison could not be loaded.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="structured-chat-result result-card">
+      <p className="result-card-summary">
+        <strong>{artifact.table_name}</strong> · {artifact.rows?.toLocaleString()} rows
+      </p>
+      <p>Saved as file {artifact.cleaned_file_id} in this dataset.</p>
+      <div className="dashboard-actions">
+        {artifact.csv_available && (
+          <a className="button button-primary" href={cleanedDatasetDownloadUrl(artifact, 'csv')}>
+            Download cleaned CSV
+          </a>
+        )}
+        <a className="button button-secondary" href={cleanedDatasetDownloadUrl(artifact, 'parquet')}>
+          Download cleaned Parquet
+        </a>
+        <button className="button button-secondary" type="button" onClick={loadComparison} disabled={loading}>
+          {loading ? 'Loading comparison...' : 'Compare with original'}
+        </button>
+      </div>
+      {comparisonError && <p className="result-card-error">{comparisonError}</p>}
+      {comparison && (
+        <div className="cleaning-comparison">
+          <p><strong>Original vs cleaned</strong></p>
+          <p>
+            Rows: {comparison.original.row_count.toLocaleString()} → {comparison.cleaned.row_count.toLocaleString()} ·
+            {' '}Columns: {comparison.original.column_count} → {comparison.cleaned.column_count}
+          </p>
+          <p>
+            Duplicate rows: {comparison.original.duplicate_row_count.toLocaleString()} → {comparison.cleaned.duplicate_row_count.toLocaleString()}
+          </p>
+          <p>
+            Missing values:
+            {' '}
+            {Object.entries(comparison.differences.missing_value_changes ?? {}).map(([column, change]) =>
+              `${column}: ${change.before ?? 'unavailable'} → ${change.after ?? 'unavailable'}`
+            ).join('; ') || 'none'}
+          </p>
+          <p>
+            Numeric summaries:
+            {' '}
+            {Object.entries(comparison.original.numeric ?? {}).length === 0
+              ? 'none available'
+              : Object.entries(comparison.original.numeric).map(([column, before]) => {
+                  const after = comparison.cleaned.numeric?.[column]
+                  if (before.status !== 'available' || after?.status !== 'available') {
+                    return `${column}: unavailable`
+                  }
+                  return `${column}: min ${before.min} → ${after.min}, max ${before.max} → ${after.max}, mean ${before.mean} → ${after.mean}, median ${before.median} → ${after.median}`
+                }).join('; ')}
+          </p>
+          {(comparison.differences.columns_removed.length > 0 || comparison.differences.columns_added.length > 0) && (
+            <p>
+              Removed: {(comparison.differences.columns_removed ?? []).join(', ') || 'none'} ·
+              {' '}Added: {(comparison.differences.columns_added ?? []).join(', ') || 'none'}
+            </p>
+          )}
+          {(comparison.differences.type_changes ?? []).length > 0 && (
+            <p>Type changes: {comparison.differences.type_changes.map((item) => `${item.column}: ${item.before} → ${item.after}`).join('; ')}</p>
+          )}
+          <p>Operations: {(comparison.operations ?? []).map((step) => step.operation_id).join(', ') || 'none'}</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = true }) {
+  if (result.tool === 'automatic_dashboard' && result.data?.dashboard_id) {
+    return <a className="button button-secondary" href={`#dashboards?dashboardId=${encodeURIComponent(result.data.dashboard_id)}`}>Open saved dashboard</a>
+  }
+  if (result.type === 'pending_clarification') {
+    const questions = Array.isArray(result.questions)
+      ? result.questions.filter((question) => typeof question === 'string' && question.trim())
+      : []
+    if (!questions.length) return null
     return (
       <div className="structured-chat-result result-card">
-        <p className="result-card-summary">
-          <strong>{artifact.table_name}</strong> · {artifact.rows.toLocaleString()} rows
-        </p>
-        <div className="dashboard-actions">
-          {artifact.csv_available && (
-            <a className="button button-primary" href={cleanedDatasetDownloadUrl(artifact, 'csv')}>
-              Download cleaned CSV
-            </a>
-          )}
-          <a className="button button-secondary" href={cleanedDatasetDownloadUrl(artifact, 'parquet')}>
-            Download cleaned Parquet
-          </a>
-        </div>
+        <p className="result-card-summary"><strong>Clarification needed</strong></p>
+        <ul>
+          {questions.map((question, index) => <li key={index}>{question}</li>)}
+        </ul>
       </div>
     )
   }
+  if (result.tool === 'cleaning_plan' && result.status === 'succeeded') {
+    const plan = result.data
+    return (
+      <div className="structured-chat-result result-card">
+        <p className="result-card-summary"><strong>Cleaning plan preview</strong></p>
+        <p>
+          {plan.preview?.rows_before?.toLocaleString()} rows and {plan.preview?.columns_before} columns before;
+          {' '}{plan.preview?.rows_after?.toLocaleString()} rows and {plan.preview?.columns_after} columns after.
+          {' '}The original file remains unchanged.
+        </p>
+        <ul>
+          {(plan.preview?.expected_behavior ?? []).map((step, index) => {
+            const summary = step.summary ?? {}
+            const effects = [
+              Number.isInteger(summary.rows_removed) && `${summary.rows_removed} rows removed`,
+              Number.isInteger(summary.values_changed) && `${summary.values_changed} values changed`,
+              Number.isInteger(summary.outliers_detected) && `${summary.outliers_detected} outliers detected`,
+            ].filter(Boolean)
+            return (
+              <li key={index}>
+                {step.operation_id} on {(step.columns ?? []).join(', ')}
+                {effects.length > 0 && ` — ${effects.join('; ')}`}
+              </li>
+            )
+          })}
+        </ul>
+        <p>Plan expires at {plan.expires_at}.</p>
+        {plan.status === 'Requested' && (
+          <button className="button button-primary" type="button" onClick={() => onConfirmCleaning(plan)}>
+            Confirm and create cleaned file
+          </button>
+        )}
+      </div>
+    )
+  }
+  if (result.tool === 'cleaning_history' && result.status === 'succeeded') {
+    return (
+      <div className="structured-chat-result result-card">
+        <p className="result-card-summary"><strong>Cleaned files</strong></p>
+        <ul>
+          {(result.data?.items ?? []).map((item) => (
+            <li key={item.execution_id}>
+              File {item.cleaned_file_id} from file {item.source_file_id} · {item.rows_after?.toLocaleString()} rows · {(item.operations ?? []).join(', ')}
+            </li>
+          ))}
+        </ul>
+      </div>
+    )
+  }
+  if (result.tool === 'clean_dataset' && result.status === 'succeeded') {
+    const artifact = result.data
+    return <CleaningArtifactCard artifact={artifact} />
+  }
   const isReport = ['generate_evidence_report', 'generate_eda_evidence_report'].includes(result.tool)
-  const isWorkflowTrace = result.tool === 'orchestration_trace'
-  const resultLabel = isWorkflowTrace
-    ? 'Workflow steps'
-    : result.tool === 'specialist_handoff'
-    ? result.status === 'proposed'
-      ? 'Specialist handoff prepared — not dispatched'
-      : result.status === 'blocked'
-        ? 'Specialist handoff blocked'
-        : 'Specialist handoff'
-    : result.tool === 'orchestrator_contract_repair'
-      ? 'Orchestrator response repaired before dispatch'
-      : `${result.tool.replaceAll('_', ' ')} result`
+  const resultLabel = isReport ? 'Analysis report' : 'Assistant result'
   const saveRefs = isReport && result.status === 'succeeded'
     ? (result.references ?? []).filter(
         (reference) =>
@@ -323,13 +505,6 @@ function StructuredResultCard({ result, onSave, showCharts = true, modelStatuses
     <details className="structured-chat-result result-card" open>
       <summary>{resultLabel}</summary>
       {result.summary && <p className="result-card-summary">{result.summary}</p>}
-      {isWorkflowTrace && (
-        <ModelRoles
-          models={result.data?.models}
-          stages={result.data?.stages}
-          modelStatuses={modelStatuses}
-        />
-      )}
       {showCharts && result.data?.charts?.map((chart) => (
         <ChartCard chart={chart} key={`${chart.title}-${chart.x_field}-${chart.y_field}`} />
       ))}
@@ -346,12 +521,6 @@ function StructuredResultCard({ result, onSave, showCharts = true, modelStatuses
           Save verified report to dashboard
         </button>
       ))}
-      {result.data !== null && result.data !== undefined && (
-        <details className="result-technical" onToggle={(e) => setExpanded(e.target.open)}>
-          <summary>{expanded ? 'Hide technical details' : 'Show technical details'}</summary>
-          <pre>{JSON.stringify(result.data, null, 2)}</pre>
-        </details>
-      )}
     </details>
   )
 }
@@ -365,10 +534,13 @@ function ConversationWorkspace({
 }) {
   const [conversation, setConversation] = useState(null)
   const [messages, setMessages] = useState([])
+  const [pendingPrompt, setPendingPrompt] = useState('')
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const [workspaceMode, setWorkspaceMode] = useState('conversation')
   const [workspaceArtifacts, setWorkspaceArtifacts] = useState([])
   const [activeVisualizationId, setActiveVisualizationId] = useState('')
   const [dataExplorerOpen, setDataExplorerOpen] = useState(true)
+  const [assistantOpen, setAssistantOpen] = useState(true)
   const [selectedTable, setSelectedTable] = useState(null)
   const [mobilePanel, setMobilePanel] = useState('assistant')
   const [hasOlderMessages, setHasOlderMessages] = useState(false)
@@ -400,7 +572,10 @@ function ConversationWorkspace({
   const [runningAnalyticsPlan, setRunningAnalyticsPlan] = useState(false)
   const [analyticsPlanLimits, setAnalyticsPlanLimits] = useState(null)
   const [capabilityError, setCapabilityError] = useState('')
-  const messagesEndRef = useRef(null)
+  const messageViewportRef = useRef(null)
+  const messageThreadRef = useRef(null)
+  const followLatest = useRef(true)
+  const prependScroll = useRef(null)
   const composerInputRef = useRef(null)
   const requestedConversationId = useRef(null)
   const conversationRequestToken = useRef(0)
@@ -456,11 +631,42 @@ function ConversationWorkspace({
     return () => controller.abort()
   }, [active, projectId])
 
-  useEffect(() => {
-    if (typeof messagesEndRef.current?.scrollIntoView === 'function' && messages.length > 0) {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' })
+  const scrollToLatest = useCallback(() => {
+    followLatest.current = true
+    setShowJumpToLatest(false)
+    const viewport = messageViewportRef.current
+    if (viewport) viewport.scrollTop = viewport.scrollHeight
+  }, [])
+
+  function updateScrollPosition(event) {
+    const { clientHeight, scrollHeight, scrollTop } = event.currentTarget
+    followLatest.current = scrollHeight - scrollTop - clientHeight <= 48
+    setShowJumpToLatest(!followLatest.current)
+  }
+
+  useLayoutEffect(() => {
+    const viewport = messageViewportRef.current
+    if (!viewport) return
+    const previous = prependScroll.current
+    prependScroll.current = null
+    if (previous) {
+      viewport.scrollTop = previous.top + viewport.scrollHeight - previous.height
+    } else if (followLatest.current) {
+      viewport.scrollTop = viewport.scrollHeight
     }
-  }, [messages])
+  }, [messages, pendingPrompt, sendingPhase, workspaceMode, assistantOpen, mobilePanel, active])
+
+  useEffect(() => {
+    const viewport = messageViewportRef.current
+    const thread = messageThreadRef.current
+    if (!viewport || !thread || typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(() => {
+      if (followLatest.current) viewport.scrollTop = viewport.scrollHeight
+    })
+    observer.observe(viewport)
+    observer.observe(thread)
+    return () => observer.disconnect()
+  }, [active])
 
   const openConversation = useCallback(async (id) => {
     const requestToken = ++conversationRequestToken.current
@@ -475,12 +681,15 @@ function ConversationWorkspace({
         })
       }
       if (requestToken !== conversationRequestToken.current) return
+      scrollToLatest()
+      setPendingPrompt('')
       setConversation(result)
       setMessages(page.messages ?? [])
       const artifacts = artifactsFromMessages(page.messages ?? [])
       setWorkspaceArtifacts(artifacts)
       setActiveVisualizationId(artifacts[artifacts.length - 1]?.id ?? '')
       setWorkspaceMode(artifacts.length ? 'visualization' : 'conversation')
+      setAssistantOpen(true)
       setSelectedTable(null)
       setMobilePanel(artifacts.length ? 'canvas' : 'assistant')
       setHasOlderMessages((page.offset ?? 0) > 0)
@@ -490,7 +699,7 @@ function ConversationWorkspace({
     } catch (requestError) {
       if (requestToken === conversationRequestToken.current) setError(requestError.message)
     }
-  }, [])
+  }, [scrollToLatest])
 
   useEffect(() => {
     if (
@@ -526,7 +735,10 @@ function ConversationWorkspace({
     requestedConversationId.current = null
     setConversation(null)
     setMessages([])
+    scrollToLatest()
+    setPendingPrompt('')
     setWorkspaceMode('conversation')
+    setAssistantOpen(true)
     setWorkspaceArtifacts([])
     setActiveVisualizationId('')
     setSelectedTable(null)
@@ -540,7 +752,7 @@ function ConversationWorkspace({
     setSaveNotice('')
     setPendingAnalyticsSave(null)
     onNewConversation?.()
-  }, [onNewConversation])
+  }, [onNewConversation, scrollToLatest])
 
   useEffect(() => {
     if (handledNewConversationRequest.current === newConversationRequest) return
@@ -561,11 +773,15 @@ function ConversationWorkspace({
     if (!conversation || messages.length === 0) return
     const offset = Math.max(0, messages[0].sequence - 1 - MESSAGE_PAGE_SIZE)
     if (offset === messages[0].sequence - 1) return
+    const requestToken = conversationRequestToken.current
     try {
       const page = await getConversation(conversation.id, {
         limit: MESSAGE_PAGE_SIZE,
         offset,
       })
+      if (requestToken !== conversationRequestToken.current) return
+      const viewport = messageViewportRef.current
+      if (viewport) prependScroll.current = { top: viewport.scrollTop, height: viewport.scrollHeight }
       const olderArtifacts = artifactsFromMessages(page.messages ?? [])
       setWorkspaceArtifacts((current) => mergeArtifacts(current, olderArtifacts))
       if (!workspaceArtifacts.length && olderArtifacts.length) {
@@ -579,11 +795,14 @@ function ConversationWorkspace({
     }
   }
 
-  async function submitMessage(event) {
-    event.preventDefault()
-    const content = draft.trim()
+  async function submitMessage(event, overrideContent) {
+    event?.preventDefault()
+    const content = (overrideContent ?? draft).trim()
     if (!content || sending) return
+    const requestToken = conversationRequestToken.current
 
+    scrollToLatest()
+    setPendingPrompt(content)
     setSendingPhase(pendingSource ? 'Preparing your data' : 'Preparing your request')
     setError('')
     try {
@@ -655,6 +874,7 @@ function ConversationWorkspace({
 
       setSendingPhase('Waiting for a complete, validated response')
       const response = await sendConversationMessage(activeConversation.id, content)
+      if (requestToken !== conversationRequestToken.current) return
       setConversation(response.conversation)
       onHistoryChanged?.()
       const nextMessages = [
@@ -668,16 +888,17 @@ function ConversationWorkspace({
         setSelectedTable(null)
         setActiveVisualizationId(artifacts[artifacts.length - 1].id)
         setWorkspaceMode('visualization')
-        setMobilePanel('canvas')
+        setMobilePanel('assistant')
       }
       setMessages(nextMessages.slice(-MESSAGE_PAGE_SIZE))
       setHasOlderMessages(
         nextMessages.length > MESSAGE_PAGE_SIZE || nextMessages[0].sequence > 1,
       )
-      if (response.error_code !== 'provider_timeout') setDraft('')
+      if (!['provider_timeout', 'provider_queue_timeout'].includes(response.error_code)) setDraft('')
     } catch (requestError) {
       setError(requestError.message)
     } finally {
+      setPendingPrompt('')
       setSendingPhase('')
     }
   }
@@ -868,10 +1089,22 @@ function ConversationWorkspace({
 
   if (!active) return null
 
+  const visualizationOpen = workspaceMode === 'visualization'
+  const visibleAssistant = !visualizationOpen || assistantOpen
+  const visibleMessages = pendingPrompt
+    ? [...messages, { id: 'pending-prompt', role: 'user', content: pendingPrompt }]
+    : messages
+  function openAssistant() {
+    setAssistantOpen(true)
+    setMobilePanel('assistant')
+  }
+
   return (
     <section
-      className={`conversation-workspace ${workspaceMode === 'visualization' ? 'is-visualization' : ''} ${workspaceMode === 'visualization' && !dataExplorerOpen ? 'is-data-hidden' : ''}`}
+      className={`conversation-workspace${visualizationOpen ? ' is-visualization' : ''}`}
       data-mobile-panel={mobilePanel}
+      data-data-hidden={!dataExplorerOpen}
+      data-assistant-hidden={!visibleAssistant}
       aria-label="InsightOS assistant"
       aria-busy={loading}
     >
@@ -882,7 +1115,7 @@ function ConversationWorkspace({
         projectId={projectId}
         datasetId={datasetId}
         conversationActive={Boolean(conversation)}
-        active={workspaceMode === 'visualization'}
+        active={visualizationOpen}
         open={dataExplorerOpen}
         onProjectChange={(value) => {
           setProjectId(value)
@@ -904,7 +1137,7 @@ function ConversationWorkspace({
           setMobilePanel('canvas')
         }}
       />
-      {workspaceMode === 'visualization' && (
+      {visualizationOpen && (
         <VisualizationCanvas
           artifacts={workspaceArtifacts}
           activeArtifactId={activeVisualizationId}
@@ -912,21 +1145,23 @@ function ConversationWorkspace({
           selectedTable={selectedTable}
           conversationScopeFixed={Boolean(conversation)}
           onSave={(reference) => {
-            setMobilePanel('assistant')
+            openAssistant()
             beginAnalyticsSave(reference)
           }}
           onReturnToConversation={() => {
             setWorkspaceMode('conversation')
-            setMobilePanel('assistant')
+            openAssistant()
           }}
           onOpenDataExplorer={() => {
             setDataExplorerOpen(true)
             setMobilePanel('data')
           }}
           dataExplorerOpen={dataExplorerOpen}
+          assistantOpen={assistantOpen}
+          onOpenAssistant={openAssistant}
         />
       )}
-      <div className="conversation-main">
+      <div className="conversation-main" hidden={!visibleAssistant}>
         <header className="conversation-header">
           <div className="assistant-workspace-identity">
             <span className="assistant-workspace-mark" aria-hidden="true">✦</span>
@@ -954,6 +1189,20 @@ function ConversationWorkspace({
                 {providerLabel}
               </span>
             )}
+            {visualizationOpen && (
+              <button
+                type="button"
+                className="adaptive-icon-button"
+                aria-label="Close Assistant"
+                title="Close Assistant"
+                onClick={() => {
+                  setAssistantOpen(false)
+                  setMobilePanel('canvas')
+                }}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
           </div>
         </header>
         {providerStatus?.message && !['healthy', 'configured'].includes(providerStatus.status) && (
@@ -962,114 +1211,122 @@ function ConversationWorkspace({
         {error && <p className="conversation-error" role="alert">{error}</p>}
         {saveNotice && <p className="save-notice" role="status">{saveNotice}</p>}
 
-        <div className="conversation-messages" aria-live="polite">
-          {hasOlderMessages && (
-            <button className="text-button" type="button" onClick={loadOlderMessages}>
-              Load older messages
+        <div className="conversation-transcript">
+          <div className="conversation-messages" aria-live="polite" ref={messageViewportRef} onScroll={updateScrollPosition}>
+            <div className="conversation-thread" ref={messageThreadRef}>
+              {hasOlderMessages && (
+                <button className="text-button" type="button" onClick={loadOlderMessages}>
+                  Load older messages
+                </button>
+              )}
+              {!conversation && !pendingPrompt && (
+                <div className="assistant-welcome">
+                  <div className="assistant-hero">
+                    <span className="assistant-hero-mark" aria-hidden="true">✦</span>
+                    <h1>What can I help you with?</h1>
+                    <p className="assistant-welcome-description">
+                      {hasDatasetContext
+                        ? `Explore ${datasetName} with a question or choose a suggestion below.`
+                        : 'Ask a general question about data or business, or add a dataset whenever you are ready.'}
+                    </p>
+                  </div>
+                  <div className="assistant-example-goals" aria-label="Example goals">
+                    {exampleGoals.map((goal) => (
+                      <button
+                        key={goal}
+                        className="example-goal-chip"
+                        type="button"
+                        onClick={() => {
+                          setDraft(goal)
+                          composerInputRef.current?.focus()
+                        }}
+                      >
+                        {goal}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {conversation && visibleMessages.length === 0 && (
+                <div className="conversation-empty conversation-empty-active">
+                  <p>
+                    {hasDatasetContext
+                      ? `What would you like to learn from ${datasetName}?`
+                      : 'What would you like to understand about business or data?'}
+                  </p>
+                  <div className="assistant-example-goals" aria-label="Example goals">
+                    {exampleGoals.map((goal) => (
+                      <button
+                        key={goal}
+                        className="example-goal-chip"
+                        type="button"
+                        onClick={() => {
+                          setDraft(goal)
+                          composerInputRef.current?.focus()
+                        }}
+                      >
+                        {goal}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {visibleMessages.map((message) => {
+                const executionStatus = message.metadata?.execution_status
+                const results = structuredResults(message)
+                const visibleResults = results.filter((result) => !INTERNAL_CHAT_RESULTS.has(result.tool)
+                  && result.status !== 'failed' && result.status !== 'blocked')
+                const content = message.role === 'assistant'
+                  ? assistantMessageText(message, results)
+                  : message.content
+                const isFailedAssistantMessage = content !== UNSUPPORTED_CHAT_MESSAGE
+                  && ['failed', 'provider_unavailable'].includes(executionStatus)
+
+                return (
+                  <article className={`chat-message chat-${message.role}`} key={message.id}>
+                    <p className="chat-role"><span className="chat-avatar" aria-hidden="true">{message.role === 'assistant' ? '✦' : 'Y'}</span>{message.role === 'assistant' ? 'InsightOS' : 'You'}</p>
+                    <p
+                      className={`chat-content ${isFailedAssistantMessage ? 'chat-error' : ''}`}
+                      role={isFailedAssistantMessage ? 'alert' : undefined}
+                    >
+                      {content}
+                    </p>
+                    {executionStatus === 'partial' && (!message.metadata?.error_code
+                      || visibleResults.some((result) => result.status === 'succeeded')) && (
+                      <p className="chat-warning">Partial result</p>
+                    )}
+                    {executionStatus === 'completed' && (
+                      <ToolActivityTimeline activities={message.metadata?.tool_activities} />
+                    )}
+                    {visibleResults.map((result, index) => (
+                      <StructuredResultCard
+                        key={`${result.tool ?? result.type ?? 'result'}-${index}`}
+                        result={result}
+                        onSave={beginAnalyticsSave}
+                        onConfirmCleaning={(plan) => submitMessage(null, `Confirm cleaning plan ${plan.id} ${plan.plan_fingerprint}`)}
+                        showCharts={workspaceMode !== 'visualization'}
+                      />
+                    ))}
+                  </article>
+                )
+              })}
+              {sending && (
+                <div className="sending-indicator" role="status">
+                  <span className="sending-dot" /><span className="sending-dot" /><span className="sending-dot" />
+                  <span>
+                    {longModelWait
+                      ? 'Still working — the complete response will appear after validation.'
+                      : `${sendingPhase}…`}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+          {showJumpToLatest && (
+            <button type="button" className="chat-jump-latest" onClick={scrollToLatest}>
+              <span aria-hidden="true">↓</span> Jump to latest
             </button>
           )}
-          {!conversation && (
-            <div className="assistant-welcome">
-              <div className="assistant-hero">
-                <span className="assistant-hero-mark" aria-hidden="true">✦</span>
-                <h1>What can I help you with?</h1>
-                <p className="assistant-welcome-description">
-                  {hasDatasetContext
-                    ? `Explore ${datasetName} with a question or choose a suggestion below.`
-                    : 'Ask a general question about data or business, or add a dataset whenever you are ready.'}
-                </p>
-              </div>
-              <div className="assistant-example-goals" aria-label="Example goals">
-                {exampleGoals.map((goal) => (
-                  <button
-                    key={goal}
-                    className="example-goal-chip"
-                    type="button"
-                    onClick={() => {
-                      setDraft(goal)
-                      composerInputRef.current?.focus()
-                    }}
-                  >
-                    {goal}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          {conversation && messages.length === 0 && (
-            <div className="conversation-empty conversation-empty-active">
-              <p>
-                {hasDatasetContext
-                  ? `What would you like to learn from ${datasetName}?`
-                  : 'What would you like to understand about business or data?'}
-              </p>
-              <div className="assistant-example-goals" aria-label="Example goals">
-                {exampleGoals.map((goal) => (
-                  <button
-                    key={goal}
-                    className="example-goal-chip"
-                    type="button"
-                    onClick={() => {
-                      setDraft(goal)
-                      composerInputRef.current?.focus()
-                    }}
-                  >
-                    {goal}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          {messages.map((message) => {
-            const executionStatus = message.metadata?.execution_status
-            const isFailedAssistantMessage = message.role === 'assistant' && (
-              executionStatus
-                ? executionStatus !== 'completed' && executionStatus !== 'partial'
-                : !message.content?.trim()
-            )
-            const content = message.content?.trim()
-              ? message.content
-              : message.role === 'assistant'
-                ? 'No response was generated. Please retry.'
-                : ''
-
-            return (
-              <article className={`chat-message chat-${message.role}`} key={message.id}>
-                <p className="chat-role"><span className="chat-avatar" aria-hidden="true">{message.role === 'assistant' ? '✦' : 'Y'}</span>{message.role === 'assistant' ? 'InsightOS' : 'You'}</p>
-                <p
-                  className={`chat-content ${isFailedAssistantMessage ? 'chat-error' : ''}`}
-                  role={isFailedAssistantMessage ? 'alert' : undefined}
-                >
-                  {content}
-                </p>
-                {executionStatus === 'partial' && <p className="chat-warning">Partial result</p>}
-                <ToolActivityTimeline activities={message.metadata?.tool_activities} />
-                {message.metadata?.structured_results?.map((result, index) => (
-                  <StructuredResultCard
-                    key={`${result.tool}-${index}`}
-                    result={result}
-                    onSave={beginAnalyticsSave}
-                    showCharts={workspaceMode !== 'visualization'}
-                    modelStatuses={providerStatus?.model_statuses}
-                  />
-                ))}
-                {message.metadata?.warnings?.map((warning, index) => (
-                  <p className="chat-warning" key={`${index}-${warning}`}>{warning}</p>
-                ))}
-              </article>
-            )
-          })}
-          {sending && (
-            <div className="sending-indicator" role="status">
-              <span className="sending-dot" /><span className="sending-dot" /><span className="sending-dot" />
-              <span>
-                {longModelWait
-                  ? 'Still working — the complete response will appear after validation.'
-                  : `${sendingPhase}…`}
-              </span>
-            </div>
-          )}
-          <div ref={messagesEndRef} />
         </div>
 
         {pendingAnalyticsSave && (
@@ -1119,7 +1376,7 @@ function ConversationWorkspace({
         )}
 
         <ConversationComposer
-          draft={draft}
+          draft={pendingPrompt ? '' : draft}
           sending={sending}
           onDraftChange={setDraft}
           onSubmit={submitMessage}
@@ -1497,7 +1754,7 @@ function ConversationWorkspace({
           </div>
         </details>
       </div>
-      {workspaceMode === 'visualization' && (
+      {visualizationOpen && (
         <nav className="adaptive-mobile-panel-switcher" aria-label="Workspace panels">
           {[
             { id: 'data', label: 'Data' },
@@ -1511,6 +1768,7 @@ function ConversationWorkspace({
               aria-pressed={mobilePanel === panel.id}
               onClick={() => {
                 if (panel.id === 'data') setDataExplorerOpen(true)
+                if (panel.id === 'assistant') setAssistantOpen(true)
                 setMobilePanel(panel.id)
               }}
             >

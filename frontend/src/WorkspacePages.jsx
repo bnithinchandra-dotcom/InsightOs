@@ -11,6 +11,7 @@ function PageState({ loading, error, children }) {
 
 export function HistoryPage({
   onSelectConversation,
+  onOpenProjectWorkspace,
   compact = false,
   selectedConversationId = null,
   showHeading = true,
@@ -88,10 +89,19 @@ export function HistoryPage({
                   type="button"
                   className="history-item"
                   aria-current={String(selectedConversationId) === String(conversation.id) ? 'true' : undefined}
-                  onClick={() => onSelectConversation(conversation.id)}
+                  onClick={() => {
+                    if (conversation.project_id && onOpenProjectWorkspace) {
+                      onOpenProjectWorkspace(conversation)
+                    } else {
+                      onSelectConversation(conversation.id)
+                    }
+                  }}
                 >
                   <span>{conversation.title}</span>
-                  <small>{new Date(conversation.updated_at).toLocaleString()}</small>
+                  <small>
+                    {conversation.project_id && onOpenProjectWorkspace ? 'Project workspace · ' : ''}
+                    {new Date(conversation.updated_at).toLocaleString()}
+                  </small>
                 </button>
               </li>
             ))}

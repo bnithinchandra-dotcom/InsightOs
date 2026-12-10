@@ -1,12 +1,14 @@
 import logging
 from os import getenv
 
-from minio import Minio
 from redis import Redis
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from minio import Minio
 
 from app.database import engine
+from app.local_paths import is_desktop_runtime
+from app.storage import get_storage_client
 
 
 logger = logging.getLogger(__name__)
@@ -19,11 +21,13 @@ def check_database() -> bool:
 
         return True
     except SQLAlchemyError as error:
-        logger.warning("PostgreSQL health check failed (%s)", type(error).__name__)
+        logger.warning("Database health check failed (%s)", type(error).__name__)
         return False
 
 
 def check_redis() -> bool:
+    if is_desktop_runtime():
+        return True
     redis_url = getenv("REDIS_URL")
     if not redis_url:
         redis_url = (
@@ -51,12 +55,15 @@ def check_storage() -> tuple[bool, dict[str, str]]:
     }
 
     try:
-        client = Minio(
-            getenv("MINIO_ENDPOINT", "minio:9000"),
-            access_key=getenv("MINIO_ACCESS_KEY"),
-            secret_key=getenv("MINIO_SECRET_KEY"),
-            secure=getenv("MINIO_SECURE", "false").lower() in {"1", "true", "yes"},
-        )
+        if is_desktop_runtime():
+            client = get_storage_client()
+        else:
+            client = Minio(
+                getenv("MINIO_ENDPOINT", "minio:9000"),
+                access_key=getenv("MINIO_ACCESS_KEY", "minioadmin"),
+                secret_key=getenv("MINIO_SECRET_KEY", "minioadmin"),
+                secure=getenv("MINIO_SECURE", "false").lower() == "true",
+            )
 
         all_available = True
         for bucket in buckets:

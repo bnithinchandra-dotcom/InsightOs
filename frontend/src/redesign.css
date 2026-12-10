@@ -64,10 +64,6 @@
   background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600;
 }
 
-.conversation-workspace.is-visualization.is-data-hidden > .adaptive-data-explorer {
-  display: none;
-}
-
 /* ---------- overview / command center ---------- */
 .ov { display: grid; gap: 36px; }
 .ov h2, .ov h3 { margin: 0; letter-spacing: -0.02em; }
@@ -325,8 +321,8 @@
 .conversation-workspace {
   display: flex;
   flex-direction: column;
-  width: min(100%, 900px);
-  max-width: 900px;
+  width: min(100%, 1040px);
+  max-width: 1040px;
   min-height: 0;
   flex: 1 1 auto;
   margin: 0 auto;
@@ -349,12 +345,12 @@
 
 .conversation-header {
   display: flex;
-  min-height: 58px;
+  min-height: 48px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 0 14px;
+  padding: 0 0 9px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -630,16 +626,50 @@ button.composer-source-card:focus-visible {
   color: var(--success);
 }
 
-.conversation-messages {
-  display: flex;
+.conversation-transcript {
+  position: relative;
   min-height: 0;
   flex: 1 1 auto;
+}
+
+.conversation-messages {
+  position: absolute;
+  inset: 0;
+  display: block;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.conversation-thread {
+  display: flex;
+  min-height: 100%;
   flex-direction: column;
-  gap: 22px;
-  padding: 10px 0 18px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  scroll-behavior: smooth;
+  gap: 12px;
+  padding: 12px 4px 14px 0;
+}
+
+.chat-jump-latest {
+  position: absolute;
+  z-index: 1;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-soft);
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-jump-latest span {
+  color: var(--accent-text);
 }
 
 .assistant-welcome {
@@ -764,18 +794,18 @@ button.composer-source-card:focus-visible {
 .chat-message {
   width: 100%;
   max-width: 100%;
-  padding: 12px 0 18px;
-  border: 0;
-  border-bottom: 1px solid var(--border-subtle);
-  border-radius: 0;
-  background: transparent;
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background: var(--bg-surface);
 }
 
 .chat-role {
   display: flex;
   align-items: center;
   gap: 9px;
-  margin: 0 0 8px;
+  margin: 0 0 4px;
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 600;
@@ -803,14 +833,14 @@ button.composer-source-card:focus-visible {
   margin: 0;
   color: var(--text-primary);
   font-size: 15px;
-  line-height: 1.75;
+  line-height: 1.6;
 }
 
 .chat-user {
   align-self: flex-end;
   width: fit-content;
   max-width: 82%;
-  padding: 13px 16px;
+  padding: 9px 13px;
   border: 1px solid var(--accent-line);
   border-radius: 16px 16px 4px 16px;
   background: var(--accent-soft);
@@ -880,12 +910,12 @@ button.composer-source-card:focus-visible {
 .conversation-composer[aria-label="Message the assistant"] {
   position: relative;
   display: grid;
-  min-height: 124px;
+  min-height: 0;
   flex: 0 0 auto;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
+  gap: 6px;
   margin: 0;
-  padding: 14px 16px 12px;
+  padding: 8px 11px;
   border: 1px solid var(--border-primary);
   border-radius: 18px;
   background: var(--bg-surface);
@@ -901,9 +931,9 @@ button.composer-source-card:focus-visible {
 
 .conversation-composer[aria-label="Message the assistant"] textarea {
   width: 100%;
-  min-height: 54px;
+  min-height: 42px;
   max-height: 170px;
-  padding: 5px 2px;
+  padding: 2px;
   resize: vertical;
   border: 0;
   outline: 0;
@@ -1040,7 +1070,9 @@ button.composer-source-card:focus-visible {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 9px 11px;
+  justify-self: start;
+  max-width: 100%;
+  padding: 4px 8px;
   border: 1px solid var(--accent-line);
   border-radius: 9px;
   background: var(--accent-soft);
@@ -1050,6 +1082,7 @@ button.composer-source-card:focus-visible {
 
 .local-file-notice strong {
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .local-file-notice a,
@@ -1082,7 +1115,7 @@ button.composer-source-card:focus-visible {
 
 .conversation-disclaimer {
   flex: 0 0 auto;
-  margin: 8px 0 0;
+  margin: 4px 0 0;
   padding: 0 2px;
   color: var(--text-muted);
   font-size: 11px;
@@ -1288,9 +1321,9 @@ button.composer-source-card:focus-visible {
     font-size: 20px;
   }
 
-  .conversation-messages {
-    gap: 16px;
-    padding: 0 0 4px;
+  .conversation-thread {
+    gap: 10px;
+    padding-top: 8px;
   }
 
   .assistant-welcome {
@@ -1337,9 +1370,8 @@ button.composer-source-card:focus-visible {
   }
 
   .conversation-composer[aria-label="Message the assistant"] {
-    min-height: 112px;
-    gap: 8px;
-    padding: 12px;
+    gap: 6px;
+    padding: 8px;
     border-radius: 16px;
   }
 
@@ -1515,8 +1547,8 @@ button.composer-source-card:focus-visible {
   font-family: var(--font-heading);
 }
 
-.conversation-workspace.is-visualization.is-data-hidden > .adaptive-data-explorer,
-.adaptive-data-explorer.is-closed {
+.adaptive-data-explorer.is-closed,
+.conversation-workspace > .conversation-main[hidden] {
   display: none;
 }
 
@@ -1527,16 +1559,27 @@ button.composer-source-card:focus-visible {
 }
 
 .conversation-workspace.is-visualization {
+  --workspace-data-width: 260px;
+  --workspace-chat-width: 380px;
+  --workspace-columns: var(--workspace-data-width) minmax(0, 1fr) var(--workspace-chat-width);
   display: grid;
   width: 100%;
   max-width: none;
   min-height: 0;
-  grid-template-columns: 260px minmax(0, 1fr) 380px;
+  grid-template-columns: var(--workspace-columns);
   gap: 12px;
 }
 
-.conversation-workspace.is-visualization.is-data-hidden {
-  grid-template-columns: minmax(0, 1fr) 380px;
+.conversation-workspace.is-visualization[data-data-hidden="true"] {
+  --workspace-columns: minmax(0, 1fr) var(--workspace-chat-width);
+}
+
+.conversation-workspace.is-visualization[data-assistant-hidden="true"] {
+  --workspace-columns: var(--workspace-data-width) minmax(0, 1fr);
+}
+
+.conversation-workspace.is-visualization[data-data-hidden="true"][data-assistant-hidden="true"] {
+  --workspace-columns: minmax(0, 1fr);
 }
 
 .conversation-workspace.is-visualization .conversation-main {
@@ -1587,9 +1630,9 @@ button.composer-source-card:focus-visible {
   padding: 6px 9px;
 }
 
-.conversation-workspace.is-visualization .conversation-messages {
-  gap: 14px;
-  padding: 10px 0;
+.conversation-workspace.is-visualization .conversation-thread {
+  gap: 10px;
+  padding-top: 8px;
 }
 
 .conversation-workspace.is-visualization .chat-role {
@@ -1869,6 +1912,7 @@ button.composer-source-card:focus-visible {
 
 .adaptive-canvas-heading {
   flex: 0 0 auto;
+  flex-wrap: wrap;
   padding-bottom: 16px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1887,6 +1931,7 @@ button.composer-source-card:focus-visible {
   display: flex;
   flex: 0 0 auto;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .adaptive-canvas-actions .button {
@@ -2160,12 +2205,9 @@ button.composer-source-card:focus-visible {
 
 @media (max-width: 1100px) and (min-width: 901px) {
   .conversation-workspace.is-visualization {
-    grid-template-columns: 220px minmax(0, 1fr) 330px;
+    --workspace-data-width: 220px;
+    --workspace-chat-width: 330px;
     gap: 8px;
-  }
-
-  .conversation-workspace.is-visualization.is-data-hidden {
-    grid-template-columns: minmax(0, 1fr) 330px;
   }
 
   .conversation-workspace.is-visualization .conversation-main {
@@ -2199,7 +2241,7 @@ button.composer-source-card:focus-visible {
     min-height: 0;
   }
 
-  .conversation-workspace.is-visualization[data-mobile-panel="data"] > .adaptive-data-explorer {
+  .conversation-workspace.is-visualization[data-mobile-panel="data"] > .adaptive-data-explorer:not(.is-closed) {
     display: flex;
   }
 
@@ -2207,7 +2249,7 @@ button.composer-source-card:focus-visible {
     display: flex;
   }
 
-  .conversation-workspace.is-visualization[data-mobile-panel="assistant"] > .conversation-main {
+  .conversation-workspace.is-visualization[data-mobile-panel="assistant"] > .conversation-main:not([hidden]) {
     display: flex;
   }
 
@@ -2298,6 +2340,10 @@ button.composer-source-card:focus-visible {
 
   .adaptive-canvas-actions .button {
     flex: 1 1 auto;
+  }
+
+  .adaptive-canvas-actions .adaptive-icon-button {
+    margin-inline-start: auto;
   }
 }
 

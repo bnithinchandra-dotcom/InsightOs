@@ -1,38 +1,35 @@
+let activeAccountId = null
+
+export function setApiAccount(id) {
+  activeAccountId = id
+}
+
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 export function cleanedDatasetDownloadUrl({ dataset_id, file_id, execution_id }, format) {
   return `${apiBaseUrl}/api/v1/datasets/${dataset_id}/files/${file_id}/preprocess/${execution_id}/artifact?format=${format}`
 }
 
+export function getCleaningComparison(datasetId, sourceFileId, executionId, signal) {
+  return get(
+    `/api/v1/datasets/${datasetId}/files/${sourceFileId}/cleaning-executions/${executionId}/comparison`,
+    signal,
+  ).then((value) => expectObject(value, 'cleaning comparison'))
+}
+
 async function request(path, { signal, method = 'GET', body } = {}) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     method,
     signal,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: {
+      ...(method === 'GET' ? {} : { 'X-InsightOS-Request': '1' }),
+      ...(activeAccountId === null ? {} : { 'X-InsightOS-Account': String(activeAccountId) }),
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  if (!response.ok) {
-    let message = `Request failed (${response.status}).`
-    let code
-    try {
-      const payload = await response.json()
-      const detail = payload?.detail
-      if (typeof detail === 'string' && detail.trim()) {
-        message = detail
-      } else if (typeof detail?.message === 'string' && detail.message.trim()) {
-        message = detail.message
-      }
-      if (typeof detail?.code === 'string') code = detail.code
-    } catch {
-      // Keep the status-based message when the server does not return JSON.
-    }
-    const error = new Error(message)
-    error.code = code
-    error.status = response.status
-    throw error
-  }
-
-  return response.json()
+  return readResponse(response, !path.startsWith('/api/v1/auth/'))
 }
 
 function get(path, signal) {
@@ -68,14 +65,6 @@ export function getLocalWorkspaceProfile(signal) {
     .then((value) => expectObject(value, 'workspace profile'))
 }
 
-export function createLocalWorkspaceProfile(payload, signal) {
-  return request('/api/v1/workspace/profile', {
-    signal,
-    method: 'POST',
-    body: payload,
-  }).then((value) => expectObject(value, 'workspace profile'))
-}
-
 export function createProject(payload, signal) {
   return request('/api/v1/projects', {
     signal,
@@ -102,6 +91,11 @@ export function getDatasetFiles(datasetId, signal) {
     .then((value) => expectArray(value, 'dataset files'))
 }
 
+export function getDatasetTablePreview(datasetId, fileId, tableIndex, offset, signal) {
+  const query = new URLSearchParams({ table_index: tableIndex, offset })
+  return get(`/api/v1/datasets/${datasetId}/files/${fileId}/preview?${query}`, signal)
+}
+
 export function getDatasetFile(datasetId, fileId, signal) {
   return get(`/api/v1/datasets/${datasetId}/files/${fileId}`, signal)
     .then((value) => expectObject(value, 'dataset file'))
@@ -113,13 +107,21 @@ export async function uploadDatasetFile(datasetId, file, signal) {
   const response = await fetch(`${apiBaseUrl}/api/v1/datasets/${datasetId}/files`, {
     method: 'POST',
     signal,
+    credentials: 'include',
+    headers: {
+      'X-InsightOS-Request': '1',
+      ...(activeAccountId === null ? {} : { 'X-InsightOS-Account': String(activeAccountId) }),
+    },
     body: form,
   })
   return expectObject(await readResponse(response), 'uploaded file')
 }
 
-async function readResponse(response) {
+async function readResponse(response, expireSession = true) {
   if (!response.ok) {
+    if (expireSession && response.status === 401) {
+      window.dispatchEvent(new Event(SESSION_EXPIRED))
+    }
     let message = `Request failed (${response.status}).`
     let code
     try {
@@ -307,6 +309,11 @@ export function getDashboards(signal) {
     .then((value) => expectArray(value, 'dashboards'))
 }
 
+export function getDashboardQuota(signal) {
+  return get('/api/v1/dashboards/quota', signal)
+    .then((value) => expectObject(value, 'dashboard generation quota'))
+}
+
 export function getDashboard(dashboardId, signal) {
   return get(`/api/v1/dashboards/${dashboardId}`, signal)
     .then((value) => expectObject(value, 'dashboard'))
@@ -386,4 +393,18 @@ export function createMonthlyForecast(payload, signal) {
 export function getMonthlyForecast(workflowId, signal) {
   return get(`/api/v1/analytics/forecasts/monthly/${workflowId}`, signal)
     .then((value) => expectObject(value, 'monthly forecast result'))
+}
+
+export const SESSION_EXPIRED = 'insightos-session-expired'
+
+export function signIn(body) {
+  return request('/api/v1/auth/login', { method: 'POST', body })
+}
+
+export function registerAccount(body) {
+  return request('/api/v1/auth/register', { method: 'POST', body })
+}
+
+export function signOut() {
+  return request('/api/v1/auth/logout', { method: 'POST' })
 }

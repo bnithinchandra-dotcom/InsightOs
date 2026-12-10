@@ -330,6 +330,23 @@ class SlimOrchestratorTurn(_StrictOrchestratorModel):
         return self
 
 
+class PlainChatTurn(_StrictOrchestratorModel):
+    decision: Literal["answer", "continue", "clarify", "abstain"]
+    response: StrictStr = Field(min_length=1, max_length=8_000)
+    clarification_questions: list[StrictStr] = Field(default_factory=list, max_length=8)
+
+    def as_orchestrator_turn(self) -> SlimOrchestratorTurn:
+        return SlimOrchestratorTurn(
+            decision=self.decision,
+            intent="Respond to the conversation",
+            plan=[],
+            tool_calls=[],
+            handoff_request=None,
+            response=self.response,
+            clarification_questions=self.clarification_questions,
+        )
+
+
 def classify_evidence_provenance(
     fact: str,
     *,

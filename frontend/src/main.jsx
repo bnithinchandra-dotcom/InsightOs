@@ -5,9 +5,10 @@ import '@fontsource-variable/space-grotesk'
 import '@fontsource/jetbrains-mono/400.css'
 import './index.css'
 import App from './App.jsx'
+import SessionGate from './SessionGate.jsx'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <App />
+    <SessionGate><App /></SessionGate>
   </StrictMode>,
 )
