@@ -1,0 +1,11 @@
+# GPU feasibility
+
+The saved Phase 3.3.15 Kaggle notebook remains unchanged in baseline_evidence/Kaggle_8B_Phase_3_3_15.ipynb; its original Downloads source is also pinned by SOURCE_HASHES.json. The saved run proves two Tesla T4 devices, pinned Qwen3-8B NF4/double-quant/FP16 loading in 186.810 seconds, placement across CUDA:0 and CUDA:1, train/validation forward checks and successful cleanup. Trainable parameters and optimizer steps were both zero. This is historical Kaggle evidence, not a new 3.3.16 execution.
+
+The defect originates in Phase 3.3.15 runtime.py feasibility(), inherited from Phase 3.3.14 training_core.py: its fallback says two-device placement is unimplemented and its placement field unconditionally describes single-device execution. Phase 3.3.16 removes that definition from generated active support and replaces it from corrections.py. build.py synchronizes the same corrected support into the notebook. No model loader, device policy, quantization, forward check or cleanup implementation was redesigned.
+
+Corrected statuses from the saved run (KAGGLE_BASELINE_FEASIBILITY.json): INFERENCE_MULTI_GPU_VERIFIED, TRAINING_MULTI_GPU_UNVERIFIED, BACKWARD_PASS_UNTESTED, OPTIMIZER_MEMORY_UNTESTED. Single-device evidence is classified separately; absent or mismatched evidence never becomes multi-GPU verification. Model/revision/dataset/config identities, completed frozen-forward evidence, integer zero lifecycle counters, cleanup and device memory/map agreement are checked before classification.
+
+Memory remains per device. The saved forward-run peaks after cleanup were approximately 2.656/3.028 GiB allocated and 4.018/3.779 GiB reserved for GPU0/GPU1 respectively. These are historical measurements for that inference run, not training-fit predictions. No total unified VRAM is reported.
+
+LoRA construction, backward, training checkpointing, optimizer state allocation, gradient accumulation under training, convergence and adapter export/reload remain untested. Existing training placement is still single CUDA:0. Two-device inference does not establish single- or multi-device training fit. No generic overall readiness PASS is emitted by the new feasibility report. New Kaggle execution: NOT_RUN.

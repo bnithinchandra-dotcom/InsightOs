@@ -133,7 +133,7 @@ class WorkflowTask(Base):
             name="ck_workflow_tasks_retry_bounds",
         ),
         CheckConstraint(
-            "timeout_seconds BETWEEN 1 AND 300",
+            "timeout_seconds BETWEEN 1 AND 600",
             name="ck_workflow_tasks_timeout_bounds",
         ),
         CheckConstraint("sequence > 0", name="ck_workflow_tasks_sequence"),
@@ -164,7 +164,7 @@ class WorkflowTask(Base):
     idempotent: Mapped[bool] = mapped_column(nullable=False, default=False)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=360)
     dataset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     file_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)

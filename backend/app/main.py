@@ -51,6 +51,7 @@ from app.authorization import (
     require_project_access as _require_project_access,
 )
 from app.database import SessionLocal, engine
+from app.storage import get_storage_client as configured_storage_client
 from app.agent.api import router as chat_router
 from app.agent.checkpointer import (
     close_postgres_checkpoint_saver,
@@ -646,12 +647,7 @@ class InvalidProfileResultError(ValueError):
 
 
 def get_storage_client() -> Minio:
-    return Minio(
-        getenv("MINIO_ENDPOINT", "minio:9000"),
-        access_key=getenv("MINIO_ACCESS_KEY"),
-        secret_key=getenv("MINIO_SECRET_KEY"),
-        secure=getenv("MINIO_SECURE", "false").lower() in {"1", "true", "yes"},
-    )
+    return configured_storage_client()
 
 
 def get_max_dataset_size_bytes() -> int:
@@ -3573,7 +3569,7 @@ def create_supervised_evaluation(request: SupervisedEvaluationRequest, *, owner:
                         "output_references": [],
                         "idempotent": True,
                         "max_retries": 0,
-                        "timeout_seconds": 300,
+                        "timeout_seconds": 600,
                     },
                 )
                 task_id = task.id
@@ -3880,7 +3876,7 @@ def create_monthly_forecast(request: MonthlyForecastRequest, *, owner: Authentic
                     "output_references": [],
                     "idempotent": True,
                     "max_retries": 0,
-                    "timeout_seconds": 300,
+                    "timeout_seconds": 600,
                 }
                 task = persist_workflow_task(session, workflow, plan_item)
                 task_id = task.id
@@ -10199,6 +10195,12 @@ def health_check():
         "service": "InsightOS",
         "version": "0.1.0",
     }
+
+
+@app.get("/health/resources")
+def resource_health_check():
+    from app.resource_policy import resource_profile_payload
+    return resource_profile_payload()
 
 
 @app.get("/health/database")

@@ -2638,7 +2638,7 @@ def run_benchmark(
                     base_url=OLLAMA_BASE_URL,
                     model=model_tag,
                     api_key=None,
-                    ollama_keep_alive_seconds=0,
+                    ollama_keep_alive_seconds=300,
                 )
                 provider = _CapturingProvider(create_provider(model_settings))
                 router = AgentModelRouter(

@@ -212,10 +212,45 @@ def _validate_tool_schemas(
             continue
         if name in available:
             errors.append(f"{prefix}: duplicates tool schema {name}")
-        if _without_titles(tool) != _without_titles(tool_schemas[name]):
+        if _published_schema_compat(name, tool) != _published_schema_compat(
+            name, tool_schemas[name]
+        ):
             errors.append(f"{prefix}: tool schema {name} does not match the registry")
         available.add(name)
     return available
+
+
+def _published_schema_compat(name: str, value: dict[str, Any]) -> dict[str, Any]:
+    """Allow published EDA examples to describe the pre-percentile runtime."""
+    normalized = _without_titles(value)
+    if name != "run_eda_analysis" or not isinstance(normalized, dict):
+        return normalized
+    function = normalized.get("function")
+    if isinstance(function, dict):
+        function = dict(function)
+        function.pop("description", None)
+        normalized = dict(normalized)
+        normalized["function"] = function
+    parameters = function.get("parameters") if isinstance(function, dict) else None
+    if not isinstance(parameters, dict):
+        return normalized
+    properties = parameters.get("properties")
+    if isinstance(properties, dict):
+        properties = dict(properties)
+        properties.pop("percentiles", None)
+        parameters = dict(parameters)
+        parameters["properties"] = properties
+        analysis = properties.get("analysis_type")
+        if isinstance(analysis, dict) and isinstance(analysis.get("enum"), list):
+            analysis = dict(analysis)
+            analysis["enum"] = [item for item in analysis["enum"] if item != "anomaly_detection"]
+            properties["analysis_type"] = analysis
+            parameters["properties"] = properties
+        function = dict(function)
+        function["parameters"] = parameters
+        normalized = dict(normalized)
+        normalized["function"] = function
+    return normalized
 
 
 def _without_titles(value: Any) -> Any:

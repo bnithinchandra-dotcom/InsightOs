@@ -25,6 +25,18 @@ def load_output_schema() -> dict[str, Any]:
     return load_json("output_schema.json")
 
 
+def load_visualization_spec_schema() -> dict[str, Any]:
+    schema = load_output_schema()
+    component = schema.get("$defs", {}).get("visualization_spec")
+    if not isinstance(component, dict):
+        raise ValueError("Output schema must define $defs.visualization_spec")
+    return {
+        "$schema": schema.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
+        "$id": schema.get("$id", "https://insightos.local/schemas/dashboard-visualization-plan-v1.json"),
+        **component,
+    }
+
+
 def load_decision_rules() -> dict[str, Any]:
     return load_json("decision_rules.json")
 
@@ -94,8 +106,13 @@ def validate_field_references(spec: dict[str, Any], available_fields: set[str]) 
     return {"valid": True, "fields": sorted(referenced)}
 
 
-def validate_visualization_spec(spec: dict[str, Any], available_fields: set[str] | None = None) -> dict[str, Any]:
-    schema = load_output_schema()
+def validate_visualization_spec(
+    spec: dict[str, Any],
+    available_fields: set[str] | dict[str, str] | None = None,
+    *,
+    cardinalities: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    schema = load_visualization_spec_schema()
     errors = sorted(Draft202012Validator(schema).iter_errors(spec), key=lambda error: list(error.path))
     if errors:
         raise ValueError(f"Visualization specification failed schema validation: {errors[0].message}")
@@ -136,13 +153,13 @@ def validate_visualization_spec(spec: dict[str, Any], available_fields: set[str]
             allowed = definition.get("allowed_values")
             if allowed is not None and value not in allowed:
                 raise ValueError(f"Unsupported value for {entry['id']} configuration {option}: {value}")
-        cardinality = spec.get("cardinality")
-        if isinstance(cardinality, dict):
-            for encoding, count in cardinality.items():
-                limits = entry["cardinality"].get(encoding)
-                if limits:
-                    if count < limits.get("min", 0) or count > limits.get("max", count):
-                        raise ValueError(f"Cardinality out of bounds for {entry['id']} encoding {encoding}")
+        if cardinalities is not None:
+            for encoding, limits in entry["cardinality"].items():
+                count = cardinalities.get(encoding)
+                if count is not None and (
+                    count < limits.get("min", 0) or count > limits.get("max", count)
+                ):
+                    raise ValueError(f"Cardinality out of bounds for {entry['id']} encoding {encoding}")
         layout = spec.get("layout", {})
         for dimension in ("width", "height"):
             value = layout.get(dimension)
@@ -165,7 +182,8 @@ def validate_visualization_spec(spec: dict[str, Any], available_fields: set[str]
         series_field = series.get("field")
         if series_field is not None and available_fields is not None and series_field not in field_types:
             raise ValueError(f"Series references unavailable field: {series_field}")
-    validate_field_references(spec, set(field_types)) if available_fields is not None else None
+    if available_fields is not None:
+        validate_field_references(spec, set(field_types))
     aggregation = spec.get("aggregation", {})
     for reference in aggregation.get("references", []):
         if not isinstance(reference, dict) or set(("field", "operation")) - reference.keys():

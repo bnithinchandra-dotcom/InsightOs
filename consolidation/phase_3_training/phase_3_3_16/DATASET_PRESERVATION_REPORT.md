@@ -1,0 +1,9 @@
+# Dataset preservation
+
+Only the existing 8B dataset is consumed. Authoritative Kaggle root is /kaggle/input/datasets/nithinchandrab/insightos2-datasets-8b; the saved run resolved /8b beneath it. Records remain 330: train 270, validation 30, held-out 30. Original messages, targets, masks, tokenizer config, lineage, provenance, split assignment and hashes are unchanged. Saved tokenization remains 330/330 with zero dropped/truncated/overlength rows; working tokenization was not rewritten.
+
+SOURCE_HASHES.json inventories 175 historical input/evidence files, their sizes/hashes, model/config identities, governance flags and the source Kaggle notebook. Its protected_8b ledger pins 19 protected files. validate.py verifies the existing manifest, all package member hashes, split/lineage identities, counts, config and original protected bytes. seal.py rechecks every pinned historical source after implementation.
+
+Kaggle_Input_8b.zip is copied byte-for-byte from Phase 3.3.15 as an immutable input/test fixture. Its original manifest is not resealed or rewritten; the mounted package support/metadata remain historical. Current executable support is runtime.py and the matching embedded notebook runtime. The saved Kaggle run used manifest aabd1f2178314c5c33bfe489f830e7afe26fabfd032460d2c1d757c88743765a; the unchanged Phase 3.3.15 distribution manifest is separately pinned. Both retain the same protected data/config identities; no new dataset version was created.
+
+No records were added, rewritten, dropped, reassigned or synthesized. No data augmentation, training-dataset download or automatic approval occurred. 4B/0.6B alternatives remain unapproved and are not consumed by this phase's 8B tests. Their existing governance/config/file hashes remain covered by the historical baseline inventory. Phase 3.3.15 reports and saved execution evidence are untouched.

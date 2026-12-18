@@ -11,9 +11,11 @@ from app.agent import langgraph_orchestrator as graph_module
 from app.agent.contracts import ToolResult
 from app.agent.specialist_agents import (
     AnalyticsDecision,
+    AnalyticsInterpretation,
     DataIntelligenceResult,
     PresentationResult,
     SpecialistAgentError,
+    validate_requested_eda_relevance,
 )
 from app.agent.langgraph_orchestrator import (
     SpecialistGraphServices,
@@ -90,6 +92,36 @@ class FakeRegistry:
     def execute(self, name, arguments, *, context=None):
         self.engine_calls += 1
         return json.dumps({"status": "succeeded"}), self.engine_result, "EDA"
+
+
+class FakeOperationRegistry(FakeRegistry):
+    def __init__(self, operation, engine_data):
+        super().__init__()
+        self.operation = operation
+        self.engine_result = ToolResult(
+            status="succeeded",
+            summary="Operation completed.",
+            data=engine_data,
+            references=tuple(ENGINE_REFERENCES),
+        )
+
+    def is_engine_operation(self, name):
+        return name == self.operation
+
+    def prepare_engine_inspection(self, name, arguments, *, context=None):
+        self.inspection_calls += 1
+        if name != self.operation or arguments != ARGUMENTS:
+            return ToolResult(
+                status="failed",
+                summary="Invalid operation.",
+                error_code="invalid_arguments",
+            )
+        return ToolResult(
+            status="succeeded",
+            summary="Source inspected.",
+            data=_inspection(self.current_fingerprint),
+            references=tuple(INSPECTION_REFERENCES),
+        )
 
 
 class FakePreparation:
@@ -306,6 +338,156 @@ def test_graph_builds_required_nodes_and_compiles(monkeypatch):
     }.issubset(graph.get_graph().nodes)
 
 
+@pytest.mark.parametrize(
+    ("operation", "engine_data"),
+    [
+        (
+            "run_quality_analysis",
+            {
+                "dataset_id": DATASET_ID,
+                "file_id": FILE_ID,
+                "status": "Completed",
+                "analysis_key": "quality-key",
+                "quality_report": {
+                    "analysis": {
+                        "source_sha256": SOURCE_FINGERPRINT,
+                        "analysis_key": "quality-key",
+                    },
+                    "provenance": {
+                        "verification": {"status": "verified"},
+                        "operation_type": "quality_analysis",
+                        "status": "completed",
+                    },
+                    "findings": [
+                        {
+                            "finding_id": "qf-missing",
+                            "rule_id": "missing_values",
+                            "title": "Missing values",
+                            "description": "Missing values were detected.",
+                            "classification": "missing",
+                            "severity": "warning",
+                            "scope": {"table_index": 0, "column_name": "sales"},
+                            "evidence": {"observed": {"affected_count": 3}},
+                            "denominator": {"basis": "rows", "count": 10},
+                        }
+                    ],
+                },
+            },
+        ),
+        (
+            "run_monthly_forecast",
+            {
+                "dataset_id": DATASET_ID,
+                "file_id": FILE_ID,
+                "status": "completed",
+                "source_fingerprint": SOURCE_FINGERPRINT,
+                "workflow_id": "f" * 32,
+                "forecast": [{"period": "2023-01", "predicted": 150.25}],
+                "evaluation": {
+                    "candidate": {"mae": 4.0, "rmse": 5.0, "wape": 2.5},
+                    "beats_baseline": True,
+                },
+            },
+        ),
+    ],
+)
+def test_graph_interprets_quality_and_forecast(
+    monkeypatch,
+    operation,
+    engine_data,
+):
+    calls = []
+
+    def run_data_intelligence(router, **kwargs):
+        calls.append(("data_intelligence", kwargs))
+        return (
+            DataIntelligenceResult(
+                contract_version=1,
+                status="completed",
+                summary="Data profile reviewed.",
+                observed_fields=["sales"],
+                recommended_operation=operation,
+                evidence_references=INSPECTION_REFERENCES,
+            ),
+            "data-model",
+        )
+
+    def run_analytics_decision(router, **kwargs):
+        calls.append(("analytics_decision", kwargs))
+        return (
+            AnalyticsDecision(
+                contract_version=1,
+                status="approved",
+                tool_name=operation,
+                arguments=ARGUMENTS,
+                summary="Approve the requested operation.",
+                evidence_references=INSPECTION_REFERENCES,
+            ),
+            "analytics-model",
+        )
+
+    def run_interpretation(router, **kwargs):
+        calls.append(("interpretation", kwargs))
+        evidence = kwargs["evidence"]
+        from app.agent.specialist_agents import operation_objective_findings
+
+        findings = operation_objective_findings(
+            evidence.operation,
+            evidence.result,
+            kwargs["objective"],
+        )
+        return (
+            AnalyticsInterpretation(
+                contract_version=1,
+                finding_ids=[0],
+                findings=[findings[0]],
+                evidence_references=kwargs["references"],
+            ),
+            "analytics-model",
+        )
+
+    def run_presentation(router, **kwargs):
+        calls.append(("presentation", kwargs))
+        return (
+            PresentationResult(
+                contract_version=1,
+                status="completed",
+                summary="The verified result was interpreted.",
+                evidence_references=ENGINE_REFERENCES,
+            ),
+            "presentation-model",
+        )
+
+    monkeypatch.setattr(graph_module, "run_data_intelligence", run_data_intelligence)
+    monkeypatch.setattr(graph_module, "run_analytics_decision", run_analytics_decision)
+    monkeypatch.setattr(graph_module, "run_analytics_interpretation", run_interpretation)
+    monkeypatch.setattr(graph_module, "run_presentation", run_presentation)
+    monkeypatch.setattr(graph_module, "SPECIALIST_PREPARATION", FakePreparationPlanner())
+
+    registry = FakeOperationRegistry(operation, engine_data)
+    state = _initial_state(
+        operation_type=operation,
+        user_request=(
+            "Which missing values are present?"
+            if operation == "run_quality_analysis"
+            else "What is the next forecast?"
+        ),
+        validation_response=None,
+        validation_structured_results=None,
+    )
+    output = _invoke(build_specialist_graph(services=_services(registry)), state)
+    assert [name for name, _ in calls] == [
+        "data_intelligence",
+        "analytics_decision",
+        "interpretation",
+        "presentation",
+    ]
+    assert output["analytics_interpretation"]["findings"][0]["value"] in {
+        3,
+        150.25,
+    }
+
+
 def test_graph_invokes_existing_specialists_scheduler_validator_and_presentation(
     monkeypatch,
 ):
@@ -372,6 +554,328 @@ def test_interrupted_presentation_resumes_without_replaying_engine(monkeypatch):
     assert resumed["execution_status"] == "completed"
     assert registry.engine_calls == 1
     assert [name for name, _ in calls].count("presentation") == 1
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, valid):
+    from app.agent.specialist_agents import AnalyticsInterpretation
+    from app.provenance import build_provenance
+
+    calls = _mock_specialists(monkeypatch)
+    registry = FakeRegistry()
+    source = {"dataset_id": DATASET_ID, "file_id": FILE_ID}
+    artifact, config = "b" * 64, "c" * 64
+    provenance = build_provenance(
+        operation_type="eda:univariate", operation_version="1",
+        status="completed", configuration_sha256=config,
+        inputs=[
+            {**source, "kind": "source", "sha256": SOURCE_FINGERPRINT},
+            {**source, "kind": "normalized_parquet", "sha256": artifact},
+        ],
+        outputs=[], verification_status="verified",
+        checks=[{"name": "normalized_artifact_checksum", "status": "verified"}],
+    )
+    result = {
+        "status": "completed", "analysis_type": "univariate",
+        "source": {**source, "artifact_sha256": artifact},
+        "configuration_sha256": config,
+        "columns": [{"name": "amount", "statistics": {"percentiles_linear": {"90.0": 4.6}}}],
+        "provenance": provenance if valid else {**provenance, "operation_id": "f" * 64},
+    }
+    registry.engine_result.data.update(
+        id=7, status="Completed", configuration_sha256=config, result=result
+    )
+
+    def interpret(_router, *, evidence, references, **kwargs):
+        calls.append(("interpretation", evidence))
+        assert evidence.result["columns"][0]["statistics"]["percentiles_linear"] == {"90.0": 4.6}
+        assert references[0]["id"] == 7
+        return AnalyticsInterpretation(
+            contract_version=1, finding_ids=[], findings=[], evidence_references=references,
+        ), "analytics-model"
+
+    monkeypatch.setattr(graph_module, "run_analytics_interpretation", interpret)
+    state = _initial_state()
+    state.pop("validation_response")
+    state.pop("validation_structured_results")
+    output = _invoke(build_specialist_graph(services=_services(registry)), state)
+    assert registry.engine_calls == 1
+    assert ("analytics_interpretation" in output) is valid
+    assert [name for name, _ in calls] == [
+        "data_intelligence", "analytics_decision", *(["interpretation"] if valid else []), "presentation",
+    ]
+
+
+@pytest.mark.parametrize("finding_ids", [[0], [42], [0, 0]])
+def test_analytics_interpretation_derives_values_from_engine(monkeypatch, finding_ids):
+    from app.agent import specialist_agents
+
+    def complete(_router, **kwargs):
+        assert kwargs["context"]["findings"][0]["value"] == 4.6
+        return specialist_agents.AnalyticsInterpretationAssessment(
+            contract_version=1, finding_ids=finding_ids,
+        ), "analytics-model"
+
+    monkeypatch.setattr(specialist_agents, "_invoke", complete)
+    evidence = specialist_agents.AnalyticsInterpretationInput(
+        execution_id="test-execution", dataset_id=DATASET_ID, file_id=FILE_ID,
+        source_fingerprint=SOURCE_FINGERPRINT,
+        result={
+            "configuration": {"percentiles": [90.0]},
+            "columns": [{"name": "amount", "statistics": {"percentiles_linear": {"90.0": 4.6}}}],
+        },
+    )
+    arguments = dict(
+        objective="Calculate P90", workflow_id=WORKFLOW_ID, conversation_id=None,
+        evidence=evidence, references=ENGINE_REFERENCES,
+    )
+    if finding_ids != [0]:
+        with pytest.raises(SpecialistAgentError, match="invalid finding IDs"):
+            specialist_agents.run_analytics_interpretation(object(), **arguments)
+        return
+    interpreted, _ = specialist_agents.run_analytics_interpretation(object(), **arguments)
+    assert interpreted.findings[0]["statistic"] == "P90"
+    assert interpreted.findings[0]["value"] == 4.6
+
+
+@pytest.mark.parametrize(
+    ("operation", "objective", "result", "expected"),
+    [
+        (
+            "run_quality_analysis",
+            "Which missing values are present?",
+            {
+                "findings": [
+                    {
+                        "finding_id": "qf-missing",
+                        "rule_id": "missing_values",
+                        "title": "Missing values",
+                        "description": "Missing values were detected.",
+                        "classification": "missing",
+                        "severity": "warning",
+                        "scope": {"table_index": 0, "column_name": "sales"},
+                        "evidence": {"observed": {"affected_count": 3}},
+                        "denominator": {"basis": "rows", "count": 10},
+                    }
+                ]
+            },
+            ("missing_values", 3),
+        ),
+        (
+            "run_monthly_forecast",
+            "What is the forecast MAE?",
+            {
+                "forecast": [{"period": "2023-01", "predicted": 150.25}],
+                "evaluation": {
+                    "candidate": {"mae": 4.0, "rmse": 5.0, "wape": 2.5},
+                    "beats_baseline": True,
+                },
+            },
+            ("forecast_mae", 4.0),
+        ),
+    ],
+)
+def test_operation_interpretation_derives_values_from_engine(
+    monkeypatch,
+    operation,
+    objective,
+    result,
+    expected,
+):
+    from app.agent import specialist_agents
+
+    def complete(_router, **kwargs):
+        findings = kwargs["context"]["findings"]
+        assert len(findings) == 1
+        return specialist_agents.AnalyticsInterpretationAssessment(
+            contract_version=1,
+            finding_ids=[0],
+        ), "analytics-model"
+
+    monkeypatch.setattr(specialist_agents, "_invoke", complete)
+    evidence = specialist_agents.AnalyticsInterpretationInput(
+        execution_id="test-execution",
+        operation=operation,
+        dataset_id=DATASET_ID,
+        file_id=FILE_ID,
+        source_fingerprint=SOURCE_FINGERPRINT,
+        result=result,
+    )
+    interpreted, _ = specialist_agents.run_analytics_interpretation(
+        object(),
+        objective=objective,
+        workflow_id=WORKFLOW_ID,
+        conversation_id=None,
+        evidence=evidence,
+        references=ENGINE_REFERENCES,
+    )
+    assert (interpreted.findings[0]["statistic"], interpreted.findings[0]["value"]) == expected
+
+
+def test_covariance_and_anomaly_findings_preserve_undefined_and_zero():
+    from app.agent.specialist_agents import eda_interpretation_findings
+
+    pairs = [{"left_column": "a", "right_column": "b", "statistics": {"covariance": -2.5}}]
+    findings = eda_interpretation_findings({"pair_results": pairs})
+    assert [(f["statistic"], f["value"]) for f in findings] == [("covariance", -2.5)]
+    for count in (None, 0, 2):
+        finding, = eda_interpretation_findings({
+            "analyzed_columns": ["amount"], "anomaly_summary": {"anomaly_count": count}
+        })
+        assert finding["label"] == "amount"
+        assert finding["value"] == count
+
+
+@pytest.mark.parametrize(("objective", "expected"), [
+    ("What is the P90?", {"P90": 4.6}),
+    ("Calculate P90. Do not report the mean.", {"P90": 4.6}),
+    ("Compare mean and P90", {"P90": 4.6, "mean": 3}),
+    ("What is the average?", {"mean": 3}),
+    ("Compare P90 and the 95th percentile", {"P90": 4.6, "P95": None}),
+    ("Explain anomalies", {"anomaly_count": 0, "threshold": 3.5}),
+])
+def test_requested_finding_scope(objective, expected):
+    from app.agent.specialist_agents import objective_findings
+
+    result = {"configuration": {"percentiles": [90]}, "analyzed_columns": ["sales"],
+              "columns": [{"name": "sales", "statistics": {"mean": 3, "percentiles_linear": {"90.0": 4.6}}}],
+              "anomaly_summary": {"anomaly_count": 0, "threshold": 3.5}}
+    assert {f["statistic"]: f["value"] for f in objective_findings(result, objective)} == expected
+
+
+def test_p90_only_rejects_mean_as_extra_finding():
+    with pytest.raises(ValueError, match="outside the explicitly requested"):
+        validate_requested_eda_relevance(
+            "What is the P90?",
+            [{"statistic": "P90", "value": 4.6}, {"statistic": "mean", "value": 3}],
+        )
+
+    validate_requested_eda_relevance(
+        "What is the P90?",
+        [{"statistic": "P90", "value": 4.6}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("operation", "objective", "expected"),
+    [
+        (
+            "run_quality_analysis",
+            "Which missing values are present?",
+            {"missing_values": 3},
+        ),
+        (
+            "run_monthly_forecast",
+            "What is the next forecast?",
+            {"forecast_value": 150.25},
+        ),
+        (
+            "run_monthly_forecast",
+            "What is the forecast MAE?",
+            {"forecast_mae": 4.0},
+        ),
+    ],
+)
+def test_operation_specific_requested_finding_scope(operation, objective, expected):
+    from app.agent.specialist_agents import operation_objective_findings
+
+    result = {
+        "findings": [
+            {
+                "finding_id": "qf-missing",
+                "rule_id": "missing_values",
+                "title": "Missing values",
+                "description": "Missing values were detected.",
+                "classification": "missing",
+                "severity": "warning",
+                "scope": {"table_index": 0, "column_name": "sales"},
+                "evidence": {"observed": {"affected_count": 3}},
+                "denominator": {"basis": "rows", "count": 10},
+            }
+        ],
+        "forecast": [{"period": "2023-01", "predicted": 150.25}],
+        "evaluation": {
+            "candidate": {"mae": 4.0, "rmse": 5.0, "wape": 2.5},
+            "beats_baseline": True,
+        },
+    }
+    assert {
+        finding["statistic"]: finding["value"]
+        for finding in operation_objective_findings(operation, result, objective)
+    } == expected
+
+
+@pytest.mark.parametrize(
+    ("operation", "objective", "expected"),
+    [
+        ("run_quality_analysis", "Which missing values are present?", ["missing"]),
+        ("run_monthly_forecast", "What is the next forecast?", ["forecast_value"]),
+        ("run_monthly_forecast", "What is the forecast MAE?", ["forecast_mae"]),
+    ],
+)
+def test_operation_requested_metrics(operation, objective, expected):
+    from app.agent.specialist_agents import operation_requested_metrics
+
+    assert operation_requested_metrics(operation, objective) == set(expected)
+
+
+def test_live_p90_relevance_probe(monkeypatch):
+    import os
+
+    if os.getenv("INSIGHTOS_RUN_LIVE_PROBE") != "1":
+        pytest.skip("Live Ollama probe disabled")
+
+    from app.agent.config import get_agent_settings
+    from app.agent.model_router import AgentModelRouter
+    from app.agent.providers import OllamaProvider
+    from app.agent.specialist_agents import (
+        AnalyticsInterpretationInput,
+        run_analytics_interpretation,
+    )
+
+    settings = get_agent_settings()
+    provider = OllamaProvider(settings)
+    router = AgentModelRouter(settings=settings, provider=provider)
+    result = {
+        "configuration": {"percentiles": [90.0]},
+        "analyzed_columns": ["amount"],
+        "columns": [
+            {
+                "name": "amount",
+                "statistics": {
+                    "mean": 3,
+                    "percentiles_linear": {"90.0": 4.6},
+                },
+            }
+        ],
+    }
+    evidence = AnalyticsInterpretationInput(
+        execution_id="live-p90-execution",
+        operation="run_eda_analysis",
+        dataset_id=DATASET_ID,
+        file_id=FILE_ID,
+        source_fingerprint=SOURCE_FINGERPRINT,
+        result=result,
+    )
+    references = [
+        {
+            "type": "eda_analysis",
+            "id": 7,
+            "dataset_id": DATASET_ID,
+            "file_id": FILE_ID,
+            "execution_id": "live-p90-execution",
+        }
+    ]
+    interpreted, _ = run_analytics_interpretation(
+        router,
+        objective="What is the P90?",
+        workflow_id=WORKFLOW_ID,
+        conversation_id=None,
+        evidence=evidence,
+        references=references,
+    )
+    assert [finding["statistic"] for finding in interpreted.findings] == ["P90"]
+    assert interpreted.findings[0]["value"] == 4.6
 
 
 @pytest.mark.parametrize(

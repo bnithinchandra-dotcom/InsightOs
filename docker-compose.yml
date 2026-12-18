@@ -1,5 +1,16 @@
 services:
 
+  database-init:
+    build:
+      context: ./backend
+    restart: "no"
+    env_file:
+      - .env
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   minio-init:
     build:
       context: ./backend
@@ -19,17 +30,27 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      INSIGHTOS_LANGGRAPH_CHECKPOINT_REQUIRED: "true"
     ports:
       - "127.0.0.1:${BACKEND_PORT}:8000"
     volumes:
       - ./backend:/app
     depends_on:
+      database-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
 
   worker:
     build:

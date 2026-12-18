@@ -35,6 +35,56 @@ from app.agent.slim_orchestrator import (
 from app.agent.tools import StrictArguments, ToolDefinition, ToolRegistry
 
 
+def test_trusted_normalization_failure_answer_requires_no_clarification():
+    turn = SlimOrchestratorTurn.model_validate({
+        "decision": "answer",
+        "intent": "Why did the exploratory analysis stop before producing statistics?",
+        "plan": [],
+        "tool_calls": [],
+        "handoff_request": None,
+        "response": "EDA was blocked because normalized output was unavailable. No statistics were produced by that attempt.",
+        "clarification_questions": [],
+    })
+    validate_runtime_turn(
+        turn,
+        user_message="Why did the exploratory analysis stop before producing statistics?",
+        trusted_failed_tool_counts={},
+        prior_verified_profiles=set(),
+        prior_successful_tools=set(),
+        trusted_scope_available=True,
+        trusted_runtime_state={
+            "error": {
+                "detail": {
+                    "code": "normalization_unavailable",
+                    "message": "EDA requires ready normalized output.",
+                    "status": "NotStarted",
+                }
+            },
+            "normalization_status": "NotStarted",
+        },
+    )
+
+
+def test_missing_dataset_scope_still_requires_clarification():
+    turn = SlimOrchestratorTurn.model_validate({
+        "decision": "clarify",
+        "intent": "Clarify the dataset scope",
+        "plan": [],
+        "tool_calls": [],
+        "handoff_request": None,
+        "response": "Which dataset should I analyze?",
+        "clarification_questions": ["Which dataset should I analyze?"],
+    })
+    validate_runtime_turn(
+        turn,
+        user_message="Build a dashboard.",
+        trusted_failed_tool_counts={},
+        prior_verified_profiles=set(),
+        prior_successful_tools=set(),
+        trusted_scope_available=False,
+    )
+
+
 class SequenceProvider:
     def __init__(self, outputs):
         self.outputs = iter(outputs)

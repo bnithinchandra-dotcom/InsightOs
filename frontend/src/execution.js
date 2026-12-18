@@ -1,5 +1,5 @@
 const MAX_HASH_BYTES = 16 * 1024 * 1024
-const DEFAULT_TIMEOUT_MS = 10_000
+const DEFAULT_TIMEOUT_MS = 310_000
 let nextRequestId = 1
 
 export class ExecutionError extends Error {
@@ -188,8 +188,8 @@ export function createBrowserExecutionClient({
   workerFactory = createWorker,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
-    throw new RangeError('Browser task timeout must be greater than 0 and at most 300000 ms.')
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 600_000) {
+    throw new RangeError('Browser task timeout must be greater than 0 and at most 600000 ms.')
   }
   let capabilityPromise
 

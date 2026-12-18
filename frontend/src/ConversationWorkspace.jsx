@@ -63,7 +63,7 @@ const INTERNAL_CHAT_RESULTS = new Set([
 
 const UNSUPPORTED_CHAT_MESSAGE = 'I couldn’t complete that analysis in chat. Try asking for a dataset summary or a data quality check.'
 
-function assistantMessageText(message, results) {
+export function assistantMessageText(message, results) {
   const { execution_status: status, error_code: errorCode } = message.metadata ?? {}
   const trace = results.find((result) => result.tool === 'orchestration_trace')
   if (results.some((result) => result.type === 'pending_clarification'
@@ -86,6 +86,9 @@ function assistantMessageText(message, results) {
   if (errorCode === 'provider_queue_timeout') {
     return 'The AI model was busy. Wait for the other request to finish, then try again.'
   }
+  if (errorCode === 'workflow_deadline_exceeded') {
+    return 'This request reached its time limit. Start a new request to try again.'
+  }
   if (['specialist_handoff_not_dispatched', 'specialist_handoff_unavailable'].includes(errorCode)) {
     return 'I couldn’t start that analysis. Try a narrower request with the metric and columns you want to use.'
   }
@@ -99,17 +102,18 @@ function assistantMessageText(message, results) {
   return message.content?.trim() ? message.content : 'No response was generated. Please try again.'
 }
 
-function toVisualizationArtifact(id, tool, data, summary, references = [], warnings = []) {
+export function toVisualizationArtifact(id, tool, data, summary, references = [], warnings = [], objective = '') {
   const charts = Array.isArray(data?.charts) ? data.charts : []
   const findings = Array.isArray(data?.findings) ? data.findings : []
   if (tool === 'run_eda_analysis' && data?.result?.status === 'completed') {
     const { result } = data
     const columns = Array.isArray(result.columns) ? result.columns : []
-    const metrics = columns.flatMap(({ name, statistics }) => [
-      ['Minimum', statistics?.minimum],
-      ['Maximum', statistics?.maximum],
-      ['Mean', statistics?.mean],
-    ].filter(([, value]) => Number.isFinite(value)).map(([label, value]) => ({
+    const p90Only = /\b(?:p\s*90|90th percentile)\b/i.test(objective)
+      && /\b(?:do not|don't|avoid|without|omit|exclude)\s+(?:report\s+)?(?:the\s+)?(?:mean|average)\b/i.test(objective)
+    const metrics = columns.flatMap(({ name, statistics }) => (p90Only
+      ? [['P90', statistics?.percentiles_linear?.['90.0']]]
+      : [['Minimum', statistics?.minimum], ['Maximum', statistics?.maximum], ['Mean', statistics?.mean]]
+    ).filter(([, value]) => Number.isFinite(value)).map(([label, value]) => ({
       label: `${name} · ${label}`, value,
     })))
     const distributions = columns.flatMap(({ name, statistics }) => {
@@ -158,6 +162,7 @@ function toVisualizationArtifact(id, tool, data, summary, references = [], warni
       : tool.replaceAll('_', ' '),
     summary: typeof data?.summary === 'string' ? data.summary : '',
     metrics: Array.isArray(data?.metrics) ? data.metrics : [],
+    layout: Array.isArray(data?.layout) ? data.layout : [],
     dashboardId: tool === 'automatic_dashboard' ? data?.dashboard_id : null,
     charts,
     findings,
@@ -174,7 +179,12 @@ function structuredResults(message) {
 }
 
 function artifactsFromMessages(items) {
+  let objective = ''
   return items.flatMap((message) => {
+    if (message.role === 'user') {
+      objective = message.content ?? ''
+      return []
+    }
     if (message.role !== 'assistant') return []
     return structuredResults(message).flatMap((result, index) => {
       if (INTERNAL_CHAT_RESULTS.has(result.tool) || result.type === 'pending_clarification'
@@ -186,6 +196,7 @@ function artifactsFromMessages(items) {
         result.summary,
         result.references,
         result.warnings,
+        objective,
       )
       return artifact ? [artifact] : []
     })
@@ -579,6 +590,8 @@ function ConversationWorkspace({
   const composerInputRef = useRef(null)
   const requestedConversationId = useRef(null)
   const conversationRequestToken = useRef(0)
+  const submissionInFlight = useRef(false)
+  const pendingSubmission = useRef(null)
   const handledNewConversationRequest = useRef(newConversationRequest)
 
   useEffect(() => {
@@ -798,7 +811,8 @@ function ConversationWorkspace({
   async function submitMessage(event, overrideContent) {
     event?.preventDefault()
     const content = (overrideContent ?? draft).trim()
-    if (!content || sending) return
+    if (!content || sending || submissionInFlight.current) return
+    submissionInFlight.current = true
     const requestToken = conversationRequestToken.current
 
     scrollToLatest()
@@ -873,7 +887,27 @@ function ConversationWorkspace({
       }
 
       setSendingPhase('Waiting for a complete, validated response')
-      const response = await sendConversationMessage(activeConversation.id, content)
+      if (pendingSubmission.current?.conversationId !== activeConversation.id
+        || pendingSubmission.current?.content !== content) {
+        let persistedSubmission = null
+        try {
+          persistedSubmission = JSON.parse(sessionStorage.getItem(`insightos-chat-submission:${activeConversation.id}`))
+        } catch { /* Invalid or unavailable storage cannot grant a request identity. */ }
+        pendingSubmission.current = {
+          conversationId: activeConversation.id,
+          content,
+          requestId: persistedSubmission?.content === content && typeof persistedSubmission.requestId === 'string'
+            ? persistedSubmission.requestId : crypto.randomUUID(),
+        }
+      }
+      try {
+        sessionStorage.setItem(`insightos-chat-submission:${activeConversation.id}`, JSON.stringify(pendingSubmission.current))
+      } catch { /* Server admission and its unique workflow identity still apply. */ }
+      const response = await sendConversationMessage(
+        activeConversation.id, content, undefined, pendingSubmission.current.requestId,
+      )
+      pendingSubmission.current = null
+      try { sessionStorage.removeItem(`insightos-chat-submission:${activeConversation.id}`) } catch { /* Storage may be unavailable. */ }
       if (requestToken !== conversationRequestToken.current) return
       setConversation(response.conversation)
       onHistoryChanged?.()
@@ -882,7 +916,7 @@ function ConversationWorkspace({
         response.user_message,
         response.assistant_message,
       ]
-      const artifacts = artifactsFromMessages([response.assistant_message])
+      const artifacts = artifactsFromMessages([response.user_message, response.assistant_message])
       setWorkspaceArtifacts((current) => mergeArtifacts(current, artifacts))
       if (artifacts.length) {
         setSelectedTable(null)
@@ -898,6 +932,7 @@ function ConversationWorkspace({
     } catch (requestError) {
       setError(requestError.message)
     } finally {
+      submissionInFlight.current = false
       setPendingPrompt('')
       setSendingPhase('')
     }

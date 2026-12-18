@@ -67,8 +67,8 @@ def main() -> int:
 
     redis_client = redis.Redis.from_url(
         get_redis_url(),
-        socket_connect_timeout=3,
-        socket_timeout=3,
+        socket_connect_timeout=303,
+        socket_timeout=303,
         decode_responses=True,
     )
 

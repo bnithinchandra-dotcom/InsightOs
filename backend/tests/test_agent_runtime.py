@@ -1408,6 +1408,36 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual(outcome.status, "provider_unavailable")
         self.assertEqual(outcome.error_code, "provider_not_configured")
 
+    def test_account_model_cooldown_is_reported_instead_of_generic_evidence_error(self):
+        class CooldownContext:
+            def __enter__(self):
+                raise ProviderError(
+                    "account_model_cooldown",
+                    "Your account reached 24,000 model tokens. AI generation will be "
+                    "available in about 1 minute. Data tools are still available.",
+                )
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch(
+            "app.agent.model_router.account_generation",
+            return_value=CooldownContext(),
+        ):
+            outcome = execute_agent_request(
+                user_message="What conclusion can you draw from this dataset?",
+                history=[],
+                context={"dataset_id": 7},
+                account_owner_id=1,
+                settings=settings(),
+                provider=SequenceProvider([]),
+            )
+
+        self.assertEqual(outcome.status, "provider_unavailable")
+        self.assertEqual(outcome.error_code, "account_model_cooldown")
+        self.assertIn("24,000 model tokens", outcome.assistant_text)
+        self.assertIn("Data tools are still available", outcome.assistant_text)
+
 
 def test_engine_request_runs_through_specialist_graph_once():
     workflow_id = "a" * 32

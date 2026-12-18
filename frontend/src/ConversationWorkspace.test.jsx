@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import ConversationWorkspace, { CleaningArtifactCard } from './ConversationWorkspace'
+import ConversationWorkspace, { CleaningArtifactCard, assistantMessageText, toVisualizationArtifact } from './ConversationWorkspace'
 
 const conversation = {
   id: 12,
@@ -20,7 +20,25 @@ function jsonResponse(body, status = 200) {
 }
 
 describe('conversation workspace', () => {
+  it('shows an explicit workflow deadline failure', () => {
+    expect(assistantMessageText({ content: 'The workflow deadline expired.', metadata: {
+      execution_status: 'failed', error_code: 'workflow_deadline_exceeded',
+    } }, [])).toBe('This request reached its time limit. Start a new request to try again.')
+  })
+  it('shows requested P90 without an explicitly excluded mean in the EDA canvas', () => {
+    const artifact = toVisualizationArtifact('p90', 'run_eda_analysis', {
+      result: { status: 'completed', rows_analyzed: 4, columns: [{
+        name: 'amount', statistics: { minimum: 10, maximum: 40, mean: 25,
+          percentiles_linear: { '90.0': 37 } },
+      }] },
+    }, 'EDA completed.', [], [], 'Calculate P90 for amount. Do not report the mean.')
+    expect(artifact.metrics).toEqual([
+      { label: 'Rows analyzed', value: 4 },
+      { label: 'amount · P90', value: 37 },
+    ])
+  })
   beforeEach(() => {
+    sessionStorage.clear()
     globalThis.fetch = vi.fn(async (input, options = {}) => {
       const url = new URL(String(input), window.location.origin)
       if (url.pathname === '/api/v1/chat/conversations' && options.method === 'POST') {
@@ -351,8 +369,43 @@ describe('conversation workspace', () => {
       new URL(String(url), window.location.origin).pathname
       === `/api/v1/chat/conversations/${conversation.id}/messages`
     ))
-    expect(JSON.parse(sentRequest[1].body)).toEqual({ content: 'Show my profile' })
+    expect(JSON.parse(sentRequest[1].body)).toEqual({
+      content: 'Show my profile',
+      request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    })
     expect(input.value).toBe('')
+  })
+
+  it('reuses the admitted submission identity after a transport failure and remount', async () => {
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    const submitted = []
+    let failFirst = true
+    globalThis.fetch.mockImplementation((input, options = {}) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === `/api/v1/chat/conversations/${conversation.id}/messages`) {
+        submitted.push(JSON.parse(options.body))
+        if (failFirst) {
+          failFirst = false
+          return Promise.reject(new Error('Connection interrupted'))
+        }
+      }
+      return defaultFetch(input, options)
+    })
+    const first = render(<ConversationWorkspace initialConversationId={conversation.id} />)
+    let input = await screen.findByLabelText('Your message')
+    fireEvent.change(input, { target: { value: 'Show my profile' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(submitted).toHaveLength(1))
+    await screen.findByText('Connection interrupted')
+    first.unmount()
+    render(<ConversationWorkspace initialConversationId={conversation.id} />)
+    input = await screen.findByLabelText('Your message')
+    fireEvent.change(input, { target: { value: 'Show my profile' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByText('The stored profile is ready.')
+    expect(submitted).toHaveLength(2)
+    expect(submitted[1]).toEqual(submitted[0])
+    expect(sessionStorage.getItem(`insightos-chat-submission:${conversation.id}`)).toBeNull()
   })
 
   it('loads a conversation selected from History', async () => {
@@ -1163,6 +1216,13 @@ it('displays human-readable error when analytics capabilities return 404', async
                       series: [{ name: 'Revenue', values: [12] }],
                     },
                   }],
+                  layout: [{
+                    chart_index: 0,
+                    x: 0,
+                    y: 0,
+                    width: 12,
+                    height: 6,
+                  }],
                   findings: [],
                 },
                 references: [],
@@ -1189,6 +1249,8 @@ it('displays human-readable error when analytics capabilities return 404', async
 
     expect(await screen.findByLabelText('Visualization Canvas')).toBeTruthy()
     expect(screen.getAllByRole('heading', { name: 'Monthly revenue' }).length).toBeGreaterThan(0)
+    expect(screen.getByLabelText('Dashboard charts').querySelector('.dashboard-chart-placement').style.gridColumn)
+      .toBe('1 / span 12')
     const workspace = screen.getByLabelText('InsightOS assistant')
     fireEvent.change(screen.getByLabelText('Your message'), { target: { value: 'Unsaved follow-up' } })
     fireEvent.click(screen.getByRole('button', { name: 'Close Assistant' }))

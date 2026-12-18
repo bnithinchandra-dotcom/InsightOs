@@ -125,7 +125,25 @@ export default function VisualizationCanvas({
                   ))}
                 </dl>
               )}
-              {activeArtifact.charts.map((chart) => (
+              {Array.isArray(activeArtifact.layout) && activeArtifact.layout.length > 0 ? (
+                <div className="dashboard-section-chart-grid has-saved-layout" aria-label="Dashboard charts">
+                  {activeArtifact.charts.map((chart, index) => {
+                    const position = activeArtifact.layout.find((item) => item.chart_index === index)
+                    return (
+                      <div
+                        key={`${chart.title}-${chart.x_field}-${chart.y_field}`}
+                        className={position ? 'dashboard-chart-placement' : undefined}
+                        style={position ? {
+                          gridColumn: `${position.x + 1} / span ${position.width}`,
+                          gridRow: `${position.y + 1} / span ${position.height}`,
+                        } : undefined}
+                      >
+                        <ChartCard chart={chart} />
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : activeArtifact.charts.map((chart) => (
                 <ChartCard
                   chart={chart}
                   key={`${chart.title}-${chart.x_field}-${chart.y_field}`}

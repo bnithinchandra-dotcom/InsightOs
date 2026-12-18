@@ -561,6 +561,47 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(all(stage["contract_version"] == 1 for stage in trace["stages"]))
         self.assertEqual(len(trace["task_id"]), 32)
 
+    def test_given_dataset_row_count_question_does_not_infer_a_column(self):
+        registry = FakeRegistry(build_handoff())
+        outcome = execute_agent_request(
+            user_message="How many rows and columns in the given dataset?",
+            history=[],
+            context={"dataset_id": 7},
+            settings=no_model_settings(),
+            provider=UnexpectedProvider(),
+            registry=registry,
+        )
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertIn("has 3 rows", outcome.assistant_text)
+        self.assertIn("has 2 columns", outcome.assistant_text)
+        self.assertNotIn("given", outcome.assistant_text)
+        self.assertEqual(
+            [call[0] for call in registry.calls],
+            ["list_files", "get_inspection_handoff"],
+        )
+
+    def test_about_data_summary_uses_verified_profile_without_model(self):
+        registry = FakeRegistry(build_handoff())
+        outcome = execute_agent_request(
+            user_message="Summarize about the data",
+            history=[],
+            context={"dataset_id": 7},
+            settings=no_model_settings(),
+            provider=UnexpectedProvider(),
+            registry=registry,
+        )
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertIn("has 3 rows", outcome.assistant_text)
+        self.assertIn("has 2 columns", outcome.assistant_text)
+        self.assertIn("observed physical types", outcome.assistant_text)
+        self.assertIn("missing values", outcome.assistant_text)
+        self.assertEqual(
+            [call[0] for call in registry.calls],
+            ["list_files", "get_inspection_handoff"],
+        )
+
     def test_missing_dataset_context_is_blocked_before_tool_execution(self):
         registry = FakeRegistry(build_handoff())
         outcome = execute_agent_request(

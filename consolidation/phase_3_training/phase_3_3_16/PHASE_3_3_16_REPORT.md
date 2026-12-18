@@ -1,0 +1,17 @@
+# Phase 3.3.16 — Targeted 8B preflight corrections
+
+Implementation-complete; clean-extraction status: PASS. The final artifact seal verifies all pinned historical sources and delivered hashes. Training remains NOT READY and unauthorized. The corrected notebook has not been executed on Kaggle (NOT_RUN).
+
+Inspected Phase 3.3.15 phase/readiness/notebook/runtime/build/dependency/config/API/GPU/hash artifacts, Phase 3.3.12 lifecycle and authorization protections, and the user's saved Kaggle notebook. SOURCE_HASHES.json pins the baseline; historical files/reports/evidence were not overwritten. Phase 3.3.16 corrections.py and build.py are the targeted correction sources; runtime.py and notebooks/InsightOS_Qwen3_8B_Training.ipynb are synchronized generated artifacts.
+
+The direct warmup_ratio incompatibility is genuine: the static required-field list and gated constructor call require a field absent in actual installed Transformers 5.20.2. The official installed source supports a float ratio through warmup_steps. The corrected factory maps the unchanged 0.03 ratio to that field only after exact source verification and the existing authorization gate. get_warmup_steps still computes ceil(total_steps*0.03); full pure cosine schedule tests confirm the intended behavior. No configuration or training hyperparameter was changed. Unsupported/changed source fails closed.
+
+The stale two-device claim came from feasibility() inherited into the generated Phase 3.3.15 runtime. It is corrected in active generated code and notebook readiness displays, not merely Markdown. The saved Kaggle run still proves two-T4 NF4/FP16 frozen inference and cleanup: INFERENCE_MULTI_GPU_VERIFIED. Multi-GPU training, backward, checkpointing under training, accumulation, optimizer memory, convergence and adapter export remain unverified. Per-device memory is kept separate.
+
+No approved generation-evaluation register was found; generation quality/latency remain blocked. Dataset acceptance is separate from tokenization, contract checks and approval. All 330 existing 8B records and 270/30/30 splits, messages/targets/masks/provenance/tokenizer/config/manifests and protected hashes are preserved. 4B/0.6B alternatives remain unapproved and unused as phase data.
+
+Local normal: 335 passed in 22.79s. Local optimized: 335 passed, 1 warning in 25.54s. Backend: 29 passed in 5.00s. Clean extraction: PASS; see CLEAN_EXTRACTION_RESULTS.json. Explicit 8B test scope and candidate failures are documented in TEST_SCOPE.json and TEST_RESULTS.md. Actual installed-class introspection occurred in a controlled Windows target directory, not Kaggle. New Kaggle execution is NOT_RUN; exact safe steps are in REPRODUCIBLE_COMMANDS.md.
+
+Actual trainable objects, Trainer/optimizer/scheduler instances, backward passes, optimizer steps and new model checkpoints: all zero. No training/export/promotion occurred. Every approval/run default remains false; training_authorized=false. Dataset/policy/production/training review, approved generation evaluation, corrected-notebook Kaggle verification and measured training feasibility remain outstanding.
+
+The release ZIP has a detached SHA-256 receipt and a per-payload hash inventory. Its unchanged input-data ZIP remains a historical identity fixture; current executable support is the corrected outer runtime and embedded notebook. ARTIFACT_HASHES.json and seal.py verify delivered artifacts and all pinned historical sources. The preserved successful inference baseline is evidence for inference only.

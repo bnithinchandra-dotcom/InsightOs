@@ -1,0 +1,11 @@
+# Notebook implementation
+
+Audited Phase 3.3.12 lifecycle and Phase 3.3.14 runtime, shared support, notebook cells, manifests, masks and security tests. The new build uses the audited lifecycle as a preserved foundation and rewrites the runtime integration and execution stages rather than renaming notebooks.
+
+Changes: direct list-versus-tokenizer-output comparison replaced by strict input_ids extraction; authoritative 8B root and ambiguity-denying recursive inventory added; 4B/0.6B require explicit independent roots; observed Python/Torch/CUDA versions become recorded differences rather than an unconditional exact-image blocker; active dependency closures and per-device NF4 kernels still must pass. Old post-training evaluation/export cells were removed from the notebook. D revalidates authorization and stays disabled, E sets training/export false. Shared gated constructors remain available for audit, with the legacy load_model denial stub intact.
+
+A identifies runtime/dependencies/devices, resolves and verifies dataset identity, loads the pinned tokenizer, validates masks/collation and reports configuration. B loads frozen base weights, checks pinned identity, tests forward execution and approved evaluation generation, then cleans up in finally. C independently denies absent approvals. D and E do not construct or run training in this phase. Generation latency remains blocked without the existing independently approved evaluation register; no new prompts/registers were fabricated.
+
+Every notebook embeds the same support runtime; each model ZIP also includes that runtime and its own config/mask/data/metadata. No pip installation or downgrade occurs automatically. Notebook outputs and execution counts are empty. `validate.py` reopens JSON, validates structure and compiles every code cell; lifecycle tests execute actual preflight cells with instrumented model dependencies. These instrumented tests are not GPU evidence.
+
+Model ID/revision, tokenizer hashes, roles, NF4 precision, LoRA, training argument AST and all configuration bytes are preserved. See kaggle_inputs/<model>/config.json. The observed Transformers 5.20.2 wheel lacks the preserved warmup_ratio interface; training stays blocked rather than translating hyperparameters.

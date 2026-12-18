@@ -1,0 +1,30 @@
+{
+  "source": "Synthetic sales example",
+  "dateStart": "2025-01-01",
+  "dateEnd": "2025-04-15",
+  "rows": 39,
+  "sales": 5000,
+  "units": 65,
+  "customers": 24,
+  "monthlySales": [
+    ["2025-01", 1200],
+    ["2025-02", 1400],
+    ["2025-03", 1600],
+    ["2025-04", 800]
+  ],
+  "regionalSales": [
+    ["North", 2500],
+    ["Central", 1500],
+    ["South", 1000]
+  ],
+  "categorySales": [
+    ["Equipment", 2800],
+    ["Supplies", 1500],
+    ["Accessories", 700]
+  ],
+  "salesByQuantity": [
+    [1, 1300, 20],
+    [2, 2100, 12],
+    [3, 1600, 7]
+  ]
+}

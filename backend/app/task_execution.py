@@ -20,7 +20,7 @@ ExecutionStatus = Literal[
     "cancelled",
     "timed_out",
 ]
-MAX_TASK_TIMEOUT_SECONDS = 300
+MAX_TASK_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_RESULT_BYTES = 256 * 1024
 InputT = TypeVar("InputT")
 OutputT = TypeVar("OutputT")

@@ -1,0 +1,55 @@
+# Stage 2.1 Dataset Difference Report
+
+## Summary
+
+The three `dataset_v1` JSONL files are byte-different across primary and acceptance/target variants, but each variant parses as JSONL and has the same record IDs and parsed record content. The differences are not treated as authority changes. `correction_history.jsonl` is primary-only and has no acceptance or target variant at the same path.
+
+## Dataset variants
+
+| Dataset | Variant | Path | Size bytes | SHA-256 | Lines/records | Malformed | Duplicate IDs | Schema |
+|---|---|---|---:|---|---:|---:|---|---|
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | primary | `C:\Users\NITHIN\Desktop\InsightOs\backend\training\reference_eda\dataset_v1\train.jsonl` | 1093098 | `b4698077200c7c4dd9e142f492b8f88cf5c54416fe747aaabeac278065f63816` | 200/200 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | acceptance | `C:\Users\NITHIN\Desktop\InsightOs\New folder\InsightOs-acceptance\backend\training\reference_eda\dataset_v1\train.jsonl` | 1093298 | `2cacb173d04239842bc4541a8bd264dd147f4adbc28c314dd3712521766bb7ab` | 200/200 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | target | `C:\Users\NITHIN\Desktop\InsightOs2\backend\training\reference_eda\dataset_v1\train.jsonl` | 1093298 | `2cacb173d04239842bc4541a8bd264dd147f4adbc28c314dd3712521766bb7ab` | 200/200 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | primary snapshot 173808Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T173808Z\backend\training\reference_eda\dataset_v1\train.jsonl` | 1093098 | `b4698077200c7c4dd9e142f492b8f88cf5c54416fe747aaabeac278065f63816` | 200/200 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | primary snapshot 174303Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T174303Z\backend\training\reference_eda\dataset_v1\train.jsonl` | 1093098 | `b4698077200c7c4dd9e142f492b8f88cf5c54416fe747aaabeac278065f63816` | 200/200 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | primary | `C:\Users\NITHIN\Desktop\InsightOs\backend\training\reference_eda\dataset_v1\validation.jsonl` | 139328 | `fccff47a49f8040fcab782a605ba087027414248fca76f1f20679a77532c70b3` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | acceptance | `C:\Users\NITHIN\Desktop\InsightOs\New folder\InsightOs-acceptance\backend\training\reference_eda\dataset_v1\validation.jsonl` | 139353 | `56a9d393bc5df369a95f772c09003d395a94c8989ed5d5bb0b70d1f1c5c68ca9` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | target | `C:\Users\NITHIN\Desktop\InsightOs2\backend\training\reference_eda\dataset_v1\validation.jsonl` | 139353 | `56a9d393bc5df369a95f772c09003d395a94c8989ed5d5bb0b70d1f1c5c68ca9` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | primary snapshot 173808Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T173808Z\backend\training\reference_eda\dataset_v1\validation.jsonl` | 139328 | `fccff47a49f8040fcab782a605ba087027414248fca76f1f20679a77532c70b3` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | primary snapshot 174303Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T174303Z\backend\training\reference_eda\dataset_v1\validation.jsonl` | 139328 | `fccff47a49f8040fcab782a605ba087027414248fca76f1f20679a77532c70b3` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | primary | `C:\Users\NITHIN\Desktop\InsightOs\backend\training\reference_eda\dataset_v1\held_out.jsonl` | 144052 | `a797a12448bf04de139f7bd136056f877165b6866d02b9ff65e4f7ce30f72631` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | acceptance | `C:\Users\NITHIN\Desktop\InsightOs\New folder\InsightOs-acceptance\backend\training\reference_eda\dataset_v1\held_out.jsonl` | 144077 | `5ddb312053b413116e77849f4887011bb00fb83d95a0b0135bfa0cb3339771f0` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | target | `C:\Users\NITHIN\Desktop\InsightOs2\backend\training\reference_eda\dataset_v1\held_out.jsonl` | 144077 | `5ddb312053b413116e77849f4887011bb00fb83d95a0b0135bfa0cb3339771f0` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | primary snapshot 173808Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T173808Z\backend\training\reference_eda\dataset_v1\held_out.jsonl` | 144052 | `a797a12448bf04de139f7bd136056f877165b6866d02b9ff65e4f7ce30f72631` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | primary snapshot 174303Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T174303Z\backend\training\reference_eda\dataset_v1\held_out.jsonl` | 144052 | `a797a12448bf04de139f7bd136056f877165b6866d02b9ff65e4f7ce30f72631` | 25/25 | 0 | 0 | category, id, license, messages, reviewer_notes, scenario_group, source, split, tools, validation_status |
+| `data\data2\correction_history.jsonl` | primary | `C:\Users\NITHIN\Desktop\InsightOs\data\data2\correction_history.jsonl` | 134316 | `6e8a381f60faacdb9ec4f4c25739b06d3334302ab7b0ebf68c7f301f74be34f7` | 30/30 | 0 | 0 | after, architecture_references, audit_version, auditor_timestamp, baseline_candidate_asset_sha256, before, changed_fields, correction_status, correction_timestamp, correction_version, current_candidate_sha256, defect_description, example_id, new_expansion_ordinal, proposed_correction, semantic_audit_after, source_candidate_sha256, source_inventory |
+| `data\data2\correction_history.jsonl` | acceptance | `C:\Users\NITHIN\Desktop\InsightOs\New folder\InsightOs-acceptance\data\data2\correction_history.jsonl` | MISSING | N/A | N/A | N/A | N/A | N/A |
+| `data\data2\correction_history.jsonl` | target | `C:\Users\NITHIN\Desktop\InsightOs2\data\data2\correction_history.jsonl` | MISSING | N/A | N/A | N/A | N/A | N/A |
+| `data\data2\correction_history.jsonl` | primary snapshot 173808Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T173808Z\data\data2\correction_history.jsonl` | 134316 | `6e8a381f60faacdb9ec4f4c25739b06d3334302ab7b0ebf68c7f301f74be34f7` | 30/30 | 0 | 0 | after, architecture_references, audit_version, auditor_timestamp, baseline_candidate_asset_sha256, before, changed_fields, correction_status, correction_timestamp, correction_version, current_candidate_sha256, defect_description, example_id, new_expansion_ordinal, proposed_correction, semantic_audit_after, source_candidate_sha256, source_inventory |
+| `data\data2\correction_history.jsonl` | primary snapshot 174303Z | `C:\Users\NITHIN\Desktop\InsightOs2\_preservation\primary-20261208T174303Z\data\data2\correction_history.jsonl` | 134316 | `6e8a381f60faacdb9ec4f4c25739b06d3334302ab7b0ebf68c7f301f74be34f7` | 30/30 | 0 | 0 | after, architecture_references, audit_version, auditor_timestamp, baseline_candidate_asset_sha256, before, changed_fields, correction_status, correction_timestamp, correction_version, current_candidate_sha256, defect_description, example_id, new_expansion_ordinal, proposed_correction, semantic_audit_after, source_candidate_sha256, source_inventory |
+
+## Record comparison
+
+| Split | Primary records | Acceptance/target records | Added IDs | Removed IDs | Changed records | Duplicate IDs | Malformed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `backend\training\reference_eda\dataset_v1\train.jsonl` | 200 | 200 | 0 | 0 | 0 | 0 | 0 |
+| `backend\training\reference_eda\dataset_v1\validation.jsonl` | 25 | 25 | 0 | 0 | 0 | 0 | 0 |
+| `backend\training\reference_eda\dataset_v1\held_out.jsonl` | 25 | 25 | 0 | 0 | 0 | 0 | 0 |
+
+The primary and acceptance/target `dataset_v1` files contain no duplicate `id` values, no malformed JSON lines, and no parsed-record changes. The SHA-256 differences therefore are not evidence of added, removed, or changed records. They indicate a byte-level serialization or formatting difference that remains to be verified semantically from canonical record content. Primary and acceptance/target variants have the same key schema.
+
+### Correction history
+
+`data/data2/correction_history.jsonl` is present in the primary and both primary snapshots only. It has 30 records and 30 lines, parses without malformed records, has 30 unique `example_id` values, and has no duplicate IDs among those values. It was absent from the acceptance snapshot and active target in the requested same-path comparison.
+
+No authority decision is made for the three `dataset_v1` variants. File size, modification time, or record count is not used to establish which variant is authoritative.
+
+## Provenance references
+
+- `backend/training/reference_eda/configs/qwen3-0.6b.json` links model ID `Qwen/Qwen3-0.6B`, revision `c1899de289a04d12100db370d81485cdf75e47ca`, and dataset directory `backend/training/reference_eda/dataset_v1`.
+- `backend/training/reference_eda/README.md` describes 250 draft examples, a 200/25/25 split, and explicit human-review gates.
+- `backend/training/reference_eda/dataset_v1/dataset_report.json` records 250 draft examples, zero approved examples, zero fine-tuning authorization, and 200/25/25 counts.
+- `backend/training/reference_eda/review_manifest.json` records the dataset as changes-required/not approved for fine-tuning and requires complete explicit approval.
+
+**Dataset verification status: VERIFIED WITH LIMITATIONS** (byte-level variants verified; authoritative ownership remains unknown).

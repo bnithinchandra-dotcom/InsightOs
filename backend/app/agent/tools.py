@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -14,11 +14,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    FiniteFloat,
     StrictBool,
     StrictInt,
     StrictStr,
     ValidationError,
+    model_validator,
 )
+from app.eda import MAX_EDA_PERCENTILES
 
 from app.agent.config import MAX_TOOL_OUTPUT_BYTES
 from app.agent.contracts import ToolExecutionError, ToolResult
@@ -61,9 +64,22 @@ class InspectionArguments(FileArguments):
 
 
 class EDAExecutionArguments(FileArguments):
-    analysis_type: Literal["univariate", "bivariate", "multivariate"]
+    analysis_type: Literal["univariate", "bivariate", "multivariate", "anomaly_detection"]
     table_index: StrictInt = Field(default=0, ge=0)
     selected_columns: list[StrictStr] = Field(min_length=1, max_length=16)
+    percentiles: list[Annotated[FiniteFloat, Field(ge=0, le=100)]] | None = Field(
+        default=None, max_length=MAX_EDA_PERCENTILES
+    )
+
+    @model_validator(mode="after")
+    def validate_eda_options(self) -> EDAExecutionArguments:
+        if self.percentiles is not None and (
+            self.percentiles != sorted(set(self.percentiles))
+        ):
+            raise ValueError("Percentiles must be sorted, unique numbers from 0 to 100.")
+        if self.analysis_type == "anomaly_detection" and len(self.selected_columns) != 1:
+            raise ValueError("Anomaly detection requires exactly one selected column.")
+        return self
 
 
 class MonthlyForecastArguments(FileArguments):
@@ -813,6 +829,8 @@ def _run_eda_analysis(arguments: dict[str, Any], *, owner: Principal) -> ToolRes
         "table_index": arguments["table_index"],
         "selected_columns": arguments["selected_columns"],
     }
+    if arguments.get("percentiles") is not None:
+        request["percentiles"] = arguments["percentiles"]
     result = _call_api_tool(
         main.analyze_dataset_file_eda,
         arguments["dataset_id"],
@@ -1221,7 +1239,7 @@ TOOL_DEFINITIONS = (
     ToolDefinition(
         "run_eda_analysis",
         "Running exploratory data analysis",
-        "Run the existing deterministic univariate, bivariate, or multivariate EDA engine on explicitly selected columns of a normalized file.",
+        "Run deterministic EDA on selected columns of a normalized file. Use percentiles such as [90] for P90. Anomaly detection requires one column.",
         EDAExecutionArguments,
         _run_eda_analysis,
         engine_operation=True,
@@ -1278,9 +1296,9 @@ _ENGINE_INTENT_PATTERNS = {
         re.IGNORECASE,
     ),
     "run_eda_analysis": re.compile(
-        r"\b(?:run|perform|execute|calculate|compute|analy[sz]e)\b.{0,50}"
+        r"\b(?:run|perform|execute|calculate|compute|analy[sz]e|detect)\b.{0,50}"
         r"\b(?:eda|exploratory(?:\s+data\s+analysis)?|distribution|statistics|"
-        r"histogram|correlation)\b",
+        r"histogram|correlation|percentiles?|p\d{1,3}|iqr|anomal(?:y|ies))\b",
         re.IGNORECASE,
     ),
     "run_monthly_forecast": re.compile(

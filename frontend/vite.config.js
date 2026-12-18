@@ -1,7 +1,7 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv } from 'vite'
 
-const UPLOAD_TIMEOUT_MS = 900_000
+const UPLOAD_TIMEOUT_MS = 1_200_000
 const API_PROXY_TIMEOUT_MS = UPLOAD_TIMEOUT_MS + 60_000
 
 function apiTimeouts() {

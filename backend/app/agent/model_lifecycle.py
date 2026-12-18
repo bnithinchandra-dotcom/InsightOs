@@ -61,7 +61,7 @@ class ModelLifecycleManager:
         self,
         provider: LifecycleProvider,
         *,
-        transition_timeout_seconds: float = 120.0,
+        transition_timeout_seconds: float = 420.0,
     ) -> None:
         if transition_timeout_seconds <= 0:
             raise ValueError("transition_timeout_seconds must be positive.")
@@ -157,16 +157,15 @@ class ModelLifecycleManager:
                 self._last_error = str(error) if isinstance(error, Exception) else None
                 self._leases -= 1
                 self._condition.notify_all()
-                if release_after:
-                    try:
-                        self.release(require_acknowledgement=True)
-                    except BaseException as cleanup_error:
-                        logger.error(
-                            "Model release failed after generation error (code=%s)",
-                            getattr(cleanup_error, "code", type(cleanup_error).__name__),
-                        )
-                    else:
-                        self._state = failure_state
+                try:
+                    self.release(require_acknowledgement=True)
+                except BaseException as cleanup_error:
+                    logger.error(
+                        "Model release failed after generation error (code=%s)",
+                        getattr(cleanup_error, "code", type(cleanup_error).__name__),
+                    )
+                else:
+                    self._state = failure_state
             raise
         else:
             with self._condition:
@@ -338,7 +337,7 @@ def process_model_lifecycle(
     provider: LifecycleProvider,
     key: str,
     *,
-    transition_timeout_seconds: float = 120.0,
+    transition_timeout_seconds: float = 420.0,
 ) -> ModelLifecycleManager:
     """Return one lifecycle coordinator per provider endpoint in this process."""
     if not key or not key.strip():

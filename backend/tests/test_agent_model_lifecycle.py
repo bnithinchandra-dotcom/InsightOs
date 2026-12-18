@@ -102,6 +102,19 @@ class ModelLifecycleTests(unittest.TestCase):
         self.assertTrue(released.is_set())
         self.assertNotIn("qwen3:8b", provider.loaded)
 
+    def test_failed_generation_releases_even_when_successful_requests_keep_alive(self):
+        provider = FakeLifecycleProvider()
+        manager = ModelLifecycleManager(provider)
+
+        with self.assertRaisesRegex(RuntimeError, "generation failed"):
+            with manager.generation_lease("qwen3:8b", release_after=False):
+                provider.loaded.add("qwen3:8b")
+                raise RuntimeError("generation failed")
+
+        self.assertEqual(provider.events, [("unload", "qwen3:8b")])
+        self.assertNotIn("qwen3:8b", provider.loaded)
+        self.assertEqual(manager.snapshot().state, "failed")
+
     def test_manual_preloading_is_rejected(self):
         provider = FakeLifecycleProvider()
         manager = ModelLifecycleManager(provider)
@@ -117,7 +130,11 @@ class ModelLifecycleTests(unittest.TestCase):
 
     def test_router_holds_generation_lease_and_switches_models_serially(self):
         provider = FakeLifecycleProvider()
-        settings = replace(_settings(), max_output_tokens=1024)
+        settings = replace(
+            _settings(),
+            max_output_tokens=1024,
+            ollama_keep_alive_seconds=0,
+        )
         router = AgentModelRouter(
             settings=settings,
             provider=provider,

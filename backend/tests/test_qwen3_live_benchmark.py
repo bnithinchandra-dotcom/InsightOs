@@ -428,7 +428,7 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
                                                     )
 
         router_kwargs = router_type.call_args.kwargs
-        self.assertEqual(router_kwargs["settings"].ollama_keep_alive_seconds, 0)
+        self.assertEqual(router_kwargs["settings"].ollama_keep_alive_seconds, 300)
         self.assertTrue(router_kwargs["manage_model_lifecycle"])
         self.assertTrue(payload["model_ready_for_inference"])
         self.assertFalse(payload["selected_model_resident_before_inference"])

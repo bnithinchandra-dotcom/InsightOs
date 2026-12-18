@@ -23,6 +23,18 @@ from app.workflow_execution import (
 
 
 class WorkflowExecutionTests(unittest.TestCase):
+    def test_completed_task_batch_does_not_complete_a_central_request(self):
+        self._persist_plan()
+        with self.session_factory() as session:
+            workflow = session.get(WorkflowExecution, self.workflow_id)
+            workflow.source_scope = {"request_graph_version": 1}
+            session.commit()
+            handlers = {item["operation"]: lambda task: {"summary": "Completed fixture task.", "references": []} for item in self._plan()}
+            result = run_persisted_workflow(session, self.workflow_id, handlers)
+            self.assertEqual(result.status, "running")
+            self.assertIsNone(result.completed_at)
+            self.assertTrue(all(task.status == "completed" for task in result.tasks))
+
     def test_internal_analytics_preparation_fits_workflow_input_references(self):
         task = {
             "task_id": "analytics",

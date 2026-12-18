@@ -288,11 +288,11 @@ export function createConversation(payload = {}, signal) {
   }).then((value) => expectObject(value, 'conversation'))
 }
 
-export function sendConversationMessage(conversationId, content, signal) {
+export function sendConversationMessage(conversationId, content, signal, requestId) {
   return request(`/api/v1/chat/conversations/${conversationId}/messages`, {
     signal,
     method: 'POST',
-    body: { content },
+    body: { content, ...(requestId ? { request_id: requestId } : {}) },
   }).then((value) => expectObject(value, 'chat response'))
 }
 

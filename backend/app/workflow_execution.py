@@ -21,7 +21,7 @@ from app.models.workflow import (
 logger = logging.getLogger(__name__)
 MAX_WORKFLOW_TASKS = 32
 MAX_TASK_RETRIES = 3
-MAX_TASK_TIMEOUT_SECONDS = 300
+MAX_TASK_TIMEOUT_SECONDS = 600
 MAX_TASK_RESULT_BYTES = 32 * 1024
 MAX_PLAN_BYTES = 128 * 1024
 MAX_ANALYTICS_SPECIALIST_INPUT_BYTES = 48 * 1024
@@ -172,7 +172,7 @@ def validate_task_plan(plan: list[dict[str, Any]]) -> list[str]:
             or not 0 <= max_retries <= MAX_TASK_RETRIES
         ):
             raise WorkflowPlanError(f"Task {key!r} has an invalid retry bound.")
-        timeout_seconds = item.get("timeout_seconds", 60)
+        timeout_seconds = item.get("timeout_seconds", 360)
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, int)
@@ -240,7 +240,7 @@ def persist_trace_plan(
             idempotent=item.get("idempotent", False),
             retry_count=0,
             max_retries=item.get("max_retries", 0),
-            timeout_seconds=item.get("timeout_seconds", 60),
+            timeout_seconds=item.get("timeout_seconds", 360),
             dataset_id=item.get("dataset_id"),
             file_id=item.get("file_id"),
             source_fingerprint=item.get("source_fingerprint"),
@@ -399,7 +399,7 @@ def persist_workflow_task(
         idempotent=task.get("idempotent", False),
         retry_count=0,
         max_retries=task.get("max_retries", 0),
-        timeout_seconds=task.get("timeout_seconds", 60),
+        timeout_seconds=task.get("timeout_seconds", 360),
         dataset_id=task.get("dataset_id"),
         file_id=task.get("file_id"),
         source_fingerprint=task.get("source_fingerprint"),
@@ -809,6 +809,15 @@ def run_persisted_workflow(
     else:
         workflow.status = "blocked"
         workflow.error_code = "workflow_blocked"
+    if (
+        workflow.status == "completed"
+        and isinstance(workflow.source_scope, dict)
+        and workflow.source_scope.get("request_graph_version") == 1
+    ):
+        # A completed task batch is not a completed central request. The graph
+        # still owns evidence/specialist/final-response transitions.
+        workflow.status = "running"
+        workflow.completed_at = None
     if workflow.status != "running":
         workflow.completed_at = _utcnow()
     session.commit()

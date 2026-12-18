@@ -13,6 +13,11 @@ from typing import Any
 
 import jsonschema
 
+from insightos_training.visualization import (
+    load_visualization_spec_schema,
+    validate_visualization_spec,
+)
+
 PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 WORKSPACE_ROOT = PACKAGE_ROOT
 REGISTRY_PATH = PACKAGE_ROOT / "visualization" / "registry.json"
@@ -114,16 +119,11 @@ def archive_jsonl_member(bundle: Path, suffix: str) -> list[dict[str, Any]]:
 
 
 def validate_output_contract(output: dict[str, Any]) -> tuple[bool, list[str]]:
-    schema = read_json(OUTPUT_SCHEMA_PATH)
-    registry = read_json(REGISTRY_PATH)
-    supported = {row["id"] for row in registry["visualizations"]}
     try:
-        jsonschema.validate(output, schema)
-    except jsonschema.ValidationError as error:
-        return False, [error.message]
-    visual_id = output.get("visualization_id")
-    if visual_id not in supported:
-        return False, [f"Unsupported visualization identifier: {visual_id}"]
+        jsonschema.validate(output, load_visualization_spec_schema())
+        validate_visualization_spec(output)
+    except (jsonschema.ValidationError, ValueError) as error:
+        return False, [str(error)]
     return True, []
 
 

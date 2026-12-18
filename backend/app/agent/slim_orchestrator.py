@@ -37,6 +37,12 @@ _EXECUTION_CLAIM = re.compile(
     re.IGNORECASE,
 )
 _EDA_REFERENCE = re.compile(r"\b(?:eda|exploratory data analysis)\b", re.IGNORECASE)
+_EXISTING_FAILURE_EXPLANATION = re.compile(
+    r"\bwhy\s+(?:did|has|does)\b.{0,100}"
+    r"\b(?:eda|exploratory analysis|exploratory data analysis|analysis)\b"
+    r".{0,100}\b(?:stop|stopped|fail|failed|block|blocked)\b",
+    re.IGNORECASE,
+)
 _WORKSPACE_DATA_REFERENCE = re.compile(
     r"\b(?:my|this|that|current|selected|saved|persisted|verified|workspace|"
     r"tool|quality|eda|profile)\s+(?:workspace|project|dataset|file|profile|"
@@ -383,6 +389,7 @@ def validate_runtime_turn(
     prior_completed_operation_identities: set[str] | None = None,
     tool_identity_resolver: Callable[[SlimToolProposal], str] | None = None,
     claims_envelope_required: bool = False,
+    trusted_runtime_state: dict[str, Any] | None = None,
 ) -> None:
     completed_operations = prior_completed_engine_operations or set()
     if claims_envelope_required:
@@ -397,6 +404,18 @@ def validate_runtime_turn(
         _WORKSPACE_DATA_REFERENCE.search(user_message)
         and _WORKSPACE_DATA_ACTION.search(user_message)
     )
+    supplied_failure_state = bool(trusted_runtime_state and (
+        trusted_runtime_state.get("error")
+        or trusted_runtime_state.get("normalization_status")
+        or trusted_runtime_state.get("prior_failed_tool_counts")
+    ))
+    sufficient_existing_failure_answer = bool(
+        _EXISTING_FAILURE_EXPLANATION.search(user_message)
+        and supplied_failure_state
+        and turn.decision == "answer"
+        and not turn.tool_calls
+        and not turn.handoff_request
+    )
     if (
         _MISSING_DATA_SCOPE_TASK.search(user_message)
         and not _EXPLICIT_DATA_SCOPE.search(user_message)
@@ -406,7 +425,11 @@ def validate_runtime_turn(
             raise ValueError(
                 "A data workflow without a selected project, dataset, or file must be clarified."
             )
-    elif workspace_data_task and turn.decision == "answer":
+    elif (
+        workspace_data_task
+        and turn.decision == "answer"
+        and not sufficient_existing_failure_answer
+    ):
         raise ValueError(
             "Workspace-data tasks use the continue decision, including result interpretation."
         )
@@ -843,6 +866,15 @@ SLIM_ORCHESTRATOR_INSTRUCTIONS = "\n".join(
         "Keep the natural-language response to one through three sentences.",
         "Keep user-facing responses to at most 900 characters. This limit applies to "
         "assembled user-facing text, not the structured claims envelope.",
+        "Decision boundary: use clarify only for genuinely missing required parameters or "
+        "scope. Supported requests with missing required parameters are clarification, not "
+        "unsupported. When trusted evidence conflicts and no safe resolution is possible, "
+        "use clarify and ask a focused question rather than choosing an unsupported decision "
+        "or fabricating a result. Use abstain only for capabilities absent from the current "
+        "tool schemas or unsupported requested actions.",
+        "Workflow state: never report running, partial, pending, or awaiting-user-input work "
+        "as completed. Preserve completed evidence from partial workflows and report only "
+        "its verified state.",
         "Do not promise or plan to execute capabilities that are absent from the currently "
         "available tool schemas. State the limitation or ask what supported next step the "
         "user wants.",

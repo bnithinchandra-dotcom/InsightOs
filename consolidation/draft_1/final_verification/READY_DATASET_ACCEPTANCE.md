@@ -1,0 +1,9 @@
+# Ready dataset acceptance — 2026-12-18
+
+The isolated PostgreSQL database initially contained one dataset and zero `dataset_files`. No existing record was marked Ready by SQL. The existing non-training runtime CSV `consolidation/draft_1/runtime_verification/objects/insightos-raw/2/.../existing-fixture.csv` uploaded and normalized through the API as dataset 3/file 2, but its `value` column was `string` and unsuitable for numerical P90. A CSV derived from the existing frontend synthetic monthly-sales example also normalized `sales` as `string`; its P90 was unavailable. Those outcomes are preserved.
+
+The existing non-training `frontend/src/sales-dashboard-data.json#monthlySales` contains 13 integer sales values. The probe transformed those values into a supported JSON record upload in memory; the source fixture was not edited. Authenticated user 26 created project 5, dataset 5, file 4. `POST /api/v1/datasets/5/files` returned 201, `Ready`, 13 parsed rows. `POST /api/v1/datasets/5/files/4/normalize` returned 200, `Ready`, with `sales:int64`. Authenticated `GET /api/v1/datasets/5/files/4` returned 200 and both readiness states `Ready`.
+
+The browser's built-in `sample-sales.json` followed the same real upload and normalization pipeline as dataset 6/file 5. Its `amount` column is `int64`. After backend restarts and browser refresh, History reopened the conversation and dataset. The application authorization gate was used throughout; no fake record or manual readiness update was made.
+
+Read-only `verify_live_storage.py` checked files 4–9 against the isolated MinIO raw and processed buckets. Every raw object and normalized Parquet object existed, and object sizes matched PostgreSQL metadata. This checks storage agreement, not business-semantic correctness. The actual P90 workflow and numerical evidence are in `FOUR_MODEL_P90_ACCEPTANCE.md`.

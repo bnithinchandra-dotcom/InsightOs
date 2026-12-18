@@ -16,18 +16,27 @@ from typing import Any
 from uuid import uuid4
 
 from anyio import CancelScope, create_task_group, fail_after
+from anyio import to_thread
 from anyio.lowlevel import checkpoint
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
 from sqlalchemy import func, or_
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, object_session
 
 from app.agent.config import (
     MAX_HISTORY_MESSAGES,
     MAX_USER_MESSAGE_CHARS,
     get_agent_settings,
+    get_everyday_chat_settings,
+)
+from app.agent.everyday_chat import (
+    execute_everyday_chat,
+    is_everyday_chat_request,
+)
+from app.agent.langgraph_orchestrator import (
+    build_request_orchestration_graph,
 )
 from app.agent.slim_orchestrator import tool_operation_identity
 from app.agent.checkpointer import get_initialized_postgres_checkpoint_saver
@@ -1682,6 +1691,10 @@ class ConversationCreateRequest(StrictRequest):
 class UserMessageRequest(StrictRequest):
     content: StrictStr = Field(min_length=1, max_length=MAX_USER_MESSAGE_CHARS)
     dashboard_context: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
+    request_id: StrictStr | None = Field(default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    resume_workflow_id: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    approval_decision: Literal["approve", "reject"] | None = None
+    plan_fingerprint: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class AnalyticsJourneyRequest(StrictRequest):
@@ -1959,6 +1972,8 @@ def _chat_turn_response(
 
 def _record_first_greeting(
     session: Session, conversation: Conversation, content: str, reply: str, now: datetime,
+    *, request_workflow_id: str | None = None, request_id: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     metadata = public_outcome_metadata(AgentOutcome(
         status="completed", assistant_text=reply, activities=(), structured_results=(),
@@ -1971,14 +1986,18 @@ def _record_first_greeting(
         conversation_id=conversation.id, sequence=2, role="assistant",
         content=reply, metadata_json=metadata,
     )
-    workflow_id = uuid4().hex
+    workflow_id = request_workflow_id or uuid4().hex
+    session.add_all([user_message, assistant_message])
+    session.flush()
     session.add_all([
         user_message, assistant_message,
         WorkflowExecution(
             id=workflow_id, owner_user_id=conversation.owner_user_id,
             conversation_id=conversation.id, dataset_id=conversation.dataset_id,
-            idempotency_key=workflow_id, objective=content, status="completed",
-            source_scope={"project_id": conversation.project_id, "dataset_id": conversation.dataset_id},
+            idempotency_key=request_id or workflow_id, objective=content, status="completed",
+            source_scope={"project_id": conversation.project_id, "dataset_id": conversation.dataset_id,
+                          "request_fingerprint": request_fingerprint, "user_message_id": user_message.id,
+                          "assistant_sequence": 2},
             final_response=reply, final_artifact_references=[], started_at=now, completed_at=now,
         ),
     ])
@@ -2346,7 +2365,10 @@ async def stream_test_conversation(
                         tools=(), max_output_tokens=min(settings.max_output_tokens, 4096), task_category="conversation",
                         workflow_id=workflow_id, timeout_seconds=settings.timeout_seconds, reasoning_enabled=False,
                     )
-                    async with lifecycle.async_generation_lease(settings.model):
+                    async with lifecycle.async_generation_lease(
+                        settings.model,
+                        release_after=(settings.ollama_keep_alive_seconds == 0),
+                    ):
                         reservation_possible = True
                         reserved = await _stream_db(
                             reserve_stream_generation, owner.id, workflow_id,
@@ -2497,6 +2519,59 @@ def _provider_status() -> dict[str, Any]:
             "runtime_version": None,
         }
     if settings.provider == "none":
+        try:
+            everyday = get_everyday_chat_settings()
+        except ProviderError:
+            everyday = None
+        if everyday is not None and everyday.enabled and everyday.provider == "ollama":
+            try:
+                everyday_settings = replace(
+                    settings,
+                    provider="ollama",
+                    base_url=everyday.base_url,
+                    model=everyday.model,
+                    timeout_seconds=everyday.timeout_seconds,
+                    max_output_tokens=everyday.max_output_tokens,
+                    num_ctx=everyday.context_tokens,
+                    ollama_keep_alive_seconds=everyday.keep_alive_seconds,
+                )
+                everyday_provider = create_provider(everyday_settings)
+            except ProviderError:
+                everyday_provider = None
+            if everyday_provider is not None:
+                return {
+                    "provider": "ollama",
+                    "status": "healthy",
+                    "model": everyday.model,
+                    "message": "Everyday Chat is configured for the local Ollama runtime.",
+                    "capabilities": {
+                        "text_generation": "verified",
+                        "structured_output": "unverified",
+                        "tool_calling": "unsupported",
+                        "streaming": "unsupported",
+                        "local_inference": "verified",
+                    },
+                    "provider_capabilities": {
+                        "text_generation": "verified",
+                        "structured_output": "unverified",
+                        "tool_calling": "unsupported",
+                        "streaming": "unsupported",
+                        "local_inference": "verified",
+                    },
+                    "model_identity": None,
+                    "limits": {
+                        "max_output_tokens": everyday.max_output_tokens,
+                        "context_window_tokens": everyday.context_tokens,
+                    },
+                    "runtime_version": None,
+                    "configured_models": {
+                        "everyday_chat": everyday.model,
+                        "orchestrator": "qwen3:8b",
+                        "data_intelligence": "qwen3:4b-instruct",
+                        "analytics_modelling": "qwen3:4b-instruct",
+                        "insights_visualization": "qwen3:0.6b",
+                    },
+                }
         return {
             "provider": "none",
             "status": "not_configured",
@@ -2803,13 +2878,59 @@ def get_conversation(
     "/conversations/{conversation_id}/messages",
     response_model=ChatTurnResponse,
 )
-def send_conversation_message(
+async def send_conversation_message(
     conversation_id: Annotated[int, Path(gt=0)],
     payload: UserMessageRequest,
     request: Request,
     response: Response,
     *, owner: AuthenticatedUser,
 ):
+    bind = getattr(SessionLocal, "kw", {}).get("bind")
+    if bind is not None and bind.dialect.name == "postgresql":
+        from app.agent.request_admission import send_durable_message, record_client_disconnect
+        saver = get_initialized_postgres_checkpoint_saver()
+        if saver is None:
+            raise HTTPException(503, "PostgreSQL request checkpointing is not initialized.")
+        if payload.request_id is None:
+            payload = payload.model_copy(update={"request_id": uuid4().hex})
+        disconnected = Event()
+
+        async def watch_disconnect():
+            while not disconnected.is_set():
+                message = await request.receive()
+                if message["type"] == "http.disconnect":
+                    disconnected.set()
+                    try:
+                        await to_thread.run_sync(record_client_disconnect, SessionLocal, owner.id,
+                            conversation_id, payload.request_id)
+                    except SQLAlchemyError as error:
+                        logger.error("Client disconnect record failed (%s)", type(error).__name__)
+                    return
+
+        result = None
+        failure = None
+        async with create_task_group() as tasks:
+            tasks.start_soon(watch_disconnect)
+            try:
+                result = await to_thread.run_sync(send_durable_message, conversation_id, payload,
+                    owner, SessionLocal, saver, disconnected)
+            except Exception as error:
+                failure = error
+            finally:
+                tasks.cancel_scope.cancel()
+        if failure is not None:
+            raise failure
+        return result
+    return await to_thread.run_sync(_send_conversation_message_sync,
+        conversation_id, payload, request, response, owner)
+
+
+def _send_conversation_message_sync(conversation_id, payload, request, response, owner):
+    bind = getattr(SessionLocal, "kw", {}).get("bind")
+    if bind is not None and bind.dialect.name == "postgresql":
+        raise RuntimeError("The durable request route must use disconnect ownership.")
+    if payload.resume_workflow_id is not None or payload.approval_decision is not None or payload.plan_fingerprint is not None:
+        raise HTTPException(503, "Durable request continuation requires the supported PostgreSQL configuration.")
     started = perf_counter()
     previous_stage = started
     timings = []
@@ -2835,6 +2956,10 @@ def send_conversation_message(
             status_code=422,
             detail="Message content cannot be blank.",
         )
+    try:
+        everyday_settings = get_everyday_chat_settings()
+    except ProviderError as error:
+        raise HTTPException(status_code=503, detail=error.message) from None
     greeting = _first_turn_reply(content) if payload.dashboard_context is None else None
     mark("classify")
 
@@ -2859,6 +2984,33 @@ def send_conversation_message(
                 _require_project_access(session, conversation.project_id, owner)
             if conversation.dataset_id is not None:
                 _require_dataset_access(session, conversation.dataset_id, owner)
+            request_fingerprint = _fingerprint_json({
+                "content": content, "dashboard_context": payload.dashboard_context,
+            })
+            submission_workflow_id = (
+                hashlib.sha256(f"{owner.id}:{conversation_id}:{payload.request_id}".encode()).hexdigest()[:32]
+                if payload.request_id is not None else None
+            )
+            if submission_workflow_id is not None:
+                prior = session.get(WorkflowExecution, submission_workflow_id)
+                if prior is not None:
+                    scope = prior.source_scope or {}
+                    if (
+                        prior.owner_user_id != owner.id
+                        or prior.conversation_id != conversation_id
+                        or scope.get("request_fingerprint") != request_fingerprint
+                    ):
+                        raise HTTPException(status_code=409, detail="This request ID was already used for a different message.")
+                    prior_user = session.query(ConversationMessage).filter_by(
+                        conversation_id=conversation_id, id=scope.get("user_message_id"), role="user",
+                    ).one_or_none()
+                    prior_assistant = session.query(ConversationMessage).filter_by(
+                        conversation_id=conversation_id, sequence=scope.get("assistant_sequence"), role="assistant",
+                    ).one_or_none()
+                    if prior_user is None or prior_assistant is None:
+                        raise HTTPException(status_code=409, detail="This request is already admitted. Refresh history before retrying.")
+                    finish()
+                    return _chat_turn_response(conversation, prior_user, prior_assistant, prior.id, prior_assistant.metadata_json)
             now = _utcnow()
             if (
                 conversation.status == "Processing"
@@ -2877,9 +3029,13 @@ def send_conversation_message(
             next_sequence = (
                 query.with_entities(func.max(ConversationMessage.sequence)).scalar() or 0
             ) + 1
-            if greeting is not None and next_sequence == 1:
+            if greeting is not None and next_sequence == 1 and not everyday_settings.enabled:
                 mark("prepare")
-                result = _record_first_greeting(session, conversation, content, greeting, now)
+                result = _record_first_greeting(
+                    session, conversation, content, greeting, now,
+                    request_workflow_id=submission_workflow_id, request_id=payload.request_id,
+                    request_fingerprint=request_fingerprint,
+                )
                 mark("persist")
                 finish()
                 return result
@@ -2977,19 +3133,21 @@ def send_conversation_message(
             )
             session.add(user_message)
             session.flush()
-            workflow_id = uuid4().hex
+            workflow_id = submission_workflow_id or uuid4().hex
             workflow = WorkflowExecution(
                 id=workflow_id,
                 owner_user_id=owner.id,
                 conversation_id=conversation.id,
                 dataset_id=conversation.dataset_id,
-                idempotency_key=processing_token,
+                idempotency_key=payload.request_id or processing_token,
                 objective=content,
                 status="running",
                 current_step=0,
                 source_scope={
                     "project_id": conversation.project_id,
                     "dataset_id": conversation.dataset_id,
+                    "request_fingerprint": request_fingerprint,
+                    "user_message_id": user_message.id,
                     **(
                         {
                             "continuation_of_workflow_id": (
@@ -3033,12 +3191,20 @@ def send_conversation_message(
                 conversation_id,
                 type(error).__name__,
             )
+            if payload.request_id is not None and isinstance(error, IntegrityError):
+                raise HTTPException(status_code=409, detail="This request could not be admitted. Refresh history before retrying.") from None
             raise HTTPException(
                 status_code=500,
                 detail="Message could not be saved.",
             ) from None
 
     mark("prepare")
+
+    scheduler = _workflow_tool_scheduler(
+        context["workflow_id"],
+        context["owner_user_id"],
+        context,
+    )
 
     def timed_scheduler(*args, **kwargs):
         tool_started = perf_counter()
@@ -3051,62 +3217,117 @@ def send_conversation_message(
 
     dashboard_generation_id = None
     try:
-        cleaning = (
-            clean_chat_dataset(
-                content, context["dataset_id"], context["file_id"],
-                owner=owner, conversation_id=context["conversation_id"],
-            )
-            if payload.dashboard_context is None else None
-        )
-        dashboard = None
-        if (
-            cleaning is None
-            and payload.dashboard_context is None
-            and is_dashboard_generation_request(content, context["dataset_id"])
-        ):
-            try:
-                reserve_dashboard_generation(owner.id, context["workflow_id"])
-                dashboard_generation_id = context["workflow_id"]
-            except DashboardQuotaExceeded as error:
-                reset = error.quota.get("next_reset_at")
-                reset_message = f" The next slot opens at {reset} UTC." if reset else ""
-                dashboard = AgentOutcome(
-                    status="blocked",
-                    assistant_text=f"{error.message}{reset_message}",
-                    activities=(),
-                    structured_results=(),
-                    warnings=(),
-                    usage=UsageMetadata(input_tokens=0, output_tokens=0),
-                    error_code=error.code,
-                )
-            except DashboardQuotaUnavailable:
-                dashboard = AgentOutcome(
-                    status="failed",
-                    assistant_text="Dashboard quota could not be checked. Try again shortly.",
-                    activities=(),
-                    structured_results=(),
-                    warnings=("Dashboard quota could not be verified.",),
-                    usage=UsageMetadata(input_tokens=0, output_tokens=0),
-                    error_code="dashboard_quota_unavailable",
-                )
-            if dashboard is None:
-                dashboard = automatic_chat_dashboard(
-                    content, context["dataset_id"], context["file_id"],
-                    owner=owner, session_factory=SessionLocal, dashboard_id=context["workflow_id"],
-                )
-        outcome = cleaning or dashboard
-        if outcome is None:
-            scheduler = _workflow_tool_scheduler(context["workflow_id"], context["owner_user_id"], context)
-            outcome = execute_agent_request(
+        checkpointer = get_initialized_postgres_checkpoint_saver()
+
+        def execute_everyday_route(_state):
+            return execute_everyday_chat(
                 user_message=content,
                 history=history,
-                context=context,
+                workflow_id=context["workflow_id"],
                 account_owner_id=owner.id,
-                workflow_scheduler=timed_scheduler,
-                checkpointer=get_initialized_postgres_checkpoint_saver(),
-                stage_timings=execution_timings,
+                everyday_settings=everyday_settings,
             )
+
+        def execute_data_route(_state):
+            nonlocal dashboard_generation_id
+            cleaning = (
+                clean_chat_dataset(
+                    content, context["dataset_id"], context["file_id"],
+                    owner=owner, conversation_id=context["conversation_id"],
+                )
+                if payload.dashboard_context is None else None
+            )
+            dashboard = None
+            if (
+                cleaning is None
+                and payload.dashboard_context is None
+                and is_dashboard_generation_request(content, context["dataset_id"])
+            ):
+                try:
+                    reserve_dashboard_generation(owner.id, context["workflow_id"])
+                    dashboard_generation_id = context["workflow_id"]
+                except DashboardQuotaExceeded as error:
+                    reset = error.quota.get("next_reset_at")
+                    reset_message = f" The next slot opens at {reset} UTC." if reset else ""
+                    dashboard = AgentOutcome(
+                        status="blocked",
+                        assistant_text=f"{error.message}{reset_message}",
+                        activities=(),
+                        structured_results=(),
+                        warnings=(),
+                        usage=UsageMetadata(input_tokens=0, output_tokens=0),
+                        error_code=error.code,
+                    )
+                except DashboardQuotaUnavailable:
+                    dashboard = AgentOutcome(
+                        status="failed",
+                        assistant_text="Dashboard quota could not be checked. Try again shortly.",
+                        activities=(),
+                        structured_results=(),
+                        warnings=("Dashboard quota could not be verified.",),
+                        usage=UsageMetadata(input_tokens=0, output_tokens=0),
+                        error_code="dashboard_quota_unavailable",
+                    )
+                if dashboard is None:
+                    dashboard = automatic_chat_dashboard(
+                        content, context["dataset_id"], context["file_id"],
+                        owner=owner, session_factory=SessionLocal, dashboard_id=context["workflow_id"],
+                        conversation_id=context["conversation_id"],
+                    )
+            outcome = cleaning or dashboard
+            if outcome is None:
+                outcome = execute_agent_request(
+                    user_message=content,
+                    history=history,
+                    context=context,
+                    account_owner_id=owner.id,
+                    workflow_scheduler=timed_scheduler,
+                    checkpointer=checkpointer,
+                    stage_timings=execution_timings,
+                )
+            return outcome
+
+        request_graph = build_request_orchestration_graph(
+            route_classifier=is_everyday_chat_request,
+            everyday_chat_executor=execute_everyday_route,
+            data_intelligence_executor=execute_data_route,
+            outcome_validator=lambda state: (
+                isinstance(state.get("outcome"), AgentOutcome)
+                and bool(state["outcome"].assistant_text.strip())
+                and (
+                    state.get("route") != "everyday_chat"
+                    or not (state["outcome"].activities or state["outcome"].structured_results)
+                )
+            ),
+        )
+        request_state = request_graph.invoke(
+            {
+                "user_request": content,
+                "history": history,
+                "pending_clarification": context["pending_clarification"],
+                "dashboard_context": payload.dashboard_context,
+                "everyday_enabled": everyday_settings.enabled,
+                "workflow_id": context["workflow_id"],
+                "conversation_id": conversation_id,
+                "owner_id": owner.id,
+                "user_message_id": user_message.id,
+                "dataset_id": context["dataset_id"],
+                "file_id": context["file_id"],
+            }
+        )
+        outcome = request_state.get("outcome")
+        if not isinstance(outcome, AgentOutcome):
+            raise RuntimeError("The request graph returned no valid execution outcome.")
+        if request_state.get("error_code") == "request_outcome_invalid":
+            raise RuntimeError("The request graph rejected the execution outcome.")
         metadata = public_outcome_metadata(outcome)
+        metadata["request_orchestration"] = {
+            "workflow_id": context["workflow_id"],
+            "route": request_state.get("route"),
+            "stage": request_state.get("workflow_stage"),
+            "clarification_status": request_state.get("clarification_status", "none"),
+            "approval_status": request_state.get("approval_status", "none"),
+        }
     except Exception as error:
         logger.error(
             "Agent execution failed for conversation %s (%s)",
@@ -3395,7 +3616,7 @@ def send_conversation_message(
                         prior_workflow.status = "completed"
                         prior_workflow.completed_at = _utcnow()
 
-            workflow.source_scope = workflow_scope
+            workflow.source_scope = {**workflow_scope, "assistant_sequence": sequence}
             if task_statuses or workflow.error_code in {
                 "workflow_task_persistence_failed",
                 "workflow_task_execution_failed",
@@ -3405,6 +3626,20 @@ def send_conversation_message(
                     metadata["error_code"] = workflow.error_code
                 assistant_message.metadata_json = metadata
             workflow.status = workflow_status
+            if "request_orchestration" in metadata:
+                if metadata["request_orchestration"].get("approval_status") == "pending":
+                    workflow_status = "blocked"
+                    workflow.status = workflow_status
+                    metadata["execution_status"] = workflow_status
+                metadata["request_orchestration"] = {
+                    **metadata["request_orchestration"],
+                    "stage": (
+                        "waiting_for_clarification" if pending_clarification_result
+                        else "waiting_for_approval" if metadata["request_orchestration"].get("approval_status") == "pending"
+                        else workflow_status
+                    ),
+                }
+                assistant_message.metadata_json = metadata
             workflow.completed_at = _utcnow()
             workflow.final_response = outcome_text[:MAX_USER_MESSAGE_CHARS * 4]
             workflow.final_artifact_references = (
@@ -4705,6 +4940,15 @@ def _recover_stream_test_workflow(session, candidate, owner):
 
 @router.post("/workflows/{workflow_id}/recover")
 def recover_chat_workflow(workflow_id: str, *, owner: AuthenticatedUser):
+    with SessionLocal() as request_session:
+        candidate = request_session.query(WorkflowExecution).filter_by(id=workflow_id, owner_user_id=owner.id).one_or_none()
+        is_request_graph = candidate is not None and (candidate.source_scope or {}).get("request_graph_version") == 1
+    if is_request_graph:
+        from app.agent.request_admission import recover_durable_workflow
+        saver = get_initialized_postgres_checkpoint_saver()
+        if saver is None:
+            raise HTTPException(503, "PostgreSQL request checkpointing is not initialized.")
+        return recover_durable_workflow(workflow_id, owner, SessionLocal, saver)
     if len(workflow_id) != 32 or any(
         character not in "0123456789abcdef" for character in workflow_id
     ):

@@ -55,6 +55,7 @@ AgentRole = Literal[
     "data_intelligence",
     "analytics_modelling",
     "insights_visualization",
+    "everyday_chat",
 ]
 
 # Required capability labels that an adapter must declare for a role to be
@@ -64,6 +65,7 @@ _ROLE_REQUIRED_CAPABILITIES: dict[AgentRole, frozenset[str]] = {
     "data_intelligence": frozenset({"text_generation", "structured_output"}),
     "analytics_modelling": frozenset({"text_generation", "structured_output"}),
     "insights_visualization": frozenset({"text_generation"}),
+    "everyday_chat": frozenset({"text_generation"}),
 }
 
 
@@ -216,6 +218,22 @@ _REGISTRY_ENTRIES: tuple[ModelEntry, ...] = (
             "Likely insufficient for complex structured output.  Evaluate only "
             "for the presentation role where numeric validation already blocks "
             "arithmetic assertions.  Do NOT use for orchestrator or analytics."
+        ),
+    ),
+    ModelEntry(
+        model_id="qwen3:1.7b",
+        provider="ollama",
+        description=(
+            "Dedicated everyday conversation model. Text-only responses; "
+            "it is not eligible for orchestration or analytics specialist work."
+        ),
+        memory_tier="small",
+        declared_capabilities=frozenset({"text_generation"}),
+        eligible_roles=frozenset({"everyday_chat"}),
+        validation_status="candidate",
+        notes=(
+            "Configured independently with EVERYDAY_CHAT_MODEL. It is never a "
+            "fallback for analytics or specialist failures."
         ),
     ),
 )

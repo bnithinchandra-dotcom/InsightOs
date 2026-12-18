@@ -1,12 +1,67 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 
-from app.agent.automatic_dashboard import build_dashboard_report
+from app.agent.automatic_dashboard import (
+    _dashboard_field_types,
+    automatic_chat_dashboard,
+    build_dashboard_report,
+)
+from app.agent.visualization_contract import build_visualization_candidates
+from app.agent.visualization_planner import VisualizationPlanOutput
+from app.auth import Principal
 
 
 class AutomaticDashboardReportTests(unittest.TestCase):
+    def test_builds_five_commerce_kpis_and_five_distinct_charts(self):
+        source = SimpleNamespace(
+            table=pa.table({
+                "customer id": ["C1", "C2", "C1", "C3"],
+                "Region": ["North", "South", "North", "West"],
+                "Product Name": ["Laptop", "Mouse", "Laptop", "Watch"],
+                "Category": ["Electronics", "Accessories", "Electronics", "Wearables"],
+                "Quantity": [2, 1, 3, 2],
+                "Total Price": [200, 30, 300, 80],
+                "Shipping Status": ["Delivered", "In Transit", "Returned", "Unknown"],
+                "Order Date": [
+                    "2024-01-03",
+                    "2024-01-15",
+                    "2024-02-02",
+                    "2024-02-14",
+                ],
+            }),
+            dataset_id=27,
+            file_id=27,
+            table_index=0,
+            checksum="a" * 64,
+            artifact_sha256="b" * 64,
+        )
+
+        report = build_dashboard_report(source)
+
+        self.assertEqual(len(report["metrics"]), 5)
+        self.assertEqual(
+            [metric["label"] for metric in report["metrics"]],
+            ["Total revenue", "Orders", "Unique customers", "Units sold", "Average order value"],
+        )
+        self.assertEqual(
+            [metric["value"] for metric in report["metrics"]],
+            [610, 4, 3, 8, 152.5],
+        )
+        self.assertEqual(len(report["charts"]), 5)
+        self.assertEqual(
+            {chart["chart_type"] for chart in report["charts"]},
+            {"line", "horizontal_bar", "bar", "donut", "histogram"},
+        )
+        self.assertEqual(
+            report["provenance"]["dataset_id"],
+            27,
+        )
+        self.assertEqual(report["provenance"]["file_id"], 27)
+
     def test_selects_data_supported_charts_and_excludes_identifier_columns(self):
         source = SimpleNamespace(
             table=pa.table({
@@ -43,6 +98,100 @@ class AutomaticDashboardReportTests(unittest.TestCase):
         self.assertEqual(target_progress["progress_percent"], 150)
         self.assertNotIn("private@example.invalid", str(report))
         self.assertNotIn("email", str(report))
+
+    def test_chat_dashboard_uses_validated_planner_and_preserves_deterministic_values(self):
+        source = SimpleNamespace(
+            table=pa.table({
+                "region": ["North", "South", "North", "South"],
+                "channel": ["Web", "Store", "Web", "Store"],
+                "sales": [10, 20, 30, 40],
+                "units": [1, 2, 1, 3],
+            }),
+            dataset_id=1,
+            file_id=2,
+            table_index=0,
+            checksum="a" * 64,
+            artifact_sha256="b" * 64,
+        )
+        report = build_dashboard_report(source)
+        provenance = {
+            "dataset_id": source.dataset_id,
+            "file_id": source.file_id,
+            "source_fingerprint": source.checksum,
+            "result_type": "automatic_dashboard",
+            "result_identity": "c" * 32,
+        }
+        candidates = build_visualization_candidates(
+            report["charts"],
+            _dashboard_field_types(source.table),
+            provenance,
+        )
+        self.assertTrue(candidates)
+        candidate = candidates[0]
+        plan = {
+            "contract_name": "insightos.dashboard_visualization_plan",
+            "contract_version": 1,
+            "mode": "generate",
+            "base_revision": None,
+            "components": [{
+                "component_id": candidate["component_id"],
+                "result_reference": candidate["result_reference"],
+                "specification": {
+                    **candidate["specification"],
+                    "layout": {
+                        **candidate["specification"]["layout"],
+                        "title": "Validated planner title",
+                    },
+                },
+            }],
+            "layout": [{
+                "chart_index": 0,
+                "x": 0,
+                "y": 0,
+                "width": 12,
+                "height": 6,
+            }],
+            "unsupported_requests": [],
+            "edit_proposals": [],
+        }
+
+        @contextmanager
+        def session_factory():
+            yield object()
+
+        from app import main
+        from app.agent import automatic_dashboard, visualization_planner
+
+        original_charts = report["charts"]
+        with (
+            patch.object(automatic_dashboard, "visualization_planner_enabled", return_value=True),
+            patch.object(automatic_dashboard, "create_dashboard_planner_router", return_value=object()),
+            patch.object(main, "_load_multi_dataset_sources", return_value=[source]),
+            patch.object(
+                visualization_planner,
+                "_invoke",
+                return_value=(VisualizationPlanOutput(plan), "planner-model"),
+            ),
+        ):
+            outcome = automatic_chat_dashboard(
+                "Create a dashboard from this dataset",
+                1,
+                2,
+                owner=Principal(1),
+                session_factory=session_factory,
+                dashboard_id="c" * 32,
+                conversation_id=11,
+            )
+
+        self.assertIsNotNone(outcome)
+        dashboard = outcome.structured_results[0]["data"]
+        self.assertEqual(dashboard["visualization_planning"]["status"], "validated")
+        self.assertEqual(dashboard["charts"][0]["title"], "Validated planner title")
+        self.assertEqual(
+            dashboard["charts"][0]["data"],
+            original_charts[candidate["chart_index"]]["data"],
+        )
+        self.assertEqual(dashboard["layout"], plan["layout"])
 
 
 if __name__ == "__main__":

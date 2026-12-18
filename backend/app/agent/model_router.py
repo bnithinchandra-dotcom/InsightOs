@@ -36,6 +36,7 @@ AgentRole = Literal[
     "data_intelligence",
     "analytics_modelling",
     "insights_visualization",
+    "everyday_chat",
 ]
 
 _ROLE_MODEL_ENV = {
@@ -43,6 +44,7 @@ _ROLE_MODEL_ENV = {
     "data_intelligence": "INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE",
     "analytics_modelling": "INSIGHTOS_LLM_MODEL_ANALYTICS",
     "insights_visualization": "INSIGHTOS_LLM_MODEL_PRESENTATION",
+    "everyday_chat": "EVERYDAY_CHAT_MODEL",
 }
 
 
@@ -194,6 +196,8 @@ class AgentModelRouter:
         role: AgentRole,
         request: ModelRequest,
     ) -> RoutedCompletion:
+        from app.agent.workflow_deadline import bound_seconds, remaining_seconds
+        remaining_seconds()
         selection_started = time.perf_counter()
         model = self.model_for(role)
         model_selection_ms = (time.perf_counter() - selection_started) * 1000.0
@@ -222,10 +226,10 @@ class AgentModelRouter:
         bounded_request = replace(
             request,
             model=model,
-            timeout_seconds=min(
+            timeout_seconds=bound_seconds(min(
                 self._settings.timeout_seconds,
                 profile.timeout_seconds,
-            ),
+            )),
             max_output_tokens=min(output_limit, profile.max_output_tokens, MAX_OUTPUT_TOKENS),
             reasoning_enabled=(
                 request.reasoning_enabled
@@ -412,6 +416,7 @@ class AgentModelRouter:
         )
         self._emit(request_telemetry)
         response = replace(response, telemetry=request_telemetry)
+        remaining_seconds()
         return RoutedCompletion(role=role, model=model, response=response)
 
     def _complete_with_retries(
@@ -441,7 +446,12 @@ class AgentModelRouter:
                     if self._account_owner_id is not None else nullcontext()
                 ) as meter:
                     with (
-                        self._model_lifecycle.generation_lease(model)
+                        self._model_lifecycle.generation_lease(
+                            model,
+                            release_after=(
+                                (getattr(self._settings, "ollama_keep_alive_seconds", None) or 0) == 0
+                            ),
+                        )
                         if self._model_lifecycle is not None else nullcontext()
                     ):
                         try:

@@ -710,6 +710,12 @@ class OllamaProvider(_HttpProvider):
         local_inference="supported",
     )
 
+    def _keep_alive_option(self) -> dict[str, int]:
+        keep_alive = getattr(self.settings, "ollama_keep_alive_seconds", None)
+        if keep_alive is None:
+            keep_alive = 300
+        return {"keep_alive": keep_alive if keep_alive >= 0 else 0}
+
     def check_health(self) -> ProviderHealth:
         if not self.settings.model:
             raise ProviderError(
@@ -866,6 +872,10 @@ class OllamaProvider(_HttpProvider):
             else configured_num_ctx
         )
         options = {"num_predict": request.max_output_tokens}
+        if request.response_format is not None:
+            options["temperature"] = 0.0
+            options["top_p"] = 1.0
+            options["top_k"] = 1
         if isinstance(num_ctx, int) and num_ctx > 0:
             options["num_ctx"] = num_ctx
         thinking_option = (
@@ -881,7 +891,7 @@ class OllamaProvider(_HttpProvider):
             "tools": list(request.tools),
             "stream": True,
             "options": options,
-            "keep_alive": 0,
+            **self._keep_alive_option(),
             **thinking_option,
         }
         timeout = (
@@ -1044,9 +1054,13 @@ class OllamaProvider(_HttpProvider):
             else configured_num_ctx
         )
         options = {"num_predict": request.max_output_tokens}
+        if request.response_format is not None:
+            options["temperature"] = 0.0
+            options["top_p"] = 1.0
+            options["top_k"] = 1
         if isinstance(num_ctx, int) and num_ctx > 0:
             options["num_ctx"] = num_ctx
-        keep_alive_option = {"keep_alive": 0}
+        keep_alive_option = self._keep_alive_option()
         start = time.perf_counter()
         payload = self._post(
             f"{self.settings.base_url}/api/chat",
@@ -1170,4 +1184,16 @@ def create_provider(settings: AgentSettings, *, transport=None) -> ModelProvider
     raise ProviderError(
         "provider_not_configured",
         "No model provider is configured. Configure Ollama to use the assistant.",
+    )
+
+
+class EverydayChatProvider(OllamaProvider):
+    """Ollama-backed chat provider with streaming enabled for everyday requests."""
+
+    capabilities = ProviderCapabilities(
+        text_generation="supported",
+        tool_calling="supported",
+        structured_output="supported",
+        streaming="supported",
+        local_inference="supported",
     )

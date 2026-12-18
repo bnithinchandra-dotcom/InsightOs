@@ -1,0 +1,3 @@
+# Duplicate and near-duplicate decisions
+
+No exact duplicate prompt or record was found within or across splits for any model. No exact or normalized prompt key crossed splits. The 4B dataset has {'train': 445, 'validation': 53, 'held_out': 61} normalized-prompt duplicate counts by split. This heuristic replaces numeric tokens and long hex IDs; a reviewed example pair is `train_0001` and `train_0007`, which share a question template but use different means, medians, standard deviations, and skewness. These appear to be intentional synthetic numeric variants, so none were removed or moved. They still require semantic review for claims that may not hold for every numerical variant. The heuristic cannot rule out other paraphrase-level near duplicates.

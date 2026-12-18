@@ -75,5 +75,5 @@ def test_postgresql_contention_limits_are_transaction_local():
     bound_stream_db_waits(session)
     assert [str(call.args[0]) for call in session.execute.call_args_list] == [
         "SET LOCAL lock_timeout = '5s'",
-        "SET LOCAL statement_timeout = '15s'",
+        "SET LOCAL statement_timeout = '315s'",
     ]

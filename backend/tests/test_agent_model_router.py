@@ -134,8 +134,8 @@ class ModelRouterTests(unittest.TestCase):
                 self.assertEqual(routed.max_output_tokens, expected)
                 self.assertLessEqual(routed.max_output_tokens, 16_384)
 
-    def test_router_applies_task_timeout_without_exceeding_global_timeout(self):
-        configured = replace(_settings(), timeout_seconds=90)
+    def test_router_applies_global_timeout_when_task_budget_is_higher(self):
+        configured = replace(_settings(), timeout_seconds=390)
         router = AgentModelRouter(settings=configured, provider=self.provider)
         router.complete(
             "orchestrator",
@@ -149,9 +149,42 @@ class ModelRouterTests(unittest.TestCase):
         )
         self.assertAlmostEqual(
             self.provider.complete.call_args.args[0].timeout_seconds,
-            20.0,
+            390.0,
             places=3,
         )
+
+    def test_task_profiles_allow_hardened_generation(self):
+        configured = replace(_settings(), timeout_seconds=1200)
+        router = AgentModelRouter(settings=configured, provider=self.provider)
+        categories = (
+            "lightweight",
+            "routing",
+            "conversation",
+            "complex_reasoning",
+            "presentation",
+            "verification",
+            "live_test",
+        )
+
+        with patch.dict("os.environ", {"INSIGHTOS_LLM_LIVE_TEST_PROFILE": "true"}):
+            for category in categories:
+                with self.subTest(category=category):
+                    router.complete(
+                        "orchestrator",
+                        ModelRequest(
+                            model="ignored",
+                            messages=(ProviderMessage(role="user", content="test"),),
+                            tools=(),
+                            max_output_tokens=32,
+                            task_category=category,
+                            allow_live_test=(category == "live_test"),
+                        ),
+                    )
+                    self.assertAlmostEqual(
+                        self.provider.complete.call_args.args[0].timeout_seconds,
+                        660.0,
+                        places=3,
+                    )
 
     def test_analytical_call_can_use_a_configured_900_second_timeout(self):
         with patch.dict("os.environ", {
@@ -478,8 +511,8 @@ class RegistryGateTests(unittest.TestCase):
     # keep_alive propagation to Ollama payload
     # ------------------------------------------------------------------
 
-    def test_positive_keep_alive_setting_cannot_retain_an_inference_model(self):
-        """A stale positive setting cannot override immediate-unload policy."""
+    def test_positive_keep_alive_setting_is_sent_to_ollama(self):
+        """A positive setting retains the model for fast follow-up requests."""
         ollama_settings = _settings_ollama(ollama_keep_alive_seconds=300)
         provider = OllamaProvider(ollama_settings)
         client = FakeHttpClient(FakeHttpResponse({
@@ -489,10 +522,10 @@ class RegistryGateTests(unittest.TestCase):
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
-        self.assertEqual(client.request[2]["keep_alive"], 0)
+        self.assertEqual(client.request[2]["keep_alive"], 300)
 
-    def test_keep_alive_defaults_to_immediate_unload(self):
-        """Unconfigured retention still sends keep_alive=0."""
+    def test_keep_alive_defaults_to_fast_retention(self):
+        """Unconfigured retention sends the default 300-second keep-alive."""
         ollama_settings = _settings_ollama()  # ollama_keep_alive_seconds=None by default
         provider = OllamaProvider(ollama_settings)
         client = FakeHttpClient(FakeHttpResponse({
@@ -501,7 +534,7 @@ class RegistryGateTests(unittest.TestCase):
         }))
         with patch("app.agent.providers.httpx2.Client", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
-        self.assertEqual(client.request[2]["keep_alive"], 0)
+        self.assertEqual(client.request[2]["keep_alive"], 300)
 
     def test_keep_alive_zero_is_included_in_payload(self):
         """keep_alive=0 is a valid value (unload immediately) and must appear in body."""

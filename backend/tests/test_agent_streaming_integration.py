@@ -65,7 +65,7 @@ class OllamaConcreteStreamTests(unittest.IsolatedAsyncioTestCase):
             max_history_messages=4,
         )
 
-    async def test_async_ollama_request_uses_stream_true_and_keep_alive_zero(self):
+    async def test_async_ollama_request_uses_stream_true_and_keep_alive_setting(self):
         provider = OllamaProvider(self._settings())
         captured = {}
 
@@ -127,7 +127,7 @@ class OllamaConcreteStreamTests(unittest.IsolatedAsyncioTestCase):
             ]
 
         self.assertTrue(captured["json"]["stream"])
-        self.assertEqual(captured["json"]["keep_alive"], 0)
+        self.assertEqual(captured["json"]["keep_alive"], 300)
         self.assertEqual(captured["method"], "POST")
         self.assertEqual(captured["url"], "http://provider.invalid/api/chat")
         self.assertEqual(captured["json"]["model"], "qwen3:8b")
@@ -648,7 +648,7 @@ class StreamTestRouteTests(unittest.TestCase):
         self.lifecycle_events = []
 
         @asynccontextmanager
-        async def lease(_model):
+        async def lease(_model, *, release_after=True):
             self._assert_lock_held()
             self.lifecycle_events.append("enter")
             if on_enter:
@@ -1074,7 +1074,11 @@ class StreamTestRouteTests(unittest.TestCase):
         self._assert_persisted("completed", None, answer=self.reply)
 
     def test_buffered_and_isolated_dispatch_share_uncertain_remote_state(self):
-        settings = replace(self._settings(), base_url="http://shared-lifecycle.invalid")
+        settings = replace(
+            self._settings(),
+            base_url="http://shared-lifecycle.invalid",
+            ollama_keep_alive_seconds=0,
+        )
         provider = OllamaProvider(settings)
         router = AgentModelRouter(settings=settings, provider=provider, manage_model_lifecycle=True)
         self.assertIs(router.model_lifecycle, process_model_lifecycle(provider, settings.base_url))
@@ -1535,7 +1539,7 @@ class StreamTestRouteTests(unittest.TestCase):
 
         class FakeLifecycle:
             @asynccontextmanager
-            async def async_generation_lease(self, _model):
+            async def async_generation_lease(self, _model, *, release_after=True):
                 yield
 
         with (
@@ -1741,7 +1745,7 @@ class StreamingCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.message.content, "Buffered reply")
         self.assertEqual(len(payloads), 1)
         self.assertIs(payloads[0]["stream"], False)
-        self.assertEqual(payloads[0]["keep_alive"], 0)
+        self.assertEqual(payloads[0]["keep_alive"], 300)
         self.assertEqual(payloads[0]["model"], settings.model)
 
     def test_future_stream_chunk_never_changes_buffered_model_response_contract(self):
