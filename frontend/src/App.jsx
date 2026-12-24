@@ -331,10 +331,12 @@ function PageContent({ page, props }) {
   if (page === 'projects' || page === 'datasets' || page === 'data') {
     return (
       <DataWorkspace
-        key={`${page}:${props.projectId}:${props.datasetId}`}
+        key={`${page}:${props.projectId}:${props.datasetId}:${props.projectConversationId}`}
         page={page === 'projects' ? 'projects' : 'datasets'}
         initialProjectId={props.projectId}
         initialDatasetId={props.datasetId}
+        initialConversationId={props.projectConversationId}
+        onHistoryChanged={props.onHistoryChanged}
       />
     )
   }
@@ -493,7 +495,10 @@ function App({ accountId, onSignOut, sessionBusy, sessionError } = {}) {
         return
       }
       setSelectedConversationId(conversationId)
-      window.location.hash = `#project-workspace?projectId=${projectId}&conversationId=${conversationId}`
+      const datasetId = Number(conversation.dataset_id)
+      window.location.hash = Number.isSafeInteger(datasetId) && datasetId > 0
+        ? `#datasets?projectId=${projectId}&datasetId=${datasetId}&conversationId=${conversationId}`
+        : `#project-workspace?projectId=${projectId}&conversationId=${conversationId}`
     },
   }
 
@@ -508,7 +513,7 @@ function App({ accountId, onSignOut, sessionBusy, sessionError } = {}) {
       <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
         <div className="sidebar-brand-row">
         <a className="brand" href="#chat" onClick={() => navigate('chat')}>
-          <span className="brand-mark">I</span>
+          <span className="brand-mark insight-mark" aria-hidden="true" />
           <span><strong>InsightOS</strong><small>Data intelligence</small></span>
         </a>
         <button

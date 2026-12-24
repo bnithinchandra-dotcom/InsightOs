@@ -10,6 +10,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.agent.contracts import AgentOutcome, ProviderError, UsageMetadata
+from app.agent.dataset_measurements import measure, resolve_field
+from app.agent.visualization_contract import build_visualization_candidates
 from app.auth import Principal
 from app.agent.visualization_planner import (
     create_dashboard_planner_router,
@@ -18,6 +20,11 @@ from app.agent.visualization_planner import (
 )
 
 _DASHBOARD_REQUEST = re.compile(r"\b(?:build|create|generate|make|design|show)\b.{0,140}\bdashboard\b", re.I)
+_REQUESTED_TITLE = re.compile(r'\bdashboard\s+(?:titled|named|called)\s+(?:"([^"]+)"|“([^”]+)”|(.+?)(?=\s+(?:from|using|with|for)\s|[.!?](?=\s|$)|\n|$))', re.I)
+_GROUPED_CHART = re.compile(
+    r"\b(horizontal bar|bar) chart of (total|sum of|average|mean of)\s+(.+?)\s+by\s+(.+?)"
+    r"(?=\s+and\s+(?:a\s+)?(?:horizontal bar|bar) chart|[.!;,\n]|$)", re.I,
+)
 _AMOUNT_COLUMNS = ("fee_paid", "fees_paid", "amount_paid", "fee", "fees", "price", "amount")
 _PAID = {"captured", "paid", "succeeded", "successful", "success", "settled", "completed"}
 _AMBIGUOUS = {"", "unknown", "missing"}
@@ -648,9 +655,59 @@ def is_dashboard_generation_request(content: str, dataset_id: int | None) -> boo
     return dataset_id is not None and _DASHBOARD_REQUEST.search(content) is not None
 
 
+def apply_dashboard_instructions(report, question, table):
+    title_match = _REQUESTED_TITLE.search(question)
+    title = next((value.strip() for value in title_match.groups() if value), None) if title_match else None
+    if title is not None and (len(title) > 255 or not title or any(ord(c) < 32 for c in title)):
+        raise ValueError("The requested dashboard title must contain 1 to 255 printable characters.")
+    chart_matches = list(_GROUPED_CHART.finditer(question))
+    chart_mentions = re.findall(r"\b(?:bar|line|pie|donut|scatter|area|histogram) charts?\b", question, re.I)
+    if chart_mentions and len(chart_mentions) != len(chart_matches):
+        raise ValueError("Specify each supported chart as a bar chart of total or average measure by dimension.")
+    if re.search(r"\b(?:filter(?:ed)?|excluding|where|format(?:ting)?|axis label|only include)\b", question, re.I):
+        raise ValueError("This dashboard workflow does not support the requested filters or formatting instructions.")
+    requested_metrics = re.search(r"\bshow\s+((?:total|average)\s+[^.\n]+?)(?=\s+with\s|[.!?]|$)", question, re.I)
+    if requested_metrics:
+        for requested in re.split(r"\s+and\s+|,\s*", requested_metrics[1].rstrip(" ,"), flags=re.I):
+            operation, separator, name = requested.strip().partition(" ")
+            if not separator or operation.lower() not in {"total", "average"}:
+                raise ValueError("Each dashboard metric must specify a total or average and an existing column.")
+            field = resolve_field(table, name)
+            label = field if field.lower().startswith(f"{operation.lower()} ") else f"{operation.title()} {field}"
+            value = measure(table, field, "sum" if operation.lower() == "total" else "average")[None]
+            if not any(item["label"] == label for item in report["metrics"]):
+                report["metrics"].append({"label": label, "value": float(value)})
+    if not chart_matches:
+        return title
+    charts = []
+    for kind, requested_aggregation, requested_measure, requested_dimension in (m.groups() for m in chart_matches):
+        dimension = resolve_field(table, requested_dimension)
+        field = resolve_field(table, requested_measure)
+        operation = "average" if requested_aggregation.lower().startswith(("average", "mean")) else "sum"
+        prefix = "Average" if operation == "average" else "Total"
+        label = field if field.lower().startswith(f"{prefix.lower()} ") else f"{prefix} {field}"
+        values = measure(table, field, operation, dimension)
+        if len(values) > 50:
+            raise ValueError(f'Column "{dimension}" has too many groups for this dashboard chart.')
+        pairs = [(str(key) if key is not None else "(Missing)", value) for key, value in values.items()]
+        chart = _chart(f"{label} by {dimension}", dimension, label,
+                       sorted(pairs, key=lambda pair: (-pair[1], pair[0])),
+                       chart_type=kind.lower().replace(" ", "_"))
+        chart["aggregation"] = operation
+        chart["source_measure"] = field
+        field_types = {**_dashboard_field_types(table), label: "number"}
+        if not build_visualization_candidates([chart], field_types):
+            raise ValueError(f'The requested chart "{chart["title"]}" is not valid for the selected table.')
+        charts.append(chart)
+    report["charts"] = charts
+    report["explicit_chart_instructions"] = True
+    return title
+
+
 def apply_dashboard_planning(report, planning):
-    report["charts"] = planning.charts
-    report["layout"] = planning.layout
+    if not report.get("explicit_chart_instructions"):
+        report["charts"] = planning.charts
+        report["layout"] = planning.layout
     report["visualization_planning"] = {
         "status": planning.status,
         "fallback_used": planning.status in {"fallback", "partial"},
@@ -664,8 +721,9 @@ def apply_dashboard_planning(report, planning):
 
 def automatic_chat_dashboard(content: str, dataset_id: int | None, file_id: int | None, *,
                              owner: Principal, session_factory, dashboard_id: str,
-                             conversation_id: int | None = None, presentation_runner=None) -> AgentOutcome | None:
-    if not _DASHBOARD_REQUEST.search(content):
+                             conversation_id: int | None = None, presentation_runner=None,
+                             admitted_revision: bool = False) -> AgentOutcome | None:
+    if not admitted_revision and not _DASHBOARD_REQUEST.search(content):
         return None
     if dataset_id is None or file_id is None:
         if dataset_id is None:
@@ -680,6 +738,7 @@ def automatic_chat_dashboard(content: str, dataset_id: int | None, file_id: int 
                 MultiDatasetSourceRequest(alias="selected", dataset_id=dataset_id, file_id=file_id, table_index=0),
             ], owner, cleanup)
             report = build_dashboard_report(source)
+            requested_title = apply_dashboard_instructions(report, content, source.table)
             plan_router = None
             planning_failure_code = None
             planner_enabled = visualization_planner_enabled()
@@ -709,13 +768,17 @@ def automatic_chat_dashboard(content: str, dataset_id: int | None, file_id: int 
                 failure_code=planning_failure_code,
             )
             apply_dashboard_planning(report, planning)
+    except ValueError as error:
+        return AgentOutcome(status="blocked", assistant_text=str(error), activities=(),
+                            structured_results=(), warnings=(), usage=UsageMetadata(),
+                            error_code="dashboard_instructions_invalid")
     except HTTPException as error:
         text = "This file exceeds the dashboard analysis limits. Try a smaller extract." if error.status_code == 413 else "I couldn’t read a verified table from this file. Open My Data and check that the file is ready."
         return AgentOutcome(status="blocked", assistant_text=text, activities=(), structured_results=(),
                             warnings=(), usage=UsageMetadata(), error_code="dashboard_source_unavailable")
-    title = "Dataset dashboard" if report["metrics"][0]["label"] == "Rows" else "Payments dashboard"
+    title = requested_title or ("Dataset dashboard" if report["metrics"][0]["label"] == "Rows" else "Payments dashboard")
     return AgentOutcome(
-        status="completed", assistant_text=f"I created your {title.lower()}. {report['summary']}",
+        status="completed", assistant_text=f"I created **{title}**. {report['summary']}",
         activities=(), warnings=planning.warnings, usage=UsageMetadata(),
         structured_results=({"tool": "automatic_dashboard", "status": "succeeded", "summary": title,
                              "warnings": list(planning.warnings),

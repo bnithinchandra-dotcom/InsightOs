@@ -1,7 +1,11 @@
 import threading
 import unittest
+import json
 from dataclasses import replace
 from unittest.mock import Mock, patch
+
+import httpx2
+import pytest
 
 from app.agent.config import AgentSettings, get_agent_settings
 from app.agent.contracts import (
@@ -13,6 +17,7 @@ from app.agent.contracts import (
     UsageMetadata,
 )
 from app.agent.model_router import AgentModelRouter, WorkflowTokenBudget
+from app.agent.providers import EverydayChatProvider, OllamaProvider
 
 
 def _settings():
@@ -27,6 +32,58 @@ def _settings():
         max_tool_calls=4,
         max_history_messages=10,
     )
+
+
+@pytest.mark.parametrize("role,model", [
+    ("everyday_chat", "qwen3:1.7b"),
+    ("orchestrator", "qwen3:8b"),
+    ("analytics_modelling", "qwen3:4b-instruct"),
+    ("insights_visualization", "qwen3:0.6b"),
+])
+@pytest.mark.parametrize("fault,code,attempts", [
+    ("connect", "provider_unavailable", 2),
+    ("timeout", "provider_timeout", 1),
+    ("missing", "provider_model_unavailable", 1),
+    ("load", "provider_inference_failed", 1),
+    ("memory", "provider_resource_exhausted", 1),
+    ("invalid-json", "provider_response_invalid", 1),
+])
+def test_role_transport_fault_is_bounded_and_next_request_can_run(role, model, fault, code, attempts):
+    calls = []
+    recovered = False
+
+    def handle(request):
+        calls.append(json.loads(request.content)["model"])
+        if recovered:
+            return httpx2.Response(200, json={"message": {"role": "assistant", "content": "{}"},
+                                             "done": True, "done_reason": "stop"})
+        if fault == "connect":
+            raise httpx2.ConnectError("injected", request=request)
+        if fault == "timeout":
+            raise httpx2.ReadTimeout("injected", request=request)
+        if fault == "invalid-json":
+            return httpx2.Response(200, content=b"{")
+        status, message = {
+            "missing": (404, "model not found"),
+            "load": (500, "model runner failed to load"),
+            "memory": (500, "out of memory"),
+        }[fault]
+        return httpx2.Response(status, json={"error": message})
+
+    settings = replace(_settings(), max_provider_attempts=2, retry_initial_delay_seconds=0)
+    provider_type = EverydayChatProvider if role == "everyday_chat" else OllamaProvider
+    provider = provider_type(settings, transport=httpx2.MockTransport(handle))
+    router = AgentModelRouter(settings=settings, provider=provider, model_overrides={role: model})
+    request = ModelRequest(model=model, messages=(ProviderMessage(role="user", content="Check status"),),
+                           tools=(), max_output_tokens=32)
+    with pytest.raises(ProviderError) as failure:
+        router.complete(role, request)
+    assert failure.value.code == code
+    assert failure.value.telemetry is not None
+    assert calls == [model] * attempts
+    recovered = True
+    assert router.complete(role, request).response.message.content == "{}"
+    assert calls == [model] * (attempts + 1)
 
 
 class ModelRouterTests(unittest.TestCase):
@@ -372,8 +429,10 @@ class ModelRouterTests(unittest.TestCase):
         )
 
         with patch.object(AgentModelRouter, "_generation_lock", lock):
-            with self.assertRaisesRegex(RuntimeError, "provider failure"):
+            with self.assertRaises(ProviderError) as failure:
                 router.complete("orchestrator", request)
+            self.assertEqual(failure.exception.code, "provider_unavailable")
+            self.assertIsNotNone(failure.exception.telemetry)
             self.provider.complete.return_value = ModelResponse(
                 message=ProviderMessage(role="assistant", content="{}"),
                 finish_reason="stop",
@@ -437,6 +496,16 @@ class FakeHttpResponse:
     def __exit__(self, *_): return False
     def iter_bytes(self): yield self.body
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self.iter_bytes():
+            yield chunk
+
 
 class FakeHttpClient:
     def __init__(self, response, **_kwargs):
@@ -449,6 +518,12 @@ class FakeHttpClient:
     def stream(self, method, url, json=None, headers=None):
         self.request = (method, url, json, headers)
         return self.response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
 
 
 class RegistryGateTests(unittest.TestCase):
@@ -519,7 +594,7 @@ class RegistryGateTests(unittest.TestCase):
             "message": {"role": "assistant", "content": "ok"},
             "done_reason": "stop",
         }))
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
         self.assertEqual(client.request[2]["keep_alive"], 300)
@@ -532,7 +607,7 @@ class RegistryGateTests(unittest.TestCase):
             "message": {"role": "assistant", "content": "ok"},
             "done_reason": "stop",
         }))
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertEqual(client.request[2]["keep_alive"], 300)
 
@@ -544,7 +619,7 @@ class RegistryGateTests(unittest.TestCase):
             "message": {"role": "assistant", "content": "ok"},
             "done_reason": "stop",
         }))
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
         self.assertEqual(client.request[2]["keep_alive"], 0)
@@ -597,7 +672,7 @@ class RegistryGateTests(unittest.TestCase):
             {"error": "model load failed: not enough memory"},
             status_code=500,
         ))
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with self.assertRaises(ProviderError) as raised:
                 provider._request(
                     "POST",

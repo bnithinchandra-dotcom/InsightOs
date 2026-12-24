@@ -60,6 +60,40 @@ class SpecialistCompletenessTests(unittest.TestCase):
             self._invoke(router)
         self.assertEqual(raised.exception.code, "agent_response_invalid")
 
+    def test_specialist_invalid_output_gets_one_structured_repair(self):
+        router = Mock()
+        router.complete.side_effect = [
+            RoutedCompletion(
+                role="data_intelligence",
+                model="fixture-model",
+                response=ModelResponse(
+                    message=ProviderMessage(role="assistant", content="{"),
+                    finish_reason="stop",
+                ),
+            ),
+            RoutedCompletion(
+                role="data_intelligence",
+                model="fixture-model",
+                response=ModelResponse(
+                    message=ProviderMessage(
+                        role="assistant",
+                        content=(
+                            '{"contract_version":1,"status":"completed",'
+                            '"summary":"Inspected.","observed_fields":[],'
+                            '"recommended_operation":"run_quality_analysis",'
+                            '"evidence_references":[]}'
+                        ),
+                    ),
+                    finish_reason="stop",
+                ),
+            ),
+        ]
+        result, _ = self._invoke(router)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(router.complete.call_count, 2)
+        repair_request = router.complete.call_args_list[1].args[1]
+        self.assertIn("previous specialist output", repair_request.messages[-1].content)
+
     def test_optimized_specialist_uses_compact_role_prompt_and_output_budget(self):
         router = self._invoke_with_output(
             '{"contract_version":1,"status":"completed","summary":"Inspected.",'

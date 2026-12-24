@@ -3,6 +3,7 @@ import os
 from unittest.mock import Mock, patch
 
 import pytest
+import pyarrow as pa
 
 from app.agent.config import AgentSettings, EverydayChatSettings, get_everyday_chat_settings
 from app.agent.contracts import (
@@ -15,6 +16,19 @@ from app.agent.everyday_chat import (
     execute_everyday_chat,
     is_everyday_chat_request,
 )
+from app.agent.dataset_measurements import simple_measurements, measure
+
+
+def test_attached_dataset_counts_and_quantity_do_not_reach_everyday_chat():
+    question = ("For Dataset1_Cleaned.xlsx, how many rows and columns are in Sheet1? "
+                "What is the total Quantity? Use verified dataset evidence and report the three numbers.")
+    table = pa.table({"Quantity": [2, 4, 7], "Region": ["North", "South", "North"]})
+    assert not is_everyday_chat_request(question, [], dataset_id=27)
+    assert simple_measurements(question, table) == {"Rows": 3, "Columns": 2, "Total Quantity": "13"}
+    assert simple_measurements("What is the average Quantity?", table.slice(0, 2)) == {"Average Quantity": "3"}
+    assert measure(table, "Quantity", "sum", "Region") == {"North": 9, "South": 4}
+    with pytest.raises(ValueError, match="requires a numeric column"):
+        simple_measurements("What is the total Region?", table)
 from app.agent.providers import EverydayChatProvider, resolve_streaming_provider
 
 
@@ -51,6 +65,16 @@ def test_everyday_intents_take_chat_route(prompt):
 @pytest.mark.parametrize("prompt", ["What patterns stand out?", "Which columns matter?", "What is driving the change?", "Are there outliers?"])
 def test_scoped_dataset_questions_do_not_reach_everyday_model(prompt):
     assert not is_everyday_chat_request(prompt, [], dataset_id=1)
+
+
+@pytest.mark.parametrize("prompt", [
+    "Perform univariate EDA on Quantity in file 27. Report its missing-value count and descriptive statistics.",
+    "Perform exploratory data analysis on this dataset.",
+    "Explain every column",
+    "Analyze trends",
+])
+def test_my_data_analysis_requests_do_not_use_toolless_chat(prompt):
+    assert not is_everyday_chat_request(prompt, [], dataset_id=27)
 
 
 @pytest.mark.parametrize("prompt", ["Clean it", "Normalize this", "Summarize my dataset"])
@@ -148,6 +172,35 @@ def test_everyday_chat_dispatch_is_tool_free_and_uses_dedicated_model():
     ]
 
 
+def test_everyday_invalid_output_gets_one_bounded_repair():
+    provider = Mock()
+    provider.complete.side_effect = [
+        ModelResponse(
+            message=ProviderMessage(role="assistant", content=""),
+            finish_reason="stop",
+        ),
+        ModelResponse(
+            message=ProviderMessage(role="assistant", content="A concise answer."),
+            finish_reason="stop",
+        ),
+    ]
+
+    with patch("app.agent.model_router.account_generation", return_value=nullcontext()):
+        outcome = execute_everyday_chat(
+            user_message="Hello!",
+            history=[],
+            workflow_id="c" * 32,
+            account_owner_id=7,
+            everyday_settings=_settings(),
+            provider=provider,
+        )
+
+    assert outcome.status == "completed"
+    assert outcome.assistant_text == "A concise answer."
+    assert provider.complete.call_count == 2
+    assert "previous response was incomplete" in provider.complete.call_args_list[1].args[0].messages[-1].content
+
+
 def test_unavailable_everyday_model_returns_explicit_error_without_substitution():
     provider = Mock()
     provider.complete.side_effect = ProviderError(
@@ -173,6 +226,37 @@ def test_unavailable_everyday_model_returns_explicit_error_without_substitution(
         call.args[0].model == "qwen3:1.7b"
         for call in provider.complete.call_args_list
     )
+
+
+@pytest.mark.parametrize("finish_reason,content", [("stop", ""), ("length", "Incomplete answer")])
+def test_everyday_repair_exhaustion_never_reports_completion(finish_reason, content):
+    provider = Mock()
+    provider.complete.return_value = ModelResponse(
+        message=ProviderMessage(role="assistant", content=content),
+        finish_reason=finish_reason,
+    )
+    with patch("app.agent.model_router.account_generation", return_value=nullcontext()):
+        outcome = execute_everyday_chat(
+            user_message="Explain that again.",
+            history=[{"role": "user", "content": "What is a Python list?"}],
+            workflow_id="d" * 32,
+            account_owner_id=7,
+            everyday_settings=_settings(),
+            provider=provider,
+        )
+    if content:
+        assert outcome.status == "partial"
+        assert outcome.assistant_text == content
+    else:
+        assert outcome.status == "provider_unavailable"
+        assert outcome.error_code == "provider_response_invalid"
+    assert outcome.structured_results == ()
+    assert outcome.activities == ()
+    assert provider.complete.call_count == 2
+    for call in provider.complete.call_args_list:
+        messages = [message.content for message in call.args[0].messages]
+        assert "Explain that again." in messages
+        assert "What is a Python list?" in messages
 
 
 def test_everyday_streaming_provider_exposes_existing_ollama_streaming():
@@ -238,3 +322,52 @@ def test_invalid_everyday_configuration_is_not_silently_ignored():
         with pytest.raises(ProviderError) as error:
             get_everyday_chat_settings()
     assert error.value.code == "provider_configuration_invalid"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    (
+        "summarize the sales dataset",
+        "yes summarize",
+        "Summarize",
+        "give me key points from the data",
+        "bullet points from this dataset",
+        "overview",
+    ),
+)
+def test_dataset_summary_and_followup_do_not_route_to_everyday_chat(prompt):
+    assert not is_everyday_chat_request(prompt, [], dataset_id=31)
+
+
+def test_confirmation_after_clarification_or_data_workflow_stays_off_everyday_chat():
+    clarification_history = [
+        {"role": "user", "content": "summarize the sales dataset", "metadata": None},
+        {
+            "role": "assistant",
+            "content": "Which project does the sales dataset belong to?",
+            "metadata": {
+                "request_orchestration": {"route": "data_intelligence", "stage": "waiting_for_clarification"},
+                "structured_results": [{"type": "pending_clarification", "status": "pending"}],
+            },
+        },
+    ]
+    failed_history = [
+        {"role": "user", "content": "summarize the sales dataset", "metadata": None},
+        {
+            "role": "assistant",
+            "content": "The workflow could not safely continue.",
+            "metadata": {
+                "execution_status": "failed",
+                "request_orchestration": {"route": "data_intelligence", "stage": "failed"},
+            },
+        },
+    ]
+    assert not is_everyday_chat_request("yes summarize", clarification_history, dataset_id=31)
+    assert not is_everyday_chat_request("yes summarize", failed_history, dataset_id=31)
+    assert not is_everyday_chat_request("yes", clarification_history, dataset_id=None)
+    assert not is_everyday_chat_request("go ahead", failed_history, dataset_id=31)
+
+
+def test_general_sales_question_without_dataset_stays_on_everyday_chat():
+    assert is_everyday_chat_request("How do businesses make sales?", [], dataset_id=None)
+    assert is_everyday_chat_request("Explain sales funnel concepts.", [], dataset_id=None)

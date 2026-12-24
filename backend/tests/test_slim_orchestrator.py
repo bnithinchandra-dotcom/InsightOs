@@ -180,6 +180,16 @@ class FakeHttpResponse:
     def iter_bytes(self):
         yield self.body
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self.iter_bytes():
+            yield chunk
+
 
 class FakeHttpClient:
     def __init__(self, response, **_kwargs):
@@ -196,6 +206,12 @@ class FakeHttpClient:
         self.request = (method, url, json, headers)
         return self.response
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
 
 def _settings(provider="ollama") -> AgentSettings:
     return AgentSettings(
@@ -209,7 +225,6 @@ def _settings(provider="ollama") -> AgentSettings:
         max_tool_calls=2,
         max_history_messages=4,
     )
-
 
 class EmptyArguments(StrictArguments):
     pass
@@ -361,7 +376,9 @@ class SlimOrchestratorTests(unittest.TestCase):
         for example in load_few_shot_examples():
             self.assertNotIn(example["prompt"], prompt)
             self.assertNotIn(example["response"]["response"], prompt)
-        self.assertIn("essential scope is missing, clarify", prompt)
+        self.assertIn("If essential dataset, file, or operation-specific scope is missing, clarify", prompt)
+        self.assertIn("A project association is optional", prompt)
+        self.assertIn("do not ask which project they belong to", prompt)
         self.assertIn("even when no further tool is needed", prompt)
         self.assertIn("Do not infer additional capabilities", prompt)
         self.assertIn("trusted_runtime_state", prompt)
@@ -1420,7 +1437,7 @@ class SlimOrchestratorTests(unittest.TestCase):
                 }
             )
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             OllamaProvider(_settings()).complete(
                 ModelRequest(
                     model="qwen3:8b",

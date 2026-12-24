@@ -366,8 +366,9 @@ class InferenceLockTests(unittest.TestCase):
         failing_provider.complete.side_effect = RuntimeError("provider boom")
         router = self._make_router(failing_provider)
         with patch.object(AgentModelRouter, "_generation_lock", lock):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ProviderError) as failure:
                 router.complete("orchestrator", _request())
+            self.assertEqual(failure.exception.code, "provider_unavailable")
         acquired = lock.acquire(blocking=False)
         self.assertTrue(acquired, "Lock was not released after provider failure")
         lock.release()
@@ -488,6 +489,16 @@ class FakeHttpResponse:
     def __exit__(self, *_): return False
     def iter_bytes(self): yield self.body
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self.iter_bytes():
+            yield chunk
+
 
 class FakeHttpClient:
     def __init__(self, response, **_kw):
@@ -500,6 +511,13 @@ class FakeHttpClient:
     def stream(self, method, url, json=None, headers=None):
         self.request = (method, url, json, headers)
         return self.response
+
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
 
 
 _OLLAMA_RESPONSE = {
@@ -520,7 +538,7 @@ class KeepAliveTests(unittest.TestCase):
         """Unconfigured keep_alive retains the model for 300 seconds."""
         s = _settings(ollama_keep_alive_seconds=None)
         provider, client = self._make_client_for_settings(s)
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertEqual(client.request[2]["keep_alive"], 300)
 
@@ -528,7 +546,7 @@ class KeepAliveTests(unittest.TestCase):
         """A positive directly constructed setting enables model residency."""
         s = _settings(ollama_keep_alive_seconds=300)
         provider, client = self._make_client_for_settings(s)
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertEqual(client.request[2]["keep_alive"], 300)
 
@@ -536,7 +554,7 @@ class KeepAliveTests(unittest.TestCase):
         """keep_alive=0 (unload immediately) must appear in payload, not be treated as falsy."""
         s = _settings(ollama_keep_alive_seconds=0)
         provider, client = self._make_client_for_settings(s)
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             provider.complete(ModelRequest("qwen3:8b", (), (), 32))
         self.assertIn("keep_alive", client.request[2])
         self.assertEqual(client.request[2]["keep_alive"], 0)

@@ -15,6 +15,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from langgraph.types import Command
 from sqlalchemy import func, text
+from sqlalchemy.exc import OperationalError
 
 from app.agent.contracts import AgentOutcome, UsageMetadata
 from app.agent.langgraph_orchestrator import build_request_orchestration_graph, workflow_checkpoint_config
@@ -34,6 +35,19 @@ REQUEST_WORKFLOW_DEADLINE_SECONDS = 1200
 def _db_now(session):
     value = session.execute(text("SELECT clock_timestamp()")).scalar_one()
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _latest_ready_file_id(session, dataset_id):
+    if dataset_id is None:
+        return None
+    ready_files = (
+        session.query(DatasetFile.id)
+        .filter_by(dataset_id=dataset_id, status="Ready")
+        .order_by(DatasetFile.id.asc())
+        .limit(2)
+        .all()
+    )
+    return ready_files[0][0] if len(ready_files) == 1 else None
 
 
 def _deadline(session, workflow):
@@ -103,15 +117,9 @@ def invocation_lock(sessions, owner_id, conversation_id):
 
 
 def _owned(session, conversation_id, owner):
-    from app.authorization import require_dataset_access, require_project_access
-    conversation = session.query(Conversation).filter_by(id=conversation_id, owner_user_id=owner.id, history_class="normal").with_for_update().one_or_none()
-    if conversation is None:
-        raise HTTPException(404, "Conversation not found.")
-    if conversation.project_id:
-        require_project_access(session, conversation.project_id, owner)
-    if conversation.dataset_id:
-        require_dataset_access(session, conversation.dataset_id, owner)
-    return conversation
+    from app.agent.api import _source_conversation
+
+    return _source_conversation(session, conversation_id, owner, for_update=True)
 
 
 def _response(session, conversation, workflow, submission):
@@ -132,7 +140,8 @@ def _services(sessions, workflow_id, owner, saver, disconnected=None):
             "owner_user_id": owner.id, "dataset_id": workflow.dataset_id,
             "file_id": scope.get("file_id"), "project_id": scope.get("project_id"),
             "user_message": workflow.objective, "history_class": "normal",
-            "dashboard_context": scope.get("dashboard_context")}
+            "dashboard_context": scope.get("dashboard_context"),
+            "dashboard_revision": scope.get("dashboard_revision")}
     return RequestWorkflowServices(session_factory=sessions, context=context, owner=owner,
         scheduler=_workflow_tool_scheduler(workflow_id, owner.id, context), checkpointer=saver,
         disconnected=disconnected)
@@ -143,6 +152,11 @@ def _finish(sessions, owner, workflow_id, key, services, state, *, force_recover
     kind = None
     if state.get("error_code") == "workflow_deadline_exceeded":
         outcome = AgentOutcome("failed", "The workflow deadline expired.", (), (), (), UsageMetadata(), "workflow_deadline_exceeded")
+    elif state.get("error_code") == "execution_reconciliation_required":
+        outcome = AgentOutcome(
+            "blocked", "An engine operation has an uncertain outcome and requires reconciliation.",
+            (), (), (), UsageMetadata(), "execution_reconciliation_required",
+        )
     elif force_recovery:
         outcome = AgentOutcome("blocked", "The operation has a durable result checkpoint and can be recovered.", (), (), (), UsageMetadata(), "workflow_recovery_required")
         kind = "recovery"
@@ -175,6 +189,8 @@ def _finish(sessions, owner, workflow_id, key, services, state, *, force_recover
     metadata["request_orchestration"]["runtime_timing_ms"] = dict(scope.get("runtime_timing_ms") or {})
     if state.get("runtime_timing_ms"):
         metadata["request_orchestration"]["graph_stage_timing_ms"] = dict(state["runtime_timing_ms"])
+    if state.get("review_references"):
+        metadata["request_orchestration"]["review_references"] = list(state["review_references"])
     with sessions() as session:
         workflow = session.query(WorkflowExecution).filter_by(id=workflow_id, owner_user_id=owner.id).with_for_update().one()
         deadline = _deadline(session, workflow)
@@ -209,16 +225,24 @@ def _finish(sessions, owner, workflow_id, key, services, state, *, force_recover
             assistant.metadata_json = metadata
         submissions[key] = submission
         scope.update({"submissions": submissions, "waiting_for": kind})
-        if disconnected is not None and disconnected.is_set():
+        if outcome.error_code == "client_disconnected":
             completed_engine = session.query(WorkflowTask.id).filter_by(
                 workflow_id=workflow_id, agent="deterministic_bi_engine", status="completed").first() is not None
             completed_response = session.query(WorkflowTask.id).filter_by(
                 workflow_id=workflow_id, task_key=f"request:response:{state.get('planning_round', 0)}:final",
                 status="completed").first() is not None
+            unresolved_engine = session.query(WorkflowTask.id).filter(
+                WorkflowTask.workflow_id == workflow_id,
+                WorkflowTask.agent == "deterministic_bi_engine",
+                (WorkflowTask.status == "running") | (WorkflowTask.error_code == "outcome_uncertain"),
+            ).first() is not None
             scope["client_disconnect"] = {"requested_at_utc": _db_now(session).isoformat(),
                 "state": "operation_reconciled",
-                "operation_outcome": "completed_after_disconnect" if completed_engine or completed_response
-                    else "interrupted_before_completion"}
+                "operation_outcome": (
+                    "outcome_uncertain" if unresolved_engine else
+                    "completed_after_disconnect" if completed_engine or completed_response else
+                    "completion_not_recorded"
+                )}
         workflow.source_scope = scope
         workflow.status = status
         workflow.error_code = outcome.error_code or state.get("error_code")
@@ -250,6 +274,15 @@ def _invoke(sessions, owner, workflow_id, key, saver, *, initial=None, continuat
     invocation_started = time.perf_counter()
     with sessions() as session:
         workflow = session.get(WorkflowExecution, workflow_id)
+        submission = (workflow.source_scope or {}).get("submissions", {}).get(key, {})
+        if submission.get("assistant_sequence") is not None:
+            conversation = _owned(session, workflow.conversation_id, owner)
+            assistant = session.query(ConversationMessage).filter_by(
+                conversation_id=conversation.id, sequence=submission["assistant_sequence"],
+                role="assistant",
+            ).one_or_none()
+            if assistant and (assistant.metadata_json or {}).get("execution_status") in {"completed", "partial"}:
+                return _response(session, conversation, workflow, submission)
         deadline = _deadline(session, workflow)
         remaining = (deadline - _db_now(session)).total_seconds()
         sampled_at = time.perf_counter()
@@ -263,6 +296,11 @@ def _invoke(sessions, owner, workflow_id, key, saver, *, initial=None, continuat
     if snapshot.values:
         try:
             restored = validate_request_state(snapshot.values)
+            if restored["dataset_id"] is not None and restored.get("file_id") is None:
+                raise HTTPException(
+                    409,
+                    "The restored workflow has no valid admitted source file.",
+                )
             services.authorize(restored)
         except (ValueError, TypeError, PermissionError):
             raise HTTPException(409, "The restored checkpoint is invalid or no longer authorized. Reconciliation is required.") from None
@@ -284,9 +322,15 @@ def _invoke(sessions, owner, workflow_id, key, saver, *, initial=None, continuat
             scope = workflow.source_scope
             # No task reservation exists, so execution has provably not begun.
             # Reconstruct admission from its immutable owned message/reference.
+            file_id = scope.get("file_id")
+            if workflow.dataset_id is not None and file_id is None:
+                raise HTTPException(
+                    409,
+                    "The workflow has no valid admitted source file.",
+                )
             initial = RequestWorkflowState(workflow_id=workflow_id, owner_id=owner.id,
                 conversation_id=workflow.conversation_id, user_message_id=scope["user_message_id"],
-                dataset_id=workflow.dataset_id, file_id=scope.get("file_id")).model_dump(mode="json")
+                dataset_id=workflow.dataset_id, file_id=file_id).model_dump(mode="json")
     if snapshot.values and not snapshot.next:
         state = snapshot.values
     else:
@@ -317,8 +361,13 @@ def _invoke(sessions, owner, workflow_id, key, saver, *, initial=None, continuat
         workflow.source_scope = scope
         session.commit()
     force_recovery = bool(after.next) and state.get("stage") == "response_ready"
-    return _finish(sessions, owner, workflow_id, key, services, state,
-        force_recovery=force_recovery, disconnected=disconnected)
+    try:
+        return _finish(sessions, owner, workflow_id, key, services, state,
+            force_recovery=force_recovery, disconnected=disconnected)
+    except OperationalError:
+        raise HTTPException(
+            503, "Final response storage is unavailable. Retry using the same request ID to recover this workflow."
+        ) from None
 
 
 def send_durable_message(conversation_id, payload, owner, sessions, saver, disconnected=None):
@@ -328,7 +377,10 @@ def send_durable_message(conversation_id, payload, owner, sessions, saver, disco
         raise HTTPException(422, "Message content cannot be blank.")
     request_id = payload.request_id or uuid4().hex
     key = hashlib.sha256(request_id.encode()).hexdigest()
-    fingerprint = _fingerprint_json(payload.model_dump(exclude={"request_id"}))
+    fingerprint_fields = payload.model_dump(exclude={"request_id"})
+    if payload.source_version is None:
+        fingerprint_fields.pop("source_version")
+    fingerprint = _fingerprint_json(fingerprint_fields)
     with invocation_lock(sessions, owner.id, conversation_id):
         with sessions() as session:
             conversation = _owned(session, conversation_id, owner)
@@ -356,8 +408,40 @@ def send_durable_message(conversation_id, payload, owner, sessions, saver, disco
             if explicit and (pending is None or explicit != pending.id):
                 raise HTTPException(409, "The requested workflow is not waiting for this conversation.")
             continuation = None
-            if pending is not None:
+            confirmation_message = re.fullmatch(
+                r"confirm cleaning plan\s+(\d+)\s+([a-f0-9]{64})[.!?]?",
+                content,
+                re.IGNORECASE,
+            )
+            continues_pending = bool(
+                pending is not None
+                and (
+                    confirmation_message is not None
+                    or payload.approval_decision is not None
+                    or payload.plan_fingerprint is not None
+                    or payload.resume_workflow_id is not None
+                )
+            )
+            if pending is not None and not continues_pending:
                 scope = dict(pending.source_scope)
+                scope["waiting_for"] = None
+                pending.status = "cancelled"
+                pending.source_scope = scope
+                pending = None
+            if pending is not None:
+                if payload.dashboard_revision is not None:
+                    raise HTTPException(409, "Finish the pending workflow before revising a dashboard.")
+                if payload.file_id is not None and payload.file_id != pending.source_scope.get("file_id"):
+                    raise HTTPException(
+                        409,
+                        "The selected file cannot change while this workflow is waiting for approval or clarification.",
+                    )
+                scope = dict(pending.source_scope)
+                if pending.dataset_id is not None and scope.get("file_id") is None:
+                    raise HTTPException(
+                        409,
+                        "The pending workflow has no valid admitted source file.",
+                    )
                 if scope["waiting_for"] == "approval":
                     services = _services(sessions, pending.id, owner, saver)
                     graph = build_request_orchestration_graph(services=services, checkpointer=saver)
@@ -390,18 +474,30 @@ def send_durable_message(conversation_id, payload, owner, sessions, saver, disco
                 ):
                     raise HTTPException(409, "Recover the existing running workflow before submitting another request.")
                 workflow_id = hashlib.sha256(f"{owner.id}:{conversation_id}:{request_id}".encode()).hexdigest()[:32]
-                files = session.query(DatasetFile.id).filter_by(dataset_id=conversation.dataset_id, status="Ready").limit(2).all() if conversation.dataset_id else []
-                file_id = files[0][0] if len(files) == 1 else None
-                explicit_file = re.search(r"\bfile\s+(\d+)\b", content, re.IGNORECASE)
-                if explicit_file and conversation.dataset_id:
-                    requested_file = session.query(DatasetFile.id).filter_by(id=int(explicit_file.group(1)), dataset_id=conversation.dataset_id, status="Ready").one_or_none()
-                    if requested_file is None:
-                        raise HTTPException(404, "Selected ready file not found in this dataset.")
-                    file_id = requested_file[0]
+                from app.agent.api import _resolve_conversation_file
+
+                file_id = _resolve_conversation_file(session, conversation, payload)
                 scope = {"project_id": conversation.project_id, "dataset_id": conversation.dataset_id,
                     "file_id": file_id, "dashboard_context": payload.dashboard_context,
                     "request_graph_version": 1, "submissions": {},
                     "workflow_deadline_utc": (_db_now(session) + timedelta(seconds=REQUEST_WORKFLOW_DEADLINE_SECONDS)).isoformat()}
+                if payload.dashboard_revision is not None:
+                    from app.models import Dashboard
+
+                    revision = payload.dashboard_revision
+                    dashboard = session.query(Dashboard).filter_by(
+                        id=revision.dashboard_id, owner_user_id=owner.id,
+                    ).one_or_none()
+                    binding = (dashboard.definition or {}).get("conversation_binding", {}) if dashboard else {}
+                    if not file_id or (binding.get("conversation_id"), binding.get("dataset_id"), binding.get("file_id")) != (
+                        conversation_id, conversation.dataset_id, file_id
+                    ):
+                        raise HTTPException(404, "Dashboard not found in this conversation and source scope.")
+                    if binding.get("revision") != revision.expected_revision:
+                        raise HTTPException(409, {"code": "dashboard_revision_conflict",
+                            "message": "This dashboard has a newer revision. Reload before retrying.",
+                            "current_revision": binding.get("revision")})
+                    scope["dashboard_revision"] = revision.model_dump(mode="json")
                 workflow = WorkflowExecution(id=workflow_id, owner_user_id=owner.id, conversation_id=conversation_id,
                     dataset_id=conversation.dataset_id, idempotency_key=request_id, objective=content, status="running", source_scope=dict(scope), started_at=now())
                 session.add(workflow)
@@ -419,6 +515,11 @@ def send_durable_message(conversation_id, payload, owner, sessions, saver, disco
                                 **({"continuation": continuation} if continuation is not None else {})}
             scope = {**scope, "submissions": submissions, "active_submission": key,
                      **({"user_message_id": message.id} if initial else {})}
+            if conversation.dataset_id is not None and scope.get("file_id") is None:
+                raise HTTPException(
+                    409,
+                    "Select a ready source file before starting this operation.",
+                )
             workflow.source_scope = scope
             workflow.status = "running"
             conversation.status = "Processing"

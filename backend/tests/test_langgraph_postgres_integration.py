@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.postgres_test_identity import require_disposable_database
+
 
 POSTGRES_DSN_ENV = "INSIGHTOS_TEST_POSTGRES_DSN"
 _CHILD_PHASE = "--postgres-checkpoint-phase"
@@ -57,7 +59,7 @@ def _run_specialist_graph_phase(phase: str, workflow_id: str) -> None:
         def is_engine_operation(_operation: str) -> bool:
             return False
 
-    dsn = os.environ[POSTGRES_DSN_ENV]
+    dsn = require_disposable_database(os.environ[POSTGRES_DSN_ENV])
     saver = initialize_postgres_checkpoint_saver(dsn, required=True)
     if saver is None:
         raise AssertionError("Required PostgreSQL saver initialization returned None.")
@@ -133,7 +135,7 @@ def _run_live_specialist_recovery_phase(phase: str, workflow_id: str) -> None:
     operation = "run_eda_analysis"
     arguments = {"dataset_id": dataset_id, "file_id": file_id}
     source_fingerprint = "postgres-m3-source"
-    dsn = os.environ[POSTGRES_DSN_ENV]
+    dsn = require_disposable_database(os.environ[POSTGRES_DSN_ENV])
     saver = initialize_postgres_checkpoint_saver(dsn, required=True)
     if saver is None:
         raise AssertionError("Required PostgreSQL saver initialization returned None.")
@@ -398,7 +400,7 @@ def _run_postgres_phase(phase: str, workflow_id: str) -> None:
     )
     from langgraph.types import Command
 
-    dsn = os.environ[POSTGRES_DSN_ENV]
+    dsn = require_disposable_database(os.environ[POSTGRES_DSN_ENV])
     saver = initialize_postgres_checkpoint_saver(dsn, required=True)
     if saver is None:
         raise AssertionError("Required PostgreSQL saver initialization returned None.")
@@ -430,9 +432,14 @@ def _run_postgres_phase(phase: str, workflow_id: str) -> None:
 
 
 def _run_child_phase(phase: str, workflow_id: str) -> None:
+    from pathlib import Path
+
+    backend = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [backend, env.get("PYTHONPATH")]))
     process = subprocess.run(
         [sys.executable, __file__, _CHILD_PHASE, phase, workflow_id],
-        env=os.environ.copy(),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

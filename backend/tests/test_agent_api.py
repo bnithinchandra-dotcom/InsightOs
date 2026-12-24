@@ -119,6 +119,94 @@ class ConversationApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_conversation_source_selection_is_persisted_and_authorized(self):
+        with self.session_factory() as session:
+            original = DatasetFile(
+                dataset_id=self.dataset_id,
+                filename="original.csv",
+                storage_key="raw/original.csv",
+                file_size_bytes=100,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="original-source",
+            )
+            derived = DatasetFile(
+                dataset_id=self.dataset_id,
+                filename="cleaned.parquet",
+                storage_key="derived/cleaned.parquet",
+                file_size_bytes=90,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="derived-source",
+            )
+            session.add_all([original, derived])
+            session.commit()
+            original_id, derived_id = original.id, derived.id
+
+        conversation = self._create_conversation({
+            "project_id": self.project_id,
+            "dataset_id": self.dataset_id,
+            "file_id": original_id,
+        })
+        self.assertEqual(conversation["selected_file_id"], original_id)
+        self.assertEqual(conversation["selected_file_version"], 2)
+
+        updated = self.client.put(
+            f"/api/v1/chat/conversations/{conversation['id']}/source",
+            json={"file_id": derived_id, "expected_version": 2},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["selected_file_id"], derived_id)
+        self.assertEqual(updated.json()["selected_file_version"], 3)
+
+        restored = self.client.get(
+            f"/api/v1/chat/conversations/{conversation['id']}",
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["selected_file_id"], derived_id)
+
+        endpoint = f"/api/v1/chat/conversations/{conversation['id']}/source"
+        self.assertEqual(self.client.put(endpoint, json={"file_id": 99999}).status_code, 404)
+        with self.session_factory.begin() as session:
+            session.get(DatasetFile, derived_id).normalization_status = "Failed"
+        unavailable = self.client.get(endpoint)
+        self.assertEqual(unavailable.json()["status"], "unavailable")
+        self.assertIsNone(unavailable.json()["selected_file_id"])
+        self.assertEqual(self.client.put(endpoint, json={"file_id": derived_id}).status_code, 409)
+        self.assertEqual(self.client.get(f"/api/v1/chat/conversations/{conversation['id']}").json()["selected_file_id"], None)
+
+    def test_conversation_source_rejects_wrong_dataset_file(self):
+        with self.session_factory() as session:
+            other_dataset = Dataset(
+                name="Other dataset",
+                project_id=self.project_id,
+                status="Ready",
+            )
+            session.add(other_dataset)
+            session.flush()
+            other_file = DatasetFile(
+                dataset_id=other_dataset.id,
+                filename="other.csv",
+                storage_key="raw/other.csv",
+                file_size_bytes=100,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="other-source",
+            )
+            session.add(other_file)
+            session.commit()
+            other_file_id = other_file.id
+
+        conversation = self._create_conversation({
+            "project_id": self.project_id,
+            "dataset_id": self.dataset_id,
+        })
+        response = self.client.put(
+            f"/api/v1/chat/conversations/{conversation['id']}/source",
+            json={"file_id": other_file_id},
+        )
+        self.assertIn(response.status_code, {404, 409})
+
     def test_initial_greeting_persists_without_provider_or_dataset_execution(self):
         for prompt, expected in (
             ("Hi", "Hi! How can I help?"),

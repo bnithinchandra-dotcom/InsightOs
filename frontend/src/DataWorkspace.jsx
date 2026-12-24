@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  createConversation,
   createDataset,
   createDatasetEda,
   createDashboard,
@@ -9,8 +10,11 @@ import {
   executeAnalyticsPlan,
   getMlTaskSuitability,
   getLatestSupervisedEvaluation,
+  getLatestCompletedDatasetEda,
+  getDatasetEda,
   getDatasetFiles,
   getDashboards,
+  getConversationSource,
   getLocalWorkspaceProfile,
   getMonthlyForecast,
   getProjects,
@@ -19,10 +23,14 @@ import {
   saveAnalyticsResultToDashboard,
   saveForecastToDashboard,
   uploadDatasetFile,
+  updateConversationSource,
 } from './api'
 import { ChartCard } from './Dashboards'
 import DatasetTablePreview from './DatasetTablePreview'
+import DatasetManualOptions from './DatasetManualOptions'
+import ConversationWorkspace from './ConversationWorkspace'
 import { fileTables } from './datasetTables'
+import './DatasetWorkspace.css'
 
 const supportedFormats = '.csv, .tsv, .xlsx, .json, .parquet, .xml'
 import DataJourney, { FileTrack } from './DataJourney'
@@ -41,6 +49,7 @@ function statusLabel(status) {
 }
 
 function libraryFileStatus(file) {
+  if (file.lineage_status === 'unavailable') return 'Lineage unavailable'
   if (file.status !== 'Ready') return statusLabel(file.status)
   if (file.normalization_status === 'Ready') return 'Ready for analysis'
   if (file.normalization_status === 'Failed') return 'Preparation failed'
@@ -48,7 +57,7 @@ function libraryFileStatus(file) {
   return 'Uploaded'
 }
 
-function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
+function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '', initialConversationId, onHistoryChanged }) {
   const [profile, setProfile] = useState(null)
   const [profileConfigured, setProfileConfigured] = useState(false)
   const [projects, setProjects] = useState([])
@@ -61,10 +70,18 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
   const [filesError, setFilesError] = useState('')
   const [projectName, setProjectName] = useState('')
   const [datasetName, setDatasetName] = useState('')
+  const [sourceSelections, setSourceSelections] = useState({})
+  const [savingSource, setSavingSource] = useState({})
+  const sourceRequests = useRef({})
+  const sourceWrites = useRef(new Set())
+  const creatingSource = useRef(false)
+  const [sourceCreating, setSourceCreating] = useState(false)
   const [newDatasetFile, setNewDatasetFile] = useState(null)
   const [additionalFile, setAdditionalFile] = useState(null)
   const [selectedColumns, setSelectedColumns] = useState({})
   const [analysis, setAnalysis] = useState(null)
+  const [edaRestoreError, setEdaRestoreError] = useState('')
+  const edaRequestVersion = useRef(0)
   const [mlSuitability, setMlSuitability] = useState({})
   const [anomalySelections, setAnomalySelections] = useState({})
   const [anomalyRun, setAnomalyRun] = useState(null)
@@ -85,6 +102,8 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [savedDashboardHref, setSavedDashboardHref] = useState('')
+  const [datasetConversations, setDatasetConversations] = useState(() =>
+    initialConversationId && initialDatasetId ? { [initialDatasetId]: initialConversationId } : {})
   const selectedDatasetId = useRef(String(initialDatasetId ?? ''))
   const filesLoading = Boolean(datasetId) && loadedFilesDatasetId !== datasetId
 
@@ -169,6 +188,86 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
     return () => controller.abort()
   }, [datasetId])
 
+  const conversationId = datasetConversations[datasetId]
+  const sourceSelection = sourceSelections[conversationId]
+
+  useEffect(() => {
+    if (!conversationId) return undefined
+    const controller = new AbortController()
+    async function reconcileSource() {
+      if (sourceWrites.current.has(conversationId)) return
+      const requests = sourceRequests.current
+      const request = (requests[conversationId] ?? 0) + 1
+      requests[conversationId] = request
+      try {
+        const selection = await getConversationSource(conversationId, controller.signal)
+        if (!controller.signal.aborted && requests[conversationId] === request) {
+          setSourceSelections((current) => ({ ...current, [conversationId]: selection }))
+        }
+      } catch (requestError) {
+        if (!controller.signal.aborted && requests[conversationId] === request) {
+          setError(errorMessage(requestError))
+        }
+      }
+    }
+    reconcileSource()
+    window.addEventListener('focus', reconcileSource)
+    window.addEventListener('online', reconcileSource)
+    const timer = window.setInterval(reconcileSource, 10000)
+    return () => {
+      controller.abort()
+      window.removeEventListener('focus', reconcileSource)
+      window.removeEventListener('online', reconcileSource)
+      window.clearInterval(timer)
+    }
+  }, [conversationId])
+
+  async function selectSource(fileId) {
+    if (!conversationId) {
+      if (!fileId || creatingSource.current) return
+      creatingSource.current = true
+      setSourceCreating(true)
+      setError('')
+      try {
+        const created = await createConversation({
+          project_id: Number(projectId), dataset_id: Number(datasetId), file_id: Number(fileId),
+        })
+        setDatasetConversations((current) => ({ ...current, [datasetId]: created.id }))
+        setSourceSelections((current) => ({ ...current, [created.id]: created }))
+        if (selectedDatasetId.current === datasetId) rememberDatasetRoute(projectId, datasetId, created.id)
+      } catch (requestError) {
+        if (selectedDatasetId.current === datasetId) setError(errorMessage(requestError))
+      } finally {
+        creatingSource.current = false
+        setSourceCreating(false)
+      }
+      return
+    }
+    if (!fileId || !sourceSelection || sourceWrites.current.has(conversationId)) return
+    sourceWrites.current.add(conversationId)
+    sourceRequests.current[conversationId] = (sourceRequests.current[conversationId] ?? 0) + 1
+    setSavingSource((current) => ({ ...current, [conversationId]: true }))
+    setError('')
+    try {
+      const selection = await updateConversationSource(
+        conversationId, Number(fileId), sourceSelection.selected_file_version,
+      )
+      setSourceSelections((current) => ({ ...current, [conversationId]: selection }))
+    } catch (requestError) {
+      if (selectedDatasetId.current === datasetId) setError(errorMessage(requestError))
+      try {
+        const selection = await getConversationSource(conversationId)
+        setSourceSelections((current) => ({ ...current, [conversationId]: selection }))
+      } catch {
+        // Reconcile on reconnect before relying on a selection with an unknown outcome.
+        setSourceSelections((current) => ({ ...current, [conversationId]: null }))
+      }
+    } finally {
+      sourceWrites.current.delete(conversationId)
+      setSavingSource((current) => ({ ...current, [conversationId]: false }))
+    }
+  }
+
   useEffect(() => {
     if (!showTools || !datasetId || loadedFilesDatasetId !== datasetId) return undefined
     const controller = new AbortController()
@@ -201,6 +300,64 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
     }))
     return () => controller.abort()
   }, [datasetId, files, loadedFilesDatasetId, showTools])
+
+  useEffect(() => {
+    if ((!showTools && page !== 'datasets') || !datasetId || loadedFilesDatasetId !== datasetId) return undefined
+    const controller = new AbortController()
+    const version = edaRequestVersion.current
+    const isCurrent = () => !controller.signal.aborted
+      && selectedDatasetId.current === String(datasetId)
+      && edaRequestVersion.current === version
+    const readyFiles = files.filter((file) =>
+      file.status === 'Ready' && file.normalization_status === 'Ready')
+    Promise.all(readyFiles.map((file) =>
+      getLatestCompletedDatasetEda(datasetId, file.id, controller.signal),
+    )).then(async (records) => {
+      const latest = records.filter(Boolean).sort((left, right) => right.id - left.id)[0]
+      if (!isCurrent()) return
+      setEdaRestoreError('')
+      if (!latest) return
+      const saved = await getDatasetEda(datasetId, latest.file_id, latest.id, controller.signal)
+      const file = readyFiles.find((item) => item.id === latest.file_id)
+      const artifact = file?.normalization_result?.tables?.[latest.table_index]
+      if (isCurrent() && artifact?.sha256 && artifact.sha256 === saved.result?.source?.artifact_sha256) {
+        setAnalysis((current) => current ?? saved)
+      }
+    }).catch((requestError) => {
+      if (isCurrent()) setEdaRestoreError(errorMessage(requestError))
+    })
+    return () => controller.abort()
+  }, [datasetId, files, loadedFilesDatasetId, page, showTools])
+
+  function rememberDatasetRoute(project, dataset, conversation) {
+    if (!/^#(?:datasets|data)(?:\?|$)/.test(window.location.hash)) return
+    const params = new URLSearchParams({ projectId: project })
+    if (dataset) params.set('datasetId', dataset)
+    if (conversation) params.set('conversationId', conversation)
+    window.history.replaceState(window.history.state, '', `#datasets?${params}`)
+  }
+
+  function changeLibraryProject(value) {
+    setError('')
+    selectedDatasetId.current = ''
+    setDatasets([])
+    setDatasetId('')
+    setFiles([])
+    setFilesError('')
+    setAnalysis(null)
+    setProjectId(value)
+    rememberDatasetRoute(value, '')
+  }
+
+  function changeLibraryDataset(value) {
+    setError('')
+    selectedDatasetId.current = value
+    setFiles([])
+    setFilesError('')
+    setAnalysis(null)
+    setDatasetId(value)
+    rememberDatasetRoute(projectId, value, datasetConversations[value])
+  }
 
   async function refreshDatasetFiles(targetDatasetId, action) {
     try {
@@ -474,6 +631,8 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
       setError('Choose a column before running EDA.')
       return
     }
+    edaRequestVersion.current += 1
+    setEdaRestoreError('')
     setBusy(`eda-${file.id}`)
     setSavedDashboardHref('')
     setError('')
@@ -488,6 +647,7 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
         analysis_type: 'univariate',
         selected_columns: [column],
       })
+      if (selectedDatasetId.current !== String(datasetId)) return
       setAnalysis(result)
       setNotice(`EDA completed on ${file.filename} using the backend execution target.`)
     } catch (requestError) {
@@ -709,28 +869,38 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
       }))
     ))
     const preview = previewTables.find((table) => table.id === previewTableId) ?? previewTables[0]
+    const selectedDataset = datasets.find((item) => String(item.id) === datasetId)
+    const readyFiles = files.filter((file) => file.status === 'Ready'
+      && file.normalization_status === 'Ready' && file.lineage_status !== 'unavailable')
+    const selectedFileId = conversationId
+      ? String(sourceSelection?.selected_file_id ?? '')
+      : (readyFiles.length === 1 ? String(readyFiles[0].id) : '')
+    const activeSelectedFile = readyFiles.find((file) => String(file.id) === selectedFileId)
+    const normalized = activeSelectedFile?.normalization_result
+    const schema = normalized?.tables?.[0]?.schema ?? []
+    const types = schema.map((column) => column.type ?? column[1] ?? '')
+    const numericColumns = types.filter((type) => /^(?:u?int|float|double|decimal)/i.test(type)).length
+    const suggestions = activeSelectedFile
+      ? ['How many rows and columns are in this dataset?', 'Summarize this dataset in bullet points.',
+        'Perform exploratory data analysis on this dataset.', 'Find missing values in this dataset.', 'Create a dashboard from this dataset.',
+        'Preview cleaning to remove exact duplicate rows.',
+        ...(numericColumns >= 2 ? ['Calculate correlations between the numeric columns.'] : []),
+      ]
+      : ['Which files are available in this dataset?']
     return (
-      <section className="panel data-panel">
+      <div className="dataset-first-workspace">
+      <section className="panel data-panel dataset-context-panel">
         <div className="data-panel-heading">
           <div>
             <h2>Dataset library</h2>
-            <p className="muted">Attach a file in chat to ask questions, clean it, or download the results.</p>
+            <p className="muted">Choose a dataset to explore, analyze, or clean in chat.</p>
           </div>
-          <a className="button button-primary" href="#chat">Open chat</a>
         </div>
         {error && <p className="data-alert data-alert-error" role="alert">{error}</p>}
         {projects.length > 0 && (
           <label className="data-field">
             Project
-            <select value={projectId} onChange={(event) => {
-              setError('')
-              selectedDatasetId.current = ''
-              setDatasets([])
-              setDatasetId('')
-              setFiles([])
-              setFilesError('')
-              setProjectId(event.target.value)
-            }}>
+            <select value={projectId} onChange={(event) => changeLibraryProject(event.target.value)}>
               {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
             </select>
           </label>
@@ -738,33 +908,101 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
         {datasets.length > 0 && (
           <label className="data-field">
             Dataset
-            <select value={datasetId} onChange={(event) => {
-              setError('')
-              selectedDatasetId.current = event.target.value
-              setFiles([])
-              setFilesError('')
-              setDatasetId(event.target.value)
-            }}>
+            <select value={datasetId} onChange={(event) => changeLibraryDataset(event.target.value)}>
               {datasets.map((dataset) => <option key={dataset.id} value={dataset.id}>{dataset.name}</option>)}
             </select>
           </label>
         )}
         {filesLoading && <p className="muted" role="status">Loading files…</p>}
         {!filesLoading && !filesError && files.length === 0 && <p className="muted">No files to show.</p>}
-        <ul className="data-list">
-          {files.map((file) => (
-            <li key={file.id}>
-              <strong>{file.filename}</strong>
-              <span>
-                {file.detected_format?.toUpperCase() ?? 'Format pending'}
-                {Number.isInteger(file.parsing_result?.row_count) && ` · ${file.parsing_result.row_count.toLocaleString()} rows`}
-                {' · '}{libraryFileStatus(file)}
-              </span>
-            </li>
-          ))}
-        </ul>
+        {selectedDataset && (
+          <div className="dataset-active-summary">
+            <p className="eyebrow">Active dataset</p>
+            <h3>{selectedDataset.name}</h3>
+            {activeSelectedFile && <p className="muted">
+              {(normalized?.row_count ?? activeSelectedFile.parsing_result?.row_count)?.toLocaleString() ?? 'Unknown'} rows
+              {' · '}{normalized?.column_count ?? activeSelectedFile.profile_result?.column_count ?? 'Unknown'} columns
+              {' · '}Normalized
+            </p>}
+          </div>
+        )}
+      </section>
+      {selectedDataset && !filesLoading && files.length > 0 && (
+        <section className="panel data-panel dataset-source-selector" aria-label="Active source file">
+          <label className="data-field">
+            Active source file
+            <select
+              value={activeSelectedFile?.id ?? ''}
+              disabled={sourceCreating || Boolean(conversationId && (!sourceSelection || savingSource[conversationId]))}
+              onChange={(event) => selectSource(event.target.value)}
+            >
+              <option value="" disabled>Choose a ready file</option>
+              {files.map((file) => (
+                <option key={file.id} value={file.id} disabled={!readyFiles.includes(file)}>
+                  {file.kind === 'derived' ? 'Derived · ' : 'Original · '}
+                  {file.filename} · File {file.id}
+                  {file.kind === 'derived' && file.derived_from_file_id
+                    ? ` · from File ${file.derived_from_file_id}`
+                    : ''}
+                  {!readyFiles.includes(file) && ` ? ${libraryFileStatus(file)}`}
+                </option>
+              ))}
+            </select>
+          </label>
+          {sourceSelection?.status === 'unavailable' && (
+            <p role="status">The saved source is unavailable. Choose another ready file.</p>
+          )}
+          {sourceSelection?.status === 'unauthorized' && (
+            <p role="status">Access to the saved source is no longer authorized. Choose another ready file.</p>
+          )}
+          {activeSelectedFile && (
+            <p className="muted">
+              Active: {activeSelectedFile.filename} · File {activeSelectedFile.id} · Ready · Normalized ·
+              {' '}{activeSelectedFile.kind === 'derived' ? 'Derived artifact' : 'Original upload'}
+            </p>
+          )}
+        </section>
+      )}
+      {selectedDataset && !filesLoading && (conversationId || readyFiles.length > 0) && (
+        <ConversationWorkspace
+          key={`${projectId}:${datasetId}`}
+          selectedConversationId={datasetConversations[datasetId]}
+          onHistoryChanged={() => {
+            onHistoryChanged?.()
+            refreshDatasetFiles(datasetId, 'Conversation')
+          }}
+          onConversationCreated={(conversation) => {
+            if (selectedDatasetId.current !== datasetId) return
+            setDatasetConversations((current) => ({ ...current, [datasetId]: conversation.id }))
+            setSourceSelections((current) => ({ ...current, [conversation.id]: conversation }))
+            rememberDatasetRoute(projectId, datasetId, conversation.id)
+          }}
+          datasetContext={{
+            projectId,
+            datasetId,
+            fileId: activeSelectedFile?.id,
+            sourceVersion: sourceSelection?.selected_file_version,
+            sourceBlocked: !activeSelectedFile || sourceCreating || Boolean(savingSource[conversationId]),
+            name: selectedDataset.name,
+            suggestions,
+            onProjectChange: changeLibraryProject, onDatasetChange: changeLibraryDataset,
+          }}
+        />
+      )}
+      {selectedDataset && !filesLoading && readyFiles.length === 0 && (
+        <p className="muted">Upload or prepare a file in Advanced Dataset Options to start analyzing this dataset.</p>
+      )}
+      {analysis?.result && <section className="panel data-panel">
+        <h2>Recent analysis</h2>
+        <p>{statusLabel(analysis.status)} · {analysis.result.rows_analyzed?.toLocaleString()} rows analyzed
+          {analysis.result.analyzed_columns?.length > 0 && ` · ${analysis.result.analyzed_columns.join(', ')}`}
+        </p>
+        <button type="button" className="text-link" onClick={() => setShowTools(true)}>View analysis details</button>
+      </section>}
+      <section className="panel data-panel">
         {preview && !filesLoading && (
-          <>
+          <details open>
+            <summary>Dataset preview</summary>
             {previewTables.length > 1 && (
               <label className="data-field">
                 Table to preview
@@ -774,12 +1012,17 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
               </label>
             )}
             <DatasetTablePreview key={preview.id} table={preview} />
-          </>
+          </details>
         )}
-        <button className="button button-secondary" type="button" onClick={() => setShowTools(true)}>
-          Advanced dataset tools
-        </button>
+        <details className="dataset-advanced-entry">
+          <summary>Advanced Dataset Options</summary>
+          <p className="muted">Upload and prepare files, review analysis details, or preview a manual transformation.</p>
+          <button className="button button-secondary" type="button" onClick={() => setShowTools(true)}>
+            Advanced dataset tools
+          </button>
+        </details>
       </section>
+      </div>
     )
   }
 
@@ -812,6 +1055,7 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
           Back to dataset library
         </button>
       )}
+      {page === 'datasets' && <h2>Advanced Dataset Options</h2>}
       {page === 'datasets' && profileConfigured && <DataJourney journey={journey} />}
 
       {page === 'projects' ? (
@@ -994,6 +1238,16 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
                                 : ''}
                             </span>
                           </div>
+                          {file.status === 'Ready' && file.normalization_status === 'Ready' && (
+                            <DatasetManualOptions
+                              key={`${datasetId}:${file.id}`}
+                              file={file}
+                              projectId={projectId}
+                              datasetId={datasetId}
+                              conversationId={datasetConversations[datasetId]}
+                              onApplied={() => refreshDatasetFiles(datasetId, 'manual transformation')}
+                            />
+                          )}
                           {file.status !== 'Ready' && (
                             <span className="data-error-note">
                               {file.error_message || 'Analysis is unavailable until ingestion succeeds.'}
@@ -1563,10 +1817,17 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
               {anomalyRun.result.anomaly_summary.limitations?.map((limitation) => (
                 <p className="muted" key={limitation}>{limitation}</p>
               ))}
-              <pre className="data-result-json">
-                {JSON.stringify(anomalyRun.result.anomaly_summary.evidence_rows, null, 2)}
-              </pre>
+              <details>
+                <summary>Technical evidence</summary>
+                <pre className="data-result-json">
+                  {JSON.stringify(anomalyRun.result.anomaly_summary.evidence_rows, null, 2)}
+                </pre>
+              </details>
             </section>
+          )}
+
+          {edaRestoreError && !analysis && (
+            <p className="data-error-note">Saved EDA results could not be loaded. {edaRestoreError}</p>
           )}
 
           {analysis?.result && (
@@ -1592,7 +1853,23 @@ function DataWorkspace({ page, initialProjectId = '', initialDatasetId = '' }) {
                   >
                     {busy === 'eda-report' ? 'Building report…' : 'Build evidence report'}
                   </button>
-                  <pre className="data-result-json">{JSON.stringify(analysis.result.columns, null, 2)}</pre>
+                  {analysis.result.columns?.length > 0 && (
+                    <table className="data-measurement-summary">
+                      <caption>Column overview</caption>
+                      <thead><tr><th scope="col">Column</th><th scope="col">Type</th><th scope="col">Missing</th></tr></thead>
+                      <tbody>{analysis.result.columns.map((column) => (
+                        <tr key={column.name}>
+                          <th scope="row">{column.name}</th>
+                          <td>{column.data_type ?? 'Unavailable'}</td>
+                          <td>{column.null_count ?? 'Unavailable'}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  )}
+                  <details>
+                    <summary>Technical evidence</summary>
+                    <pre className="data-result-json">{JSON.stringify(analysis.result.columns, null, 2)}</pre>
+                  </details>
                 </>
               )}
               {edaReport && (

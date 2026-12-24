@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Any, Literal
 
 from pydantic import (
@@ -130,6 +131,12 @@ class AnalyticsInterpretation(AnalyticsInterpretationAssessment):
     evidence_references: list[dict[str, Any]] = Field(max_length=32)
 
 
+def eda_category_label(category: Any) -> str:
+    if isinstance(category, list) and len(category) == 2 and category[0] in ("str", "bool"):
+        return str(category[1])
+    return str(category)
+
+
 def eda_interpretation_findings(result: dict[str, Any]) -> list[dict[str, Any]]:
     """Project existing engine statistics into selectable, backend-owned claims."""
     findings: list[dict[str, Any]] = []
@@ -171,6 +178,10 @@ def eda_interpretation_findings(result: dict[str, Any]) -> list[dict[str, Any]]:
         )
         if "covariance" in stats:
             add(f"{pair.get('left_column')} / {pair.get('right_column')}", {"covariance": stats["covariance"]})
+        if stats.get("pair_type") == "numeric_categorical":
+            for group in stats.get("group_statistics", [])[:10]:
+                label = f"{stats['numeric_column']} by {stats['category_column']} = {eda_category_label(group['category'])}"
+                add(label, {key: group[key] for key in ("mean", "median", "count") if key in group})
     for column in result.get("columns", []):
         stats = column.get("statistics", {})
         box = stats.get("box_plot")
@@ -554,6 +565,10 @@ class PresentationAssessment(PresentationStatus):
     summary: StrictStr = Field(min_length=1, max_length=800)
 
 
+class OverviewPresentationAssessment(PresentationStatus):
+    lead_column_ids: list[StrictInt] = Field(max_length=3)
+
+
 class PresentationResult(PresentationAssessment):
     evidence_references: list[dict[str, Any]] = Field(max_length=32)
     visualization_specification: dict[str, Any] | None = None
@@ -564,6 +579,7 @@ class PresentationResult(PresentationAssessment):
     visualization_warnings: list[StrictStr] = Field(default_factory=list, max_length=8)
     visualization_provenance: dict[str, Any] | None = None
     visualization_issues: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
+    lead_columns: list[StrictStr] = Field(default_factory=list, max_length=3)
     visualization_component_references: list[dict[str, Any]] = Field(
         default_factory=list,
         max_length=8,
@@ -891,40 +907,74 @@ def _invoke(
         }[role],
         workflow_id=validated_context.workflow_id,
     )
-    try:
-        completion = router.complete(role, request)
-    except ProviderError as error:
-        raise SpecialistAgentError(error.code, error.message) from None
-    except Exception as error:
-        logger.error(
-            "Specialist provider request failed for %s (%s)",
-            role,
-            type(error).__name__,
-        )
-        raise SpecialistAgentError(
-            "provider_unavailable",
-            "The local model provider could not complete the specialist request.",
-        ) from None
-    if completion.response.finish_reason.lower() in {"length", "max_tokens"}:
-        raise SpecialistAgentError(
-            "agent_response_incomplete",
-            "The specialist response reached its output limit before completing.",
-        )
-    content = completion.response.message.content.strip()
-    if not content or len(content.encode("utf-8")) > 32 * 1024:
-        raise SpecialistAgentError(
-            "agent_response_invalid",
-            "The specialist returned an empty or oversized response.",
-        )
-    try:
-        parsed = _parse_specialist_json_object(content)
-        result = model.model_validate(parsed)
-    except (json.JSONDecodeError, ValidationError, TypeError, ValueError):
-        raise SpecialistAgentError(
-            "agent_response_invalid",
-            "The specialist response did not satisfy its structured contract.",
-        ) from None
-    return result, completion.model
+    def complete_once(repair: bool = False):
+        call_request = request
+        if repair:
+            call_request = replace(
+                request,
+                messages=(
+                    *request.messages,
+                    ProviderMessage(
+                        role="assistant",
+                        content=last_content[:8_000],
+                    ),
+                    ProviderMessage(
+                        role="user",
+                        content=(
+                            "The previous specialist output was incomplete or invalid. "
+                            "Return a complete replacement JSON object only. Do not copy "
+                            "invalid fields, add fields, invent evidence, or repeat an "
+                            "empty/truncated answer. Match the supplied JSON contract."
+                        ),
+                    ),
+                ),
+                max_output_tokens=min(request.max_output_tokens, 4096),
+            )
+        try:
+            return router.complete(role, call_request)
+        except ProviderError as error:
+            raise SpecialistAgentError(error.code, error.message) from None
+        except Exception as error:
+            logger.error(
+                "Specialist provider request failed for %s (%s)",
+                role,
+                type(error).__name__,
+            )
+            raise SpecialistAgentError(
+                "provider_unavailable",
+                "The local model provider could not complete the specialist request.",
+            ) from None
+
+    last_content = ""
+    for attempt in range(2):
+        completion = complete_once(repair=attempt == 1)
+        finish_reason = completion.response.finish_reason.lower()
+        last_content = completion.response.message.content.strip()
+        if finish_reason in {"length", "max_tokens"}:
+            if attempt == 0:
+                continue
+            raise SpecialistAgentError(
+                "agent_response_incomplete",
+                "The specialist response remained truncated after one structured repair.",
+            )
+        if not last_content or len(last_content.encode("utf-8")) > 32 * 1024:
+            if attempt == 0:
+                continue
+            raise SpecialistAgentError(
+                "agent_response_invalid",
+                "The specialist remained empty or oversized after one structured repair.",
+            )
+        try:
+            parsed = _parse_specialist_json_object(last_content)
+            result = model.model_validate(parsed)
+            return result, completion.model
+        except (json.JSONDecodeError, ValidationError, TypeError, ValueError):
+            if attempt == 0:
+                continue
+    raise SpecialistAgentError(
+        "agent_response_invalid",
+        "The specialist response did not satisfy its structured contract after one repair.",
+    )
 
 
 def run_data_intelligence(
@@ -1115,6 +1165,7 @@ def run_presentation(
     data = engine_result.get("data")
     result = data.get("result") if isinstance(data, dict) else None
     univariate = isinstance(result, dict) and result.get("analysis_type") == "univariate"
+    overview_columns = (result.get("analyzed_columns") or []) if univariate and result.get("dataset_overview") else []
     output_model = PresentationStatus if univariate else PresentationAssessment
     instruction = (
         "You are Agent 3, Insights and Visualization. Review the supplied execution "
@@ -1139,6 +1190,18 @@ def run_presentation(
                 "warnings": result.get("warnings", []),
             },
         }
+    if overview_columns:
+        output_model = OverviewPresentationAssessment
+        instruction = (
+            "Return contract_version, status and lead_column_ids. Select up to three distinct "
+            "integer IDs from the supplied column candidates, in the order that best communicates "
+            "the verified findings. InsightOS renders the verified data."
+        )
+    output_schema = output_model.model_json_schema()
+    if overview_columns:
+        output_schema["properties"]["lead_column_ids"].update(
+            uniqueItems=True, items={"type": "integer", "enum": list(range(len(overview_columns)))},
+        )
     raw, model_name = _invoke(
         router,
         role="insights_visualization",
@@ -1150,15 +1213,21 @@ def run_presentation(
             "data_intelligence": data_intelligence,
             "engine_result": presentation_input,
             "allowed_evidence_references": allowed_references,
+            **({"column_candidates": [{"id": index, "name": name} for index, name in enumerate(overview_columns)]}
+               if overview_columns else {}),
             **({"verified_analytics_findings": analytics_interpretation}
                if analytics_interpretation is not None else {}),
         },
         model=output_model,
         prompt_variant=prompt_variant,
-        output_schema=output_model.model_json_schema(),
+        output_schema=output_schema,
     )
     if not isinstance(raw, PresentationStatus):
         raise SpecialistAgentError("agent_response_invalid", "Invalid presentation result.")
+    lead_ids = raw.lead_column_ids if isinstance(raw, OverviewPresentationAssessment) else []
+    if len(set(lead_ids)) != len(lead_ids) or any(not 0 <= index < len(overview_columns) for index in lead_ids):
+        raise SpecialistAgentError("agent_claim_unverified", "Presentation selected an unverified column.")
+    lead_columns = [overview_columns[index] for index in lead_ids]
     summary = raw.summary if isinstance(raw, PresentationAssessment) else (
         "The verified EDA measurements are shown above."
         if raw.status == "completed"
@@ -1239,6 +1308,7 @@ def run_presentation(
         enabled=planning_enabled,
     )
     return PresentationResult(
+        lead_columns=lead_columns,
         contract_version=raw.contract_version,
         status=raw.status,
         summary=summary,

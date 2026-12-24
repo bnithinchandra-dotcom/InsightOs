@@ -1,0 +1,63 @@
+.dataset-first-workspace {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.dataset-first-workspace .dataset-context-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: .75rem 1rem;
+}
+
+.dataset-context-panel > :not(.data-field) {
+  grid-column: 1 / -1;
+}
+
+.dataset-active-summary h3 {
+  margin: .2rem 0 .3rem;
+  overflow-wrap: anywhere;
+}
+
+.dataset-first-workspace .is-dataset-chat {
+  width: 100%;
+  max-width: none;
+  min-height: 32rem;
+  height: min(46rem, 80vh);
+  border: 1px solid var(--border, #39414a);
+  border-radius: 1rem;
+  padding: .75rem 1rem;
+}
+
+.is-dataset-chat .assistant-hero h2 {
+  margin: .75rem 0 .4rem;
+}
+
+.dataset-advanced-entry {
+  margin-top: .75rem;
+}
+
+.dataset-advanced-entry > summary,
+.dataset-manual-options > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.dataset-manual-options form,
+.dataset-manual-preview {
+  display: grid;
+  gap: .75rem;
+  margin-top: .75rem;
+}
+
+@media (max-width: 620px) {
+  .dataset-first-workspace .dataset-context-panel {
+    grid-template-columns: 1fr;
+  }
+
+  .dataset-first-workspace .is-dataset-chat {
+    min-height: 28rem;
+    padding: .5rem;
+  }
+}

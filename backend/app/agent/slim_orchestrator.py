@@ -423,7 +423,7 @@ def validate_runtime_turn(
     ):
         if turn.decision != "clarify" or turn.tool_calls or turn.handoff_request:
             raise ValueError(
-                "A data workflow without a selected project, dataset, or file must be clarified."
+                "A data workflow without required dataset or file scope must be clarified."
             )
     elif (
         workspace_data_task
@@ -828,10 +828,13 @@ SLIM_ORCHESTRATOR_INSTRUCTIONS = "\n".join(
         "application handoff context.",
         "Never convert a quoted string identifier into a number; ask the user to clarify "
         "the identifier type.",
-        "Before proposing a data workflow, check that its required project, dataset, and "
-        "file scope is present in the request or trusted context. If essential scope is "
-        "missing, clarify instead of browsing workspace resources unless the user asked "
-        "to discover available resources.",
+        "Before proposing a data workflow, determine the scope actually required by that "
+        "operation. A project association is optional for operations on an attached dataset "
+        "and file unless the requested operation explicitly requires project scope. Use "
+        "attached dataset and file identifiers; do not ask which project they belong to. "
+        "Respect an explicit statement that a dataset has no project. If essential dataset, "
+        "file, or operation-specific scope is missing, clarify instead of browsing workspace "
+        "resources unless the user asked to discover available resources.",
         "For each tool proposal, use only a tool and argument shape listed in the supplied, "
         "currently available tool schemas. Proposals are validated again by the runtime "
         "before any dispatch.",

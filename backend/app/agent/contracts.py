@@ -304,6 +304,16 @@ class RequestTelemetry:
     prompt_eval_duration_ms: float | None = None
     generation_duration_ms: float | None = None
     request_duration_ms: float | None = None
+    router_duration_ms: float | None = None
+    provider_io_duration_ms: float | None = None
+    cancellation_duration_ms: float | None = None
+    cleanup_duration_ms: float | None = None
+    cleanup_error: str | None = None
+    lifecycle_admission_duration_ms: float | None = None
+    active_lease_count: int | None = None
+    resident_models_before: tuple[str, ...] | None = None
+    resident_models_after: tuple[str, ...] | None = None
+    prompt_tokens_per_second: float | None = None
     tokens_per_second: float | None = None
     tool_calls: int | None = None
     retries: int | None = None
@@ -339,6 +349,16 @@ class RequestTelemetry:
             "prompt_eval_duration_ms": self.prompt_eval_duration_ms,
             "generation_duration_ms": self.generation_duration_ms,
             "request_duration_ms": self.request_duration_ms,
+            "router_duration_ms": self.router_duration_ms,
+            "provider_io_duration_ms": self.provider_io_duration_ms,
+            "cancellation_duration_ms": self.cancellation_duration_ms,
+            "cleanup_duration_ms": self.cleanup_duration_ms,
+            "cleanup_error": self.cleanup_error,
+            "lifecycle_admission_duration_ms": self.lifecycle_admission_duration_ms,
+            "active_lease_count": self.active_lease_count,
+            "resident_models_before": self.resident_models_before,
+            "resident_models_after": self.resident_models_after,
+            "prompt_tokens_per_second": self.prompt_tokens_per_second,
             "tokens_per_second": self.tokens_per_second,
             "tool_calls": self.tool_calls,
             "retries": self.retries,

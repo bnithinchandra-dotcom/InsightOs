@@ -7,6 +7,7 @@ import pyarrow as pa
 
 from app.agent.automatic_dashboard import (
     _dashboard_field_types,
+    apply_dashboard_instructions,
     automatic_chat_dashboard,
     build_dashboard_report,
 )
@@ -16,6 +17,36 @@ from app.auth import Principal
 
 
 class AutomaticDashboardReportTests(unittest.TestCase):
+    def test_preserves_explicit_dashboard_title_axes_and_values(self):
+        table = pa.table({
+            "Region": ["North", "South", "North"],
+            "Category": ["A", "B", "A"],
+            "Quantity": [3, 5, 2],
+            "Total Price": [10, 20, 30],
+        })
+        report = {"metrics": [{"label": "Orders", "value": 3}], "charts": []}
+        title = apply_dashboard_instructions(report,
+            "Create and save an executive dashboard titled Phase 3A.4 Chat Acceptance from the selected file. "
+            "Show total Quantity and total Total Price, with a bar chart of total Quantity by Region "
+            "and a bar chart of total Total Price by Category.", table)
+        self.assertEqual(title, "Phase 3A.4 Chat Acceptance")
+        self.assertEqual([(chart["x_field"], chart["source_measure"], chart["aggregation"])
+                          for chart in report["charts"]],
+                         [("Region", "Quantity", "sum"), ("Category", "Total Price", "sum")])
+        self.assertEqual([c["data"]["series"][0]["values"] for c in report["charts"]], [[5, 5], [40, 20]])
+        self.assertEqual([m["value"] for m in report["metrics"]], [3, 10, 60])
+
+    def test_rejects_unresolvable_or_unsupported_explicit_charts(self):
+        table = pa.table({"Region": ["North", "South"], "Quantity": [2, 4]})
+        for prompt in (
+            "Build a dashboard with a bar chart of total Quantity by Department.",
+            "Build a dashboard with a bar chart of total Region by Quantity.",
+            "Build a dashboard with a line chart of total Quantity by Region.",
+            "Build a dashboard with a bar chart of total Quantity by Region where Quantity > 2.",
+        ):
+            with self.subTest(prompt=prompt), self.assertRaises(ValueError):
+                apply_dashboard_instructions({"metrics": [], "charts": []}, prompt, table)
+
     def test_builds_five_commerce_kpis_and_five_distinct_charts(self):
         source = SimpleNamespace(
             table=pa.table({

@@ -77,6 +77,7 @@ class SpecialistGraphState(TypedDict, total=False):
     validation_structured_results: list[dict[str, Any]]
     validation_result: dict[str, Any]
     analytics_interpretation: dict[str, Any]
+    analytics_interpretation_fallback: bool
     analytics_interpretation_task_reference: str
     presentation_result: dict[str, Any]
     presentation_model: str
@@ -1061,6 +1062,7 @@ def build_specialist_graph(
         payload = state["engine_result"]
         task = state["engine_task_reference"]
         data = payload.get("data")
+        available = []
         try:
             if (
                 payload.get("status") != "succeeded"
@@ -1180,6 +1182,10 @@ def build_specialist_graph(
                 source_fingerprint=fingerprint,
                 result=result,
             )
+            validated_findings = operation_objective_findings(operation, result, state["user_request"])
+            if operation == "run_eda_analysis":
+                validate_requested_eda_relevance(state["user_request"], validated_findings)
+            available = validated_findings
             handoff, _, task_key = _schedule_specialist(
                 services, state=state, role="analytics_modelling", operation=operation,
                 runner=lambda: run_analytics_interpretation(
@@ -1193,13 +1199,6 @@ def build_specialist_graph(
                 artifact_references=references,
             )
             interpretation = AnalyticsInterpretation.model_validate(handoff["output"])
-            available = operation_objective_findings(
-                operation,
-                result,
-                state["user_request"],
-            )
-            if operation == "run_eda_analysis":
-                validate_requested_eda_relevance(state["user_request"], available)
             selected = interpretation.finding_ids
             if (
                 len(set(selected)) != len(selected)
@@ -1213,10 +1212,18 @@ def build_specialist_graph(
             ):
                 raise ValueError("Scheduled interpretation differs from the current execution evidence.")
         except (KeyError, TypeError, ValueError, SpecialistAgentError):
-            return {"node_metadata": _record_node(
+            fallback = {"node_metadata": _record_node(
                 state, node="analytics_interpretation", status="partial", started=started,
                 error_code="analytics_interpretation_unavailable",
             )}
+            if available:
+                findings = available[:8]
+                fallback["analytics_interpretation"] = AnalyticsInterpretation(
+                    contract_version=1, finding_ids=list(range(len(findings))),
+                    findings=findings, evidence_references=references,
+                ).model_dump(mode="json")
+                fallback["analytics_interpretation_fallback"] = True
+            return fallback
         return {
             "analytics_interpretation": interpretation.model_dump(mode="json"),
             "analytics_interpretation_task_reference": task_key or "",
@@ -1366,21 +1373,31 @@ def build_specialist_graph(
             )
             presentation = PresentationResult.model_validate(handoff["output"])
         except SpecialistAgentError as error:
-            return _failure(
-                state,
-                node="presentation_specialist",
-                code=error.code,
-                message=error.message,
+            presentation = PresentationResult(
+                contract_version=1,
                 status="partial",
+                summary=(
+                    "The Presentation Specialist was unavailable; verified engine "
+                    "results and evidence are preserved below."
+                ),
+                evidence_references=allowed_references,
+                visualization_planning_status="fallback",
             )
+            model_name = "deterministic-fallback"
+            task_key = None
         except (TypeError, ValueError, ValidationError, OverflowError):
-            return _failure(
-                state,
-                node="presentation_specialist",
-                code="presentation_result_invalid",
-                message="The Presentation Specialist output failed its typed contract.",
+            presentation = PresentationResult(
+                contract_version=1,
                 status="partial",
+                summary=(
+                    "The Presentation Specialist output was invalid; verified engine "
+                    "results and evidence are preserved below."
+                ),
+                evidence_references=allowed_references,
+                visualization_planning_status="fallback",
             )
+            model_name = "deterministic-fallback"
+            task_key = None
         if presentation.status not in {"completed", "partial"}:
             return _failure(
                 state,
@@ -1389,7 +1406,9 @@ def build_specialist_graph(
                 message="The Presentation Specialist did not produce a usable presentation.",
                 status="partial",
             )
-        final_status = "completed" if presentation.status == "completed" else "partial"
+        final_status = "completed" if (
+            presentation.status == "completed" and not state.get("analytics_interpretation_fallback")
+        ) else "partial"
         result: SpecialistGraphState = {
             "presentation_result": presentation.model_dump(mode="json"),
             "presentation_model": model_name,

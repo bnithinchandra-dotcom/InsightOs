@@ -40,7 +40,7 @@ from app.agent.langgraph_orchestrator import (
 )
 from app.agent.slim_orchestrator import tool_operation_identity
 from app.agent.checkpointer import get_initialized_postgres_checkpoint_saver
-from app.agent.data_cleaning import clean_chat_dataset, discover_cleaned_file_id
+from app.agent.data_cleaning import clean_chat_dataset, cleaning_file_lineage
 from app.agent.automatic_dashboard import automatic_chat_dashboard
 from app.agent.automatic_dashboard import is_dashboard_generation_request
 from app.agent.dashboard_quota import (
@@ -1686,11 +1686,34 @@ class ConversationCreateRequest(StrictRequest):
     title: StrictStr | None = Field(default=None, max_length=160)
     project_id: StrictInt | None = Field(default=None, gt=0)
     dataset_id: StrictInt | None = Field(default=None, gt=0)
+    file_id: StrictInt | None = Field(default=None, gt=0)
+
+
+class ConversationSourceRequest(StrictRequest):
+    file_id: StrictInt = Field(gt=0)
+    expected_version: StrictInt | None = Field(default=None, gt=0)
+
+
+class ConversationSourceResponse(BaseModel):
+    conversation_id: int
+    project_id: int | None
+    dataset_id: int | None
+    selected_file_id: int | None
+    selected_file_version: int
+    status: Literal["selected", "unselected", "unavailable", "unauthorized"]
+
+
+class DashboardRevisionRequest(StrictRequest):
+    dashboard_id: StrictStr = Field(pattern=r"^[a-f0-9]{32}$")
+    expected_revision: StrictInt = Field(ge=1)
 
 
 class UserMessageRequest(StrictRequest):
     content: StrictStr = Field(min_length=1, max_length=MAX_USER_MESSAGE_CHARS)
+    file_id: StrictInt | None = Field(default=None, gt=0)
+    source_version: StrictInt | None = Field(default=None, gt=0)
     dashboard_context: StrictStr | None = Field(default=None, min_length=1, max_length=4000)
+    dashboard_revision: DashboardRevisionRequest | None = None
     request_id: StrictStr | None = Field(default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     resume_workflow_id: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     approval_decision: Literal["approve", "reject"] | None = None
@@ -1739,6 +1762,8 @@ class ConversationSummaryResponse(BaseModel):
     status: str
     project_id: int | None
     dataset_id: int | None
+    selected_file_id: int | None
+    selected_file_version: int
     created_at: str
     updated_at: str
 
@@ -1883,6 +1908,8 @@ def _conversation_summary(conversation: Conversation) -> dict[str, Any]:
         "status": conversation.status,
         "project_id": conversation.project_id,
         "dataset_id": conversation.dataset_id,
+        "selected_file_id": conversation.selected_file_id,
+        "selected_file_version": conversation.selected_file_version,
         "created_at": conversation.created_at.isoformat(),
         "updated_at": conversation.updated_at.isoformat(),
     }
@@ -2777,6 +2804,17 @@ def _create_conversation(payload: ConversationCreateRequest, owner: Principal, *
                 project_id=project_id,
                 dataset_id=payload.dataset_id,
             )
+            if payload.file_id is not None:
+                if payload.dataset_id is None:
+                    raise HTTPException(status_code=422, detail="A dataset is required when selecting a source file.")
+                source, status = _source_file(session, conversation, payload.file_id)
+                if source is None:
+                    raise HTTPException(
+                        status_code=409 if status == "unavailable" else 404,
+                        detail="Selected file was not found or is unavailable for the dataset.",
+                    )
+                conversation.selected_file_id = source.id
+                conversation.selected_file_version = 2
             session.add(conversation)
             session.commit()
             session.refresh(conversation)
@@ -2824,6 +2862,121 @@ def list_conversations(
             ) from None
 
 
+def _source_file(session, conversation, file_id):
+    source = session.get(DatasetFile, file_id)
+    if source is None:
+        return None, "missing"
+    if conversation.dataset_id is None or source.dataset_id != conversation.dataset_id:
+        return None, "unauthorized"
+    if source.status != "Ready" or source.normalization_status != "Ready":
+        return None, "unavailable"
+    lineage = cleaning_file_lineage(session, source.dataset_id, [source])
+    if source.id in lineage and lineage[source.id] is None:
+        return None, "unavailable"
+    return source, "selected"
+
+
+def _conversation_source(session, conversation):
+    file_id = conversation.selected_file_id
+    if file_id is None:
+        source = None
+        status = "unavailable" if conversation.selected_file_version > 1 else "unselected"
+    else:
+        source, status = _source_file(session, conversation, file_id)
+        if status == "missing":
+            status = "unavailable"
+    return {
+        "conversation_id": conversation.id,
+        "project_id": conversation.project_id,
+        "dataset_id": conversation.dataset_id,
+        "selected_file_id": source.id if source is not None else None,
+        "selected_file_version": conversation.selected_file_version,
+        "status": status,
+    }
+
+
+def _resolve_conversation_file(session, conversation, payload, *, allow_unprepared_legacy_file=False):
+    selected_id = conversation.selected_file_id
+    if payload.source_version is not None and (
+        payload.source_version != conversation.selected_file_version
+        or payload.file_id != selected_id
+    ):
+        raise HTTPException(409, "The source selection changed. Reload the current selection.")
+    if selected_id is not None and payload.file_id not in (None, selected_id):
+        raise HTTPException(409, "Update the conversation source before using a different file.")
+    if selected_id is None and conversation.selected_file_version > 1:
+        raise HTTPException(409, "The selected source is unavailable. Select another ready file.")
+    file_id = selected_id if selected_id is not None else payload.file_id
+    if file_id is not None:
+        source, status = _source_file(session, conversation, file_id)
+        if status == "unauthorized" or (status == "missing" and file_id != selected_id):
+            raise HTTPException(404, "Source file not found in this conversation dataset.")
+        if source is None:
+            raise HTTPException(409, "The requested source is unavailable for this conversation dataset.")
+        return source.id
+    if conversation.dataset_id is not None and payload.source_version is None:
+        # Older clients can still use the only ready file in a conversation
+        # that has never had an explicit selection.
+        query = session.query(DatasetFile.id).filter_by(dataset_id=conversation.dataset_id, status="Ready")
+        if not allow_unprepared_legacy_file:
+            query = query.filter_by(normalization_status="Ready")
+        files = query.limit(2).all()
+        if len(files) == 1:
+            return files[0].id
+    return None
+
+
+def _source_conversation(session, conversation_id, owner, *, for_update=False):
+    query = session.query(Conversation).filter_by(
+        id=conversation_id, owner_user_id=owner.id, history_class="normal",
+    )
+    conversation = (query.with_for_update() if for_update else query).one_or_none()
+    if conversation is None:
+        raise HTTPException(404, "Conversation not found.")
+    if conversation.project_id is not None:
+        _require_project_access(session, conversation.project_id, owner)
+    if conversation.dataset_id is not None:
+        dataset = _require_dataset_access(session, conversation.dataset_id, owner)
+        if conversation.project_id is not None and dataset.project_id != conversation.project_id:
+            raise HTTPException(404, "Conversation dataset not found in this project.")
+    return conversation
+
+
+@router.get("/conversations/{conversation_id}/source", response_model=ConversationSourceResponse)
+def get_conversation_source(
+    conversation_id: Annotated[int, Path(gt=0)],
+    *, owner: AuthenticatedUser,
+):
+    with SessionLocal() as session:
+        conversation = _source_conversation(session, conversation_id, owner)
+        return _conversation_source(session, conversation)
+
+
+@router.put("/conversations/{conversation_id}/source", response_model=ConversationSourceResponse)
+def update_conversation_source(
+    conversation_id: Annotated[int, Path(gt=0)],
+    payload: ConversationSourceRequest,
+    *, owner: AuthenticatedUser,
+):
+    with SessionLocal() as session:
+        conversation = _source_conversation(session, conversation_id, owner, for_update=True)
+        if conversation.dataset_id is None:
+            raise HTTPException(422, "This conversation is not linked to a dataset.")
+        if payload.expected_version is not None and payload.expected_version != conversation.selected_file_version:
+            raise HTTPException(409, "The source selection changed. Reload the current selection.")
+        source, status = _source_file(session, conversation, payload.file_id)
+        if status in {"missing", "unauthorized"}:
+            raise HTTPException(404, "Source file not found in this conversation dataset.")
+        if source is None:
+            raise HTTPException(409, "The requested source is unavailable for analysis.")
+        if conversation.selected_file_id != source.id:
+            conversation.selected_file_id = source.id
+            conversation.selected_file_version += 1
+        result = _conversation_source(session, conversation)
+        session.commit()
+        return result
+
+
 @router.get(
     "/conversations/{conversation_id}",
     response_model=ConversationDetailResponse,
@@ -2836,13 +2989,8 @@ def get_conversation(
 ):
     with SessionLocal() as session:
         try:
-            conversation = session.get(Conversation, conversation_id)
-            if conversation is None or conversation.owner_user_id != owner.id or conversation.history_class != "normal":
-                raise HTTPException(status_code=404, detail="Conversation not found.")
-            if conversation.project_id is not None:
-                _require_project_access(session, conversation.project_id, owner)
-            if conversation.dataset_id is not None:
-                _require_dataset_access(session, conversation.dataset_id, owner)
+            conversation = _source_conversation(session, conversation_id, owner)
+            source = _conversation_source(session, conversation)
             query = session.query(ConversationMessage).filter(
                 ConversationMessage.conversation_id == conversation_id
             )
@@ -2855,6 +3003,7 @@ def get_conversation(
             )
             return {
                 **_conversation_summary(conversation),
+                "selected_file_id": source["selected_file_id"],
                 "total_messages": total,
                 "limit": limit,
                 "offset": offset,
@@ -2886,6 +3035,8 @@ async def send_conversation_message(
     *, owner: AuthenticatedUser,
 ):
     bind = getattr(SessionLocal, "kw", {}).get("bind")
+    if payload.dashboard_revision is not None and (bind is None or bind.dialect.name != "postgresql"):
+        raise HTTPException(409, "Dashboard revisions require durable PostgreSQL request orchestration.")
     if bind is not None and bind.dialect.name == "postgresql":
         from app.agent.request_admission import send_durable_message, record_client_disconnect
         saver = get_initialized_postgres_checkpoint_saver()
@@ -2984,9 +3135,10 @@ def _send_conversation_message_sync(conversation_id, payload, request, response,
                 _require_project_access(session, conversation.project_id, owner)
             if conversation.dataset_id is not None:
                 _require_dataset_access(session, conversation.dataset_id, owner)
-            request_fingerprint = _fingerprint_json({
-                "content": content, "dashboard_context": payload.dashboard_context,
-            })
+            fingerprint_fields = {"content": content, "dashboard_context": payload.dashboard_context}
+            if payload.file_id is not None or payload.source_version is not None:
+                fingerprint_fields.update(file_id=payload.file_id, source_version=payload.source_version)
+            request_fingerprint = _fingerprint_json(fingerprint_fields)
             submission_workflow_id = (
                 hashlib.sha256(f"{owner.id}:{conversation_id}:{payload.request_id}".encode()).hexdigest()[:32]
                 if payload.request_id is not None else None
@@ -3054,51 +3206,11 @@ def _send_conversation_message_sync(conversation_id, payload, request, response,
                 }
                 for item in history_rows
             ]
-            scoped_file_id = None
-            if conversation.dataset_id is not None:
-                file_ids = (
-                    session.query(DatasetFile.id)
-                    .filter(
-                        DatasetFile.dataset_id == conversation.dataset_id,
-                        DatasetFile.status == "Ready",
-                    )
-                    .limit(2)
-                    .all()
-                )
-                if len(file_ids) == 1:
-                    scoped_file_id = file_ids[0][0]
-                elif re.search(r"\bcleaned\s+(?:dataset|file|version)\b", content, re.IGNORECASE):
-                    scoped_file_id = discover_cleaned_file_id(
-                        session,
-                        dataset_id=conversation.dataset_id,
-                        owner=owner,
-                    )
-                if scoped_file_id is None:
-                    explicit_file = re.search(r"\bfile\s+(\d+)\b", content, re.IGNORECASE)
-                    if explicit_file is not None:
-                        candidate = int(explicit_file.group(1))
-                        if (
-                            session.query(DatasetFile.id)
-                            .filter(
-                                DatasetFile.id == candidate,
-                                DatasetFile.dataset_id == conversation.dataset_id,
-                                DatasetFile.status == "Ready",
-                            )
-                            .one_or_none()
-                        ):
-                            scoped_file_id = candidate
-                if scoped_file_id is None:
-                    plan_confirmation = re.fullmatch(
-                        r"confirm cleaning plan\s+(\d+)\s+[a-f0-9]{64}",
-                        content.strip().rstrip(".!?"), re.IGNORECASE,
-                    )
-                    if plan_confirmation is not None:
-                        pending_plan = session.query(PreprocessingExecution).filter(
-                            PreprocessingExecution.id == int(plan_confirmation.group(1)),
-                            PreprocessingExecution.dataset_id == conversation.dataset_id,
-                        ).one_or_none()
-                        if pending_plan is not None and pending_plan.plan.get("conversation_id") == conversation.id:
-                            scoped_file_id = pending_plan.file_id
+            scoped_file_id = _resolve_conversation_file(
+                session, conversation, payload, allow_unprepared_legacy_file=True,
+            )
+            if conversation.dataset_id is not None and scoped_file_id is None and payload.source_version is not None:
+                raise HTTPException(409, "Select a ready source file before starting this operation.")
             pending_workflows = (
                 session.query(WorkflowExecution)
                 .filter(
@@ -4936,6 +5048,55 @@ def _recover_stream_test_workflow(session, candidate, owner):
         "workflow_id": workflow.id, "status": workflow.status, "error_code": workflow.error_code,
         "recovery": {"recovered": [], "reused": [], "invalidated": [], "not_replayed": []},
     }
+
+
+@router.get("/conversations/{conversation_id}/requests/{request_id}/status")
+def get_chat_request_status(conversation_id: int, request_id: str, *, owner: AuthenticatedUser):
+    from app.agent.request_admission import _owned
+    from app.models import Dashboard
+
+    with SessionLocal() as session:
+        _owned(session, conversation_id, owner)
+        workflows = session.query(WorkflowExecution).filter_by(
+            conversation_id=conversation_id, owner_user_id=owner.id,
+        ).order_by(WorkflowExecution.created_at.desc())
+        key = hashlib.sha256(request_id.encode()).hexdigest()
+        for workflow in workflows:
+            scope = workflow.source_scope or {}
+            if scope.get("request_graph_version") != 1 or key not in scope.get("submissions", {}):
+                continue
+            keys = {task_key for (task_key,) in session.query(WorkflowTask.task_key).filter_by(
+                workflow_id=workflow.id, status="completed",
+            ).all()}
+            dashboard_keys = keys & {"request:dashboard:committed", "request:dashboard:result", "request:dashboard:candidates"}
+            successful_dashboard_keys = set()
+            if dashboard_keys:
+                artifacts = session.query(WorkflowTask.task_key, WorkflowTask.result_summary).filter(
+                    WorkflowTask.workflow_id == workflow.id, WorkflowTask.task_key.in_(dashboard_keys),
+                )
+                for task_key, summary in artifacts:
+                    payload = (summary or {}).get("data") or {}
+                    outcome = payload.get("outcome", payload)
+                    if outcome.get("status") == "completed":
+                        successful_dashboard_keys.add(task_key)
+            stage = workflow.status
+            if workflow.status == "running":
+                if "request:dashboard:committed" in successful_dashboard_keys:
+                    stage = "dashboard_persisted"
+                elif "request:dashboard:result" in successful_dashboard_keys:
+                    stage = "dashboard_validated"
+                elif "request:dashboard:candidates" in successful_dashboard_keys:
+                    stage = "dashboard_candidates_ready"
+                elif not keys:
+                    stage = "admitted"
+            dashboard_id = (scope.get("dashboard_revision") or {}).get("dashboard_id")
+            if dashboard_id is None and "request:dashboard:committed" in successful_dashboard_keys:
+                saved = session.query(Dashboard.id).filter_by(id=workflow.id, owner_user_id=owner.id).first()
+                dashboard_id = saved[0] if saved else None
+            return {"conversation_id": conversation_id, "request_id": request_id,
+                    "workflow_id": workflow.id, "stage": stage,
+                    "dashboard_id": dashboard_id}
+        raise HTTPException(404, "Request has not been admitted.")
 
 
 @router.post("/workflows/{workflow_id}/recover")

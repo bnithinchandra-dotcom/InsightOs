@@ -16,6 +16,7 @@ export default function VisualizationCanvas({
 }) {
   const activeArtifact = artifacts.find((artifact) => artifact.id === activeArtifactId)
     ?? artifacts[artifacts.length - 1]
+  const chartLayout = Array.isArray(activeArtifact?.layout) ? activeArtifact.layout : []
 
   return (
     <section className="adaptive-visualization-canvas visualization-surface" aria-label="Visualization Canvas">
@@ -125,10 +126,10 @@ export default function VisualizationCanvas({
                   ))}
                 </dl>
               )}
-              {Array.isArray(activeArtifact.layout) && activeArtifact.layout.length > 0 ? (
-                <div className="dashboard-section-chart-grid has-saved-layout" aria-label="Dashboard charts">
+              {activeArtifact.charts.length > 0 && (
+                <div className={`dashboard-section-chart-grid${chartLayout.length ? ' has-saved-layout' : ''}`} aria-label="Dashboard charts">
                   {activeArtifact.charts.map((chart, index) => {
-                    const position = activeArtifact.layout.find((item) => item.chart_index === index)
+                    const position = chartLayout.find((item) => item.chart_index === index)
                     return (
                       <div
                         key={`${chart.title}-${chart.x_field}-${chart.y_field}`}
@@ -143,12 +144,7 @@ export default function VisualizationCanvas({
                     )
                   })}
                 </div>
-              ) : activeArtifact.charts.map((chart) => (
-                <ChartCard
-                  chart={chart}
-                  key={`${chart.title}-${chart.x_field}-${chart.y_field}`}
-                />
-              ))}
+              )}
               {activeArtifact.findings.length > 0 && (
                 <section className="adaptive-report-findings" aria-label="Report findings">
                   <h4>Findings</h4>

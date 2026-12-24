@@ -497,9 +497,12 @@ function chartPoints(chart) {
 
 export function ChartCard({ chart }) {
   return (
-    <article className="dashboard-chart-card">
-      <h3>{chart.title}</h3>
-      <p className="muted">{chart.chart_type} · {chart.x_field} / {chart.y_field}</p>
+    <article className="dashboard-chart-card dashboard-plot-card">
+      <header className="dashboard-plot-heading">
+        <span className="dashboard-plot-type">{chart.chart_type?.replaceAll('_', ' ')}</span>
+        <h3>{chart.title}</h3>
+        <p>{[chart.x_field, chart.y_field].filter(Boolean).join(' / ')}</p>
+      </header>
       {chartPoints(chart) ?? <p className="muted">No chartable values are available.</p>}
       {chart.warnings?.map((warning) => <p className="dashboard-warning" key={warning}>{warning}</p>)}
     </article>
@@ -886,7 +889,11 @@ function Dashboards({ accountId }) {
         <h2>Generated dashboards</h2>
         {quota && (
           <p className="muted" role="status">
-            {quota.remaining} of {quota.limit} dashboard generations available in this rolling {quota.window_days}-day period.
+            {Number.isFinite(quota.remaining) && Number.isFinite(quota.limit)
+              ? `${quota.remaining} of ${quota.limit} dashboard generations available${Number.isFinite(quota.window_days)
+                ? ` in this rolling ${quota.window_days}-day period.`
+                : '.'}`
+              : 'Dashboard quota status unavailable.'}
             {quota.next_reset_at && ` Next slot: ${new Date(quota.next_reset_at).toLocaleString()}.`}
             {quota.reserved > 0 && ' A generation is currently in progress.'}
           </p>

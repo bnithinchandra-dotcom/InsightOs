@@ -4693,7 +4693,13 @@ def serialize_dataset(dataset: Dataset) -> dict:
     }
 
 
-def serialize_dataset_file(dataset_file: DatasetFile) -> dict:
+def serialize_dataset_file(
+    dataset_file: DatasetFile,
+    *,
+    derived_from_file_id: int | None = None,
+    derived_execution_id: int | None = None,
+    lineage_unavailable: bool = False,
+) -> dict:
     return {
         "id": dataset_file.id,
         "dataset_id": dataset_file.dataset_id,
@@ -4712,6 +4718,10 @@ def serialize_dataset_file(dataset_file: DatasetFile) -> dict:
         "status": dataset_file.status,
         "error_code": dataset_file.error_code,
         "error_message": dataset_file.error_message,
+        "kind": "derived" if derived_from_file_id is not None or lineage_unavailable else "original",
+        "lineage_status": "unavailable" if lineage_unavailable else "verified" if derived_from_file_id is not None else None,
+        "derived_from_file_id": derived_from_file_id,
+        "derived_execution_id": derived_execution_id,
         "created_at": dataset_file.created_at,
         "updated_at": dataset_file.updated_at,
     }
@@ -4842,6 +4852,9 @@ def list_dataset_files(dataset_id: int, *, owner: AuthenticatedUser):
                 .order_by(DatasetFile.id.asc())
                 .all()
             )
+            from app.agent.data_cleaning import cleaning_file_lineage
+
+            lineage_by_file = cleaning_file_lineage(session, dataset_id, dataset_files)
         except HTTPException:
             raise
         except SQLAlchemyError as error:
@@ -4855,7 +4868,15 @@ def list_dataset_files(dataset_id: int, *, owner: AuthenticatedUser):
                 detail="Dataset files could not be retrieved.",
             ) from None
 
-        return [serialize_dataset_file(dataset_file) for dataset_file in dataset_files]
+        return [
+            serialize_dataset_file(
+                dataset_file,
+                derived_from_file_id=(lineage_by_file.get(dataset_file.id) or (None, None))[0],
+                derived_execution_id=(lineage_by_file.get(dataset_file.id) or (None, None))[1],
+                lineage_unavailable=dataset_file.id in lineage_by_file and lineage_by_file[dataset_file.id] is None,
+            )
+            for dataset_file in dataset_files
+        ]
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}")
@@ -4888,8 +4909,14 @@ def get_dataset_file(dataset_id: int, file_id: int, *, owner: AuthenticatedUser)
 
         if dataset_file is None:
             raise HTTPException(status_code=404, detail="Dataset file not found.")
+        from app.agent.data_cleaning import cleaning_file_lineage
 
-        return serialize_dataset_file(dataset_file)
+        lineage = cleaning_file_lineage(session, dataset_id, [dataset_file])
+        parent, execution = lineage.get(file_id) or (None, None)
+        return serialize_dataset_file(
+            dataset_file, derived_from_file_id=parent, derived_execution_id=execution,
+            lineage_unavailable=file_id in lineage and lineage[file_id] is None,
+        )
 
 
 @app.get("/api/v1/datasets/{dataset_id}/files/{file_id}/preview")
@@ -8166,9 +8193,13 @@ def _preprocessing_execution_key(
     normalized_table_sha256: str,
     plan_sha256: str,
     engine_version: str = "1",
+    *,
+    preview_workflow_id: str | None = None,
 ) -> str:
-    raw = f"{source_sha256}:{table_index}:{normalized_table_sha256}:{plan_sha256}:{engine_version}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    raw = f"{source_sha256}:{table_index}:{normalized_table_sha256}:{plan_sha256}:{engine_version}"
+    if preview_workflow_id is not None:
+        raw += f":preview:{preview_workflow_id}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 _CHAT_CLEANING_OPERATIONS = frozenset({
@@ -8235,6 +8266,13 @@ def create_cleaning_plan(
     request: dict = Body(default_factory=dict),
     *,
     owner: AuthenticatedUser,
+):
+    return _create_cleaning_plan(dataset_id, file_id, request, owner=owner)
+
+
+def _create_cleaning_plan(
+    dataset_id: int, file_id: int, request: dict, *,
+    owner: Principal, preview_workflow_id: str | None = None,
 ):
     if set(request) != {"conversation_id", "table_index", "steps"}:
         raise HTTPException(status_code=422, detail="A conversation, table, and explicit steps are required.")
@@ -8424,6 +8462,7 @@ def create_cleaning_plan(
         plan_sha256 = _preprocessing_plan_sha256(raw_steps, approvals)
         execution_key = _preprocessing_execution_key(
             source.checksum, table_index, table["sha256"], plan_sha256,
+            preview_workflow_id=preview_workflow_id,
         )
         existing = session.query(PreprocessingExecution).filter(
             PreprocessingExecution.file_id == file_id,
@@ -8465,6 +8504,7 @@ def create_cleaning_plan(
             plan={
                 "table_index": table_index, "steps": raw_steps, "approvals": approvals,
                 "conversation_id": conversation_id,
+                **({"preview_workflow_id": preview_workflow_id} if preview_workflow_id is not None else {}),
                 "source_sha256": source.checksum,
                 "normalized_table_sha256": table["sha256"],
                 "expires_at": expires_at,
@@ -8716,6 +8756,7 @@ def compare_cleaning_artifact(
             record.table_index,
             normalized_table_sha256,
             record.plan_sha256,
+            preview_workflow_id=record.plan.get("preview_workflow_id"),
         )
         if record.execution_key != expected_execution_key:
             raise HTTPException(status_code=409, detail="The execution key does not match the source and plan.")
@@ -8846,7 +8887,8 @@ def confirm_cleaning_plan(
         if selected["sha256"] != plan.get("normalized_table_sha256"):
             raise HTTPException(status_code=409, detail="The normalized source changed. Preview a new plan.")
         if _preprocessing_plan_sha256(plan["steps"], plan["approvals"]) != record.plan_sha256 or _preprocessing_execution_key(
-            source.checksum, record.table_index, selected["sha256"], record.plan_sha256
+            source.checksum, record.table_index, selected["sha256"], record.plan_sha256,
+            preview_workflow_id=plan.get("preview_workflow_id"),
         ) != record.execution_key:
             raise HTTPException(status_code=409, detail="The plan changed. Preview it again.")
         execution_request = {
@@ -8855,7 +8897,10 @@ def confirm_cleaning_plan(
             "approvals": plan["approvals"],
             "fit_cleaning_steps": True,
         }
-    execution = preprocess_dataset_file(dataset_id, file_id, execution_request, owner=owner)
+    execution = _preprocess_dataset_file(
+        dataset_id, file_id, execution_request, owner=owner,
+        preview_workflow_id=plan.get("preview_workflow_id"),
+    )
     if execution["status"] != "Completed":
         raise HTTPException(status_code=409, detail="Cleaning execution did not complete.")
     with SessionLocal() as session:
@@ -9091,6 +9136,13 @@ def preprocess_dataset_file(
     request: dict = Body(default_factory=dict),
     recompute: bool = False,
     *, owner: AuthenticatedUser,
+):
+    return _preprocess_dataset_file(dataset_id, file_id, request, recompute=recompute, owner=owner)
+
+
+def _preprocess_dataset_file(
+    dataset_id: int, file_id: int, request: dict, *,
+    owner: Principal, recompute: bool = False, preview_workflow_id: str | None = None,
 ):
     recompute = recompute or bool(request.get("recompute", False))
     fit_cleaning_steps = request.get("fit_cleaning_steps", False)
@@ -9376,7 +9428,7 @@ def preprocess_dataset_file(
             table_index,
             selected_table["sha256"],
             plan_sha256,
-            engine_version="1",
+            preview_workflow_id=preview_workflow_id,
         )
 
         existing_record = (

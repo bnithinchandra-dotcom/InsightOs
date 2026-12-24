@@ -10,6 +10,7 @@ import {
   getAnalyticsCapabilities,
   getDashboards,
   getChatProviderStatus,
+  getChatRequestStatus,
   getConversation,
   getCleaningComparison,
   getProjectDatasets,
@@ -93,7 +94,9 @@ export function assistantMessageText(message, results) {
     return 'I couldn’t start that analysis. Try a narrower request with the metric and columns you want to use.'
   }
   if (status === 'failed' || status === 'provider_unavailable') {
-    if (['account_model_cooldown', 'preprocessing_input_limit'].includes(errorCode) && message.content?.trim()) {
+    if (['account_model_cooldown', 'preprocessing_input_limit', 'summary_file_required',
+      'summary_source_unavailable', 'dataset_source_required', 'dataset_source_unavailable',
+      'dataset_measurement_unavailable'].includes(errorCode) && message.content?.trim()) {
       return message.content
     }
     if (errorCode === 'provider_not_configured') return 'Connect an AI model to use the assistant.'
@@ -164,6 +167,7 @@ export function toVisualizationArtifact(id, tool, data, summary, references = []
     metrics: Array.isArray(data?.metrics) ? data.metrics : [],
     layout: Array.isArray(data?.layout) ? data.layout : [],
     dashboardId: tool === 'automatic_dashboard' ? data?.dashboard_id : null,
+    dashboardRevision: tool === 'automatic_dashboard' ? data?.dashboard_revision : null,
     charts,
     findings,
     warnings: Array.isArray(warnings) ? warnings : [],
@@ -180,7 +184,7 @@ function structuredResults(message) {
 
 function artifactsFromMessages(items) {
   let objective = ''
-  return items.flatMap((message) => {
+  return mergeArtifacts([], items.flatMap((message) => {
     if (message.role === 'user') {
       objective = message.content ?? ''
       return []
@@ -189,8 +193,11 @@ function artifactsFromMessages(items) {
     return structuredResults(message).flatMap((result, index) => {
       if (INTERNAL_CHAT_RESULTS.has(result.tool) || result.type === 'pending_clarification'
         || result.status === 'failed' || result.status === 'blocked') return []
+      const dashboardId = result.tool === 'automatic_dashboard' ? result.data?.dashboard_id : null
+      if (result.tool === 'automatic_dashboard'
+        && (result.status !== 'succeeded' || typeof dashboardId !== 'string' || !dashboardId.trim())) return []
       const artifact = toVisualizationArtifact(
-        `message-${message.id}-${index}`,
+        dashboardId ? `dashboard-${dashboardId}` : `message-${message.id}-${index}`,
         typeof result.tool === 'string' && result.tool ? result.tool : 'assistant result',
         result.data,
         result.summary,
@@ -200,13 +207,17 @@ function artifactsFromMessages(items) {
       )
       return artifact ? [artifact] : []
     })
-  })
+  }))
 }
 
 function mergeArtifacts(current, incoming) {
   if (!incoming.length) return current
   const merged = new Map(current.map((artifact) => [artifact.id, artifact]))
-  incoming.forEach((artifact) => merged.set(artifact.id, artifact))
+  incoming.forEach((artifact) => {
+    const previous = merged.get(artifact.id)
+    if (previous?.dashboardRevision > artifact.dashboardRevision) return
+    merged.set(artifact.id, artifact)
+  })
   return [...merged.values()]
 }
 
@@ -430,7 +441,18 @@ export function CleaningArtifactCard({ artifact }) {
   )
 }
 
-function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = true }) {
+export function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = true }) {
+  const [submittedCleaningPlan, setSubmittedCleaningPlan] = useState(null)
+  if (result.tool === 'dataset_measurements' && result.status === 'succeeded') {
+    const source = result.data
+    return (
+      <details className="structured-chat-result result-card">
+        <summary>Verified source</summary>
+        <p>Dataset {source.dataset_id} · File {source.file_id} · Table {source.table_index + 1}</p>
+        <p>Normalized artifact <code>{source.normalized_artifact_sha256}</code></p>
+      </details>
+    )
+  }
   if (result.tool === 'automatic_dashboard' && result.data?.dashboard_id) {
     return <a className="button button-secondary" href={`#dashboards?dashboardId=${encodeURIComponent(result.data.dashboard_id)}`}>Open saved dashboard</a>
   }
@@ -450,6 +472,7 @@ function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = 
   }
   if (result.tool === 'cleaning_plan' && result.status === 'succeeded') {
     const plan = result.data
+    const submitted = submittedCleaningPlan === String(plan.id) || plan.confirmationSubmitted
     return (
       <div className="structured-chat-result result-card">
         <p className="result-card-summary"><strong>Cleaning plan preview</strong></p>
@@ -475,9 +498,14 @@ function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = 
           })}
         </ul>
         <p>Plan expires at {plan.expires_at}.</p>
-        {plan.status === 'Requested' && (
-          <button className="button button-primary" type="button" onClick={() => onConfirmCleaning(plan)}>
-            Confirm and create cleaned file
+        {plan.status === 'Requested' && !plan.approvalSuperseded && (
+          <button className="button button-primary" type="button" disabled={submitted}
+            onClick={async () => {
+              if (submitted) return
+              setSubmittedCleaningPlan(String(plan.id))
+              if (await onConfirmCleaning(plan) === false) setSubmittedCleaningPlan('')
+            }}>
+            {submitted ? 'Confirmation submitted' : 'Confirm and create cleaned file'}
           </button>
         )}
       </div>
@@ -536,15 +564,28 @@ function StructuredResultCard({ result, onSave, onConfirmCleaning, showCharts = 
   )
 }
 
+function storedChatSubmission(conversationId) {
+  try {
+    const submission = JSON.parse(sessionStorage.getItem(`insightos-chat-submission:${conversationId}`))
+    if (submission?.conversationId === conversationId && typeof submission.content === 'string'
+      && typeof submission.requestId === 'string') return submission
+  } catch { /* Storage may be unavailable. */ }
+  return null
+}
+
 function ConversationWorkspace({
   selectedConversationId = null,
   onNewConversation,
   newConversationRequest = 0,
   onHistoryChanged,
   active = true,
+  datasetContext,
+  onConversationCreated,
+  onConversationRestored,
 }) {
   const [conversation, setConversation] = useState(null)
   const [messages, setMessages] = useState([])
+  const latestAssistantMessageId = messages.findLast((message) => message.role === 'assistant')?.id
   const [pendingPrompt, setPendingPrompt] = useState('')
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const [workspaceMode, setWorkspaceMode] = useState('conversation')
@@ -557,16 +598,19 @@ function ConversationWorkspace({
   const [hasOlderMessages, setHasOlderMessages] = useState(false)
   const [projects, setProjects] = useState([])
   const [datasets, setDatasets] = useState([])
-  const [projectId, setProjectId] = useState('')
-  const [datasetId, setDatasetId] = useState('')
+  const [projectId, setProjectId] = useState(datasetContext?.projectId ?? '')
+  const [datasetId, setDatasetId] = useState(datasetContext?.datasetId ?? '')
   const [providerStatus, setProviderStatus] = useState(null)
   const [draft, setDraft] = useState('')
+  const [retrySubmission, setRetrySubmission] = useState(null)
+  const [revisionTarget, setRevisionTarget] = useState(null)
   const [pendingSource, setPendingSource] = useState(null)
   const [loading, setLoading] = useState(true)
   const [sendingPhase, setSendingPhase] = useState('')
   const sending = Boolean(sendingPhase)
   const [longModelWait, setLongModelWait] = useState(false)
   const [error, setError] = useState('')
+  const restoringDatasetConversation = Boolean(datasetContext && selectedConversationId && !conversation && !error)
   const [dashboardOptions, setDashboardOptions] = useState([])
   const [analyticsSaveTarget, setAnalyticsSaveTarget] = useState('')
   const [newDashboardTitle, setNewDashboardTitle] = useState('')
@@ -593,18 +637,20 @@ function ConversationWorkspace({
   const submissionInFlight = useRef(false)
   const pendingSubmission = useRef(null)
   const handledNewConversationRequest = useRef(newConversationRequest)
+  const cleaningConfirmations = useRef(new Set())
+  const [submittedCleaningPlans, setSubmittedCleaningPlans] = useState(() => new Set())
+  const isEmbeddedDatasetChat = Boolean(datasetContext)
 
   useEffect(() => {
     if (!active) return undefined
     const controller = new AbortController()
-    Promise.all([
-      getChatProviderStatus(controller.signal),
-      getProjects(controller.signal),
-    ])
-      .then(([status, projectItems]) => {
-        setProviderStatus(status)
-        setProjects(projectItems)
-      })
+    const loadProvider = getChatProviderStatus(controller.signal)
+      .then((status) => setProviderStatus(status))
+    const loadProjects = isEmbeddedDatasetChat
+      ? Promise.resolve()
+      : getProjects(controller.signal).then((projectItems) => setProjects(projectItems))
+    Promise.all([loadProvider, loadProjects])
+      .then(() => {})
       .catch((requestError) => {
         if (requestError.name !== 'AbortError') setError(requestError.message)
       })
@@ -612,7 +658,7 @@ function ConversationWorkspace({
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [active])
+  }, [active, isEmbeddedDatasetChat])
 
   useEffect(() => {
     if (!active) return undefined
@@ -634,7 +680,7 @@ function ConversationWorkspace({
   }, [active])
 
   useEffect(() => {
-    if (!active || !projectId) return undefined
+    if (!active || !projectId || isEmbeddedDatasetChat) return undefined
     const controller = new AbortController()
     getProjectDatasets(projectId, controller.signal)
       .then((items) => setDatasets(items))
@@ -642,7 +688,7 @@ function ConversationWorkspace({
         if (requestError.name !== 'AbortError') setError(requestError.message)
       })
     return () => controller.abort()
-  }, [active, projectId])
+  }, [active, projectId, isEmbeddedDatasetChat])
 
   const scrollToLatest = useCallback(() => {
     followLatest.current = true
@@ -694,9 +740,15 @@ function ConversationWorkspace({
         })
       }
       if (requestToken !== conversationRequestToken.current) return
+      if (datasetContext && (String(result.project_id) !== datasetContext.projectId
+        || String(result.dataset_id) !== datasetContext.datasetId)) {
+        setError('This conversation belongs to a different dataset.')
+        return
+      }
       scrollToLatest()
       setPendingPrompt('')
       setConversation(result)
+      setRetrySubmission(storedChatSubmission(result.id))
       setMessages(page.messages ?? [])
       const artifacts = artifactsFromMessages(page.messages ?? [])
       setWorkspaceArtifacts(artifacts)
@@ -708,11 +760,12 @@ function ConversationWorkspace({
       setHasOlderMessages((page.offset ?? 0) > 0)
       setProjectId(result.project_id ? String(result.project_id) : '')
       setDatasetId(result.dataset_id ? String(result.dataset_id) : '')
+      onConversationRestored?.(result)
       setPendingSource(null)
     } catch (requestError) {
       if (requestToken === conversationRequestToken.current) setError(requestError.message)
     }
-  }, [scrollToLatest])
+  }, [datasetContext, onConversationRestored, scrollToLatest])
 
   useEffect(() => {
     if (
@@ -732,8 +785,11 @@ function ConversationWorkspace({
       const payload = {}
       if (projectId) payload.project_id = Number(projectId)
       if (datasetId) payload.dataset_id = Number(datasetId)
+      if (datasetContext?.fileId) payload.file_id = Number(datasetContext.fileId)
       const created = await createConversation(payload)
       setConversation(created)
+      if (datasetContext) requestedConversationId.current = created.id
+      onConversationCreated?.(created)
       setMessages([])
       setHasOlderMessages(false)
       return created
@@ -808,12 +864,15 @@ function ConversationWorkspace({
     }
   }
 
-  async function submitMessage(event, overrideContent) {
+  async function submitMessage(event, overrideContent, { confirmCleaning = false, retry = null } = {}) {
     event?.preventDefault()
     const content = (overrideContent ?? draft).trim()
-    if (!content || sending || submissionInFlight.current) return
+    if (!content || sending || restoringDatasetConversation || submissionInFlight.current) return
+    if (retry && retry.conversationId !== conversation?.id) return
+    if (datasetContext?.sourceBlocked && !confirmCleaning && !retry) return
     submissionInFlight.current = true
     const requestToken = conversationRequestToken.current
+    const progress = new AbortController()
 
     scrollToLatest()
     setPendingPrompt(content)
@@ -854,6 +913,7 @@ function ConversationWorkspace({
         activeConversation = await createConversation({
           project_id: source.projectId,
           dataset_id: source.datasetId,
+          file_id: source.fileId,
         })
         setConversation(activeConversation)
         setProjectId(String(source.projectId))
@@ -887,35 +947,73 @@ function ConversationWorkspace({
       }
 
       setSendingPhase('Waiting for a complete, validated response')
-      if (pendingSubmission.current?.conversationId !== activeConversation.id
-        || pendingSubmission.current?.content !== content) {
-        let persistedSubmission = null
-        try {
-          persistedSubmission = JSON.parse(sessionStorage.getItem(`insightos-chat-submission:${activeConversation.id}`))
-        } catch { /* Invalid or unavailable storage cannot grant a request identity. */ }
+      const selectedDashboard = workspaceArtifacts.find((artifact) => artifact.id === activeVisualizationId)
+      const persistedSubmission = storedChatSubmission(activeConversation.id)
+      let revision = retry ? retry.revision : persistedSubmission?.content === content ? persistedSubmission.revision : undefined
+      if (!retry && revisionTarget === selectedDashboard?.dashboardId
+        && activeConversation.id === conversation?.id && selectedDashboard?.dashboardRevision) {
+        revision = { dashboard_id: selectedDashboard.dashboardId, expected_revision: selectedDashboard.dashboardRevision }
+      }
+      const selectedFileId = datasetContext ? datasetContext.fileId : activeConversation.selected_file_id
+      const fileId = retry ? retry.fileId : confirmCleaning ? undefined : selectedFileId ?? undefined
+      const sourceVersion = retry ? retry.sourceVersion
+        : fileId ? (datasetContext?.sourceVersion ?? activeConversation.selected_file_version) : undefined
+      const sameSource = (submission) => submission?.fileId === fileId && submission?.sourceVersion === sourceVersion
+      const sameRevision = (submission) => JSON.stringify(submission?.revision) === JSON.stringify(revision)
+      if (retry) {
+        pendingSubmission.current = retry
+      } else if (pendingSubmission.current?.conversationId !== activeConversation.id
+        || pendingSubmission.current?.content !== content || !sameSource(pendingSubmission.current) || !sameRevision(pendingSubmission.current)) {
         pendingSubmission.current = {
           conversationId: activeConversation.id,
           content,
-          requestId: persistedSubmission?.content === content && typeof persistedSubmission.requestId === 'string'
+          revision,
+          fileId,
+          sourceVersion,
+          requestId: persistedSubmission?.content === content && sameSource(persistedSubmission) && sameRevision(persistedSubmission) && typeof persistedSubmission.requestId === 'string'
             ? persistedSubmission.requestId : crypto.randomUUID(),
         }
       }
       try {
         sessionStorage.setItem(`insightos-chat-submission:${activeConversation.id}`, JSON.stringify(pendingSubmission.current))
       } catch { /* Server admission and its unique workflow identity still apply. */ }
+      const { requestId } = pendingSubmission.current
+      async function observeProgress() {
+        if (progress.signal.aborted) return
+        try {
+          const status = await getChatRequestStatus(activeConversation.id, requestId, progress.signal)
+          if (progress.signal.aborted || requestToken !== conversationRequestToken.current) return
+          const phases = {
+            admitted: 'Request admitted', running: 'Workflow running',
+            dashboard_candidates_ready: 'Dashboard candidates ready',
+            dashboard_validated: 'Dashboard validated', dashboard_persisted: 'Dashboard saved',
+          }
+          if (phases[status.stage]) setSendingPhase(phases[status.stage])
+          if (status.stage?.startsWith('dashboard_')) setWorkspaceMode('visualization')
+        } catch { /* The admitted response remains authoritative if status is unavailable. */ }
+        if (!progress.signal.aborted) setTimeout(observeProgress, 2500)
+      }
+      setTimeout(observeProgress, 1500)
       const response = await sendConversationMessage(
-        activeConversation.id, content, undefined, pendingSubmission.current.requestId,
+        activeConversation.id,
+        content,
+        undefined,
+        requestId,
+        revision,
+        fileId,
+        sourceVersion,
       )
       pendingSubmission.current = null
+      setRevisionTarget(null)
       try { sessionStorage.removeItem(`insightos-chat-submission:${activeConversation.id}`) } catch { /* Storage may be unavailable. */ }
       if (requestToken !== conversationRequestToken.current) return
       setConversation(response.conversation)
+      setRetrySubmission(null)
       onHistoryChanged?.()
-      const nextMessages = [
-        ...priorMessages,
-        response.user_message,
-        response.assistant_message,
-      ]
+      const messagesById = new Map(priorMessages.map((message) => [message.id, message]))
+      messagesById.set(response.user_message.id, response.user_message)
+      messagesById.set(response.assistant_message.id, response.assistant_message)
+      const nextMessages = [...messagesById.values()].sort((a, b) => a.sequence - b.sequence)
       const artifacts = artifactsFromMessages([response.user_message, response.assistant_message])
       setWorkspaceArtifacts((current) => mergeArtifacts(current, artifacts))
       if (artifacts.length) {
@@ -929,9 +1027,14 @@ function ConversationWorkspace({
         nextMessages.length > MESSAGE_PAGE_SIZE || nextMessages[0].sequence > 1,
       )
       if (!['provider_timeout', 'provider_queue_timeout'].includes(response.error_code)) setDraft('')
+      return true
     } catch (requestError) {
-      setError(requestError.message)
+      if (requestToken === conversationRequestToken.current) {
+        setError(requestError.message)
+        setRetrySubmission(pendingSubmission.current)
+      }
     } finally {
+      progress.abort()
       submissionInFlight.current = false
       setPendingPrompt('')
       setSendingPhase('')
@@ -1115,12 +1218,12 @@ function ConversationWorkspace({
   const hasDatasetContext = Boolean(
     pendingSource || datasetId || conversation?.dataset_id || selectedTable,
   )
-  const datasetName = pendingSource?.file?.name
+  const datasetName = pendingSource?.file?.name || datasetContext?.name
     || datasets.find((dataset) => String(dataset.id) === String(datasetId))?.name
     || 'this dataset'
-  const exampleGoals = hasDatasetContext
+  const exampleGoals = datasetContext?.suggestions ?? (hasDatasetContext
     ? [`Summarize ${datasetName}.`, ...DATASET_EXAMPLE_GOALS]
-    : GENERAL_EXAMPLE_GOALS
+    : GENERAL_EXAMPLE_GOALS)
 
   if (!active) return null
 
@@ -1136,7 +1239,7 @@ function ConversationWorkspace({
 
   return (
     <section
-      className={`conversation-workspace${visualizationOpen ? ' is-visualization' : ''}`}
+      className={`conversation-workspace${visualizationOpen ? ' is-visualization' : ''}${datasetContext ? ' is-dataset-chat' : ''}`}
       data-mobile-panel={mobilePanel}
       data-data-hidden={!dataExplorerOpen}
       data-assistant-hidden={!visibleAssistant}
@@ -1153,11 +1256,19 @@ function ConversationWorkspace({
         active={visualizationOpen}
         open={dataExplorerOpen}
         onProjectChange={(value) => {
+          if (datasetContext) {
+            datasetContext.onProjectChange(value)
+            return
+          }
           setProjectId(value)
           setDatasetId('')
           setSelectedTable(null)
         }}
         onDatasetChange={(value) => {
+          if (datasetContext) {
+            datasetContext.onDatasetChange(value)
+            return
+          }
           setDatasetId(value)
           setSelectedTable(null)
         }}
@@ -1201,7 +1312,7 @@ function ConversationWorkspace({
           <div className="assistant-workspace-identity">
             <span className="assistant-workspace-mark" aria-hidden="true">✦</span>
             <div className="assistant-workspace-heading">
-              <p className="eyebrow">InsightOS · Business intelligence</p>
+              <p className="eyebrow">{datasetContext ? `Analyzing ${datasetName}` : 'InsightOS · Business intelligence'}</p>
               {conversation && <h2>{conversation.title}</h2>}
             </div>
           </div>
@@ -1257,8 +1368,8 @@ function ConversationWorkspace({
               {!conversation && !pendingPrompt && (
                 <div className="assistant-welcome">
                   <div className="assistant-hero">
-                    <span className="assistant-hero-mark" aria-hidden="true">✦</span>
-                    <h1>What can I help you with?</h1>
+                    <span className="assistant-hero-mark insight-mark" aria-hidden="true" />
+                    {datasetContext ? <h2>What would you like to do with your data?</h2> : <h1>What can I help you with?</h1>}
                     <p className="assistant-welcome-description">
                       {hasDatasetContext
                         ? `Explore ${datasetName} with a question or choose a suggestion below.`
@@ -1336,9 +1447,31 @@ function ConversationWorkspace({
                     {visibleResults.map((result, index) => (
                       <StructuredResultCard
                         key={`${result.tool ?? result.type ?? 'result'}-${index}`}
-                        result={result}
+                        result={result.tool === 'cleaning_plan' && result.data
+                          ? {
+                            ...result,
+                            data: {
+                              ...result.data,
+                              confirmationSubmitted: submittedCleaningPlans.has(String(result.data.id)),
+                              approvalSuperseded: message.id !== latestAssistantMessageId,
+                            },
+                          }
+                          : result}
                         onSave={beginAnalyticsSave}
-                        onConfirmCleaning={(plan) => submitMessage(null, `Confirm cleaning plan ${plan.id} ${plan.plan_fingerprint}`)}
+                        onConfirmCleaning={async (plan) => {
+                          const key = String(plan.id)
+                          if (cleaningConfirmations.current.has(key)) return true
+                          cleaningConfirmations.current.add(key)
+                          setSubmittedCleaningPlans((current) => new Set([...current, key]))
+                          const completed = await submitMessage(
+                            null, `Confirm cleaning plan ${plan.id} ${plan.plan_fingerprint}`, { confirmCleaning: true },
+                          )
+                          if (!completed) {
+                            cleaningConfirmations.current.delete(key)
+                            setSubmittedCleaningPlans((current) => new Set([...current].filter((id) => id !== key)))
+                          }
+                          return Boolean(completed)
+                        }}
                         showCharts={workspaceMode !== 'visualization'}
                       />
                     ))}
@@ -1410,15 +1543,30 @@ function ConversationWorkspace({
           </form>
         )}
 
+        {workspaceArtifacts.filter((artifact) => artifact.id === activeVisualizationId && artifact.dashboardRevision).map((artifact) => (
+          <label key={artifact.id}>
+            <input type="checkbox" checked={revisionTarget === artifact.dashboardId} disabled={sending}
+              onChange={(event) => setRevisionTarget(event.target.checked ? artifact.dashboardId : null)} />
+            Revise active dashboard
+          </label>
+        ))}
+        {retrySubmission && retrySubmission.conversationId === conversation?.id && (
+          <button type="button" className="text-button" disabled={sending}
+            onClick={() => submitMessage(null, retrySubmission.content, { retry: retrySubmission })}>
+            Retry previous request
+          </button>
+        )}
         <ConversationComposer
           draft={pendingPrompt ? '' : draft}
-          sending={sending}
+          sending={sending || restoringDatasetConversation}
+          submitDisabled={datasetContext?.sourceBlocked}
           onDraftChange={setDraft}
           onSubmit={submitMessage}
           inputRef={composerInputRef}
           selectedSource={pendingSource}
           sourceLabel={datasets.find((item) => String(item.id) === datasetId)?.name}
-          onSourceChange={(file) => setPendingSource(file ? { file } : null)}
+          allowFileUpload={!datasetContext}
+          onSourceChange={datasetContext ? undefined : (file) => setPendingSource(file ? { file } : null)}
           contextControls={(
             <div className="composer-data-context" aria-label="Data context">
               <label className="context-select">
@@ -1427,6 +1575,10 @@ function ConversationWorkspace({
                   aria-label="Project context"
                   value={projectId}
                   onChange={(event) => {
+                    if (datasetContext) {
+                      datasetContext.onProjectChange(event.target.value)
+                      return
+                    }
                     setProjectId(event.target.value)
                     setDatasetId('')
                     setSelectedTable(null)
@@ -1434,7 +1586,7 @@ function ConversationWorkspace({
                   }}
                   disabled={sending}
                 >
-                  <option value="">All available projects</option>
+                  {!datasetContext && <option value="">All available projects</option>}
                   {projects.map((project) => (
                     <option key={project.id} value={project.id}>{project.name}</option>
                   ))}
@@ -1447,13 +1599,17 @@ function ConversationWorkspace({
                     aria-label="Dataset context"
                     value={datasetId}
                     onChange={(event) => {
+                      if (datasetContext) {
+                        datasetContext.onDatasetChange(event.target.value)
+                        return
+                      }
                       setDatasetId(event.target.value)
                       setSelectedTable(null)
                       setPendingSource(null)
                     }}
                     disabled={sending}
                   >
-                    <option value="">All datasets in project</option>
+                    {!datasetContext && <option value="">All datasets in project</option>}
                     {datasets.map((dataset) => (
                       <option key={dataset.id} value={dataset.id}>{dataset.name}</option>
                     ))}

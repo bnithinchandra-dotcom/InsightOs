@@ -1,0 +1,45 @@
+{
+  "config_version": "training-framework-v2",
+  "status": "provisional_unverified",
+  "training_authorized": false,
+  "model_key": "0_6b",
+  "model_id": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "role": "presentation",
+  "method": "full",
+  "precision": "bf16",
+  "framework": "trl+transformers",
+  "quantization": null,
+  "lora": null,
+  "learning_rate": 5e-06,
+  "max_sequence_length": 2048,
+  "per_device_train_batch_size": 2,
+  "gradient_accumulation_steps": 4,
+  "per_device_eval_batch_size": 1,
+  "assistant_only_loss": true,
+  "packing": false,
+  "truncation_policy": "reject_overlength_before_training",
+  "chat_template": "pinned Qwen3 tokenizer template with TRL generation markers",
+  "eos_token": "<|im_end|>",
+  "special_token_ids": {
+    "im_start": 151644,
+    "im_end": 151645,
+    "endoftext": 151643
+  },
+  "dataset": {
+    "train": "DATASETS/0_6b/train.jsonl",
+    "validation": "DATASETS/0_6b/validation.jsonl",
+    "held_out": "DATASETS/0_6b/held_out.jsonl"
+  },
+  "held_out_policy": "final evaluation only; never train or select hyperparameters",
+  "environment_file": "TRAINING_PIPELINE/requirements-kaggle-v2.txt",
+  "output_directory": "artifacts/v2/0_6b_full_bf16",
+  "required_before_training": [
+    "record_level_acceptance",
+    "actual_kaggle_gpu_and_package_probe",
+    "tokenizer_mask_probe",
+    "measured_model_memory",
+    "explicit_training_authorization"
+  ],
+  "experiment_note": "Initial comparison candidate only; tune rank, modules, learning rate, context, and batch from measured memory and validation evidence."
+}

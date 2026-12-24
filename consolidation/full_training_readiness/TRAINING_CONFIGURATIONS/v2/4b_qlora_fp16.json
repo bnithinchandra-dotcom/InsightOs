@@ -1,0 +1,62 @@
+{
+  "config_version": "training-framework-v2",
+  "status": "provisional_unverified",
+  "training_authorized": false,
+  "model_key": "4b",
+  "model_id": "Qwen/Qwen3-4B",
+  "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "role": "analytics",
+  "method": "qlora",
+  "precision": "fp16",
+  "framework": "unsloth+trl+peft",
+  "quantization": {
+    "load_in_4bit": true,
+    "quant_type": "nf4",
+    "double_quant": true
+  },
+  "lora": {
+    "rank": 24,
+    "alpha": 48,
+    "dropout": 0.0,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+  "learning_rate": 4e-05,
+  "max_sequence_length": 3072,
+  "per_device_train_batch_size": 1,
+  "gradient_accumulation_steps": 8,
+  "per_device_eval_batch_size": 1,
+  "assistant_only_loss": true,
+  "packing": false,
+  "truncation_policy": "reject_overlength_before_training",
+  "chat_template": "pinned Qwen3 tokenizer template with TRL generation markers",
+  "eos_token": "<|im_end|>",
+  "special_token_ids": {
+    "im_start": 151644,
+    "im_end": 151645,
+    "endoftext": 151643
+  },
+  "dataset": {
+    "train": "DATASETS/4b/train.jsonl",
+    "validation": "DATASETS/4b/validation.jsonl",
+    "held_out": "DATASETS/4b/held_out.jsonl"
+  },
+  "held_out_policy": "final evaluation only; never train or select hyperparameters",
+  "environment_file": "TRAINING_PIPELINE/requirements-kaggle-v2.txt",
+  "output_directory": "artifacts/v2/4b_qlora_fp16",
+  "required_before_training": [
+    "record_level_acceptance",
+    "actual_kaggle_gpu_and_package_probe",
+    "tokenizer_mask_probe",
+    "measured_model_memory",
+    "explicit_training_authorization"
+  ],
+  "experiment_note": "Initial comparison candidate only; tune rank, modules, learning rate, context, and batch from measured memory and validation evidence."
+}

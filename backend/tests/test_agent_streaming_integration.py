@@ -1739,7 +1739,7 @@ class StreamingCompatibilityTests(unittest.TestCase):
             model=settings.model, messages=(ProviderMessage(role="user", content="Buffered request"),),
             tools=(), max_output_tokens=128,
         )
-        with patch("app.agent.providers.httpx2.AsyncClient", side_effect=AssertionError("streaming path used")):
+        with patch.object(provider, "stream_complete", side_effect=AssertionError("streaming API used")):
             result = provider.complete(request)
 
         self.assertEqual(result.message.content, "Buffered reply")

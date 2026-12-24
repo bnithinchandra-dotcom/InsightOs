@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import ConversationWorkspace, { CleaningArtifactCard, assistantMessageText, toVisualizationArtifact } from './ConversationWorkspace'
+import { useState } from 'react'
+import ConversationWorkspace, { CleaningArtifactCard, StructuredResultCard, assistantMessageText, toVisualizationArtifact } from './ConversationWorkspace'
 
 const conversation = {
   id: 12,
@@ -20,6 +21,101 @@ function jsonResponse(body, status = 200) {
 }
 
 describe('conversation workspace', () => {
+  it('disables a cleaning confirmation after the first click', () => {
+    const confirm = vi.fn()
+    render(<StructuredResultCard
+      result={{
+        tool: 'cleaning_plan',
+        status: 'succeeded',
+        data: {
+          id: 11,
+          plan_fingerprint: 'a'.repeat(64),
+          status: 'Requested',
+          preview: { rows_before: 27901, rows_after: 27901, columns_before: 18, columns_after: 18, expected_behavior: [] },
+          expires_at: '2026-12-24T12:00:00Z',
+        },
+      }}
+      onConfirmCleaning={confirm}
+    />)
+    const button = screen.getByRole('button', { name: 'Confirm and create cleaned file' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: 'Confirmation submitted' }).disabled).toBe(true)
+  })
+  it('keeps the first answer visible when My Data records the new conversation URL', async () => {
+    const scopedConversation = { ...conversation, project_id: 3, dataset_id: 27 }
+    const datasetContext = { projectId: '3', datasetId: '27', fileId: 40, name: 'Sales', suggestions: [] }
+    const originalFetch = globalThis.fetch
+    const requests = vi.fn(async (input, options = {}) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === '/api/v1/projects') return jsonResponse([{ id: 3, name: 'Sales project' }])
+      if (pathname === '/api/v1/projects/3/datasets') return jsonResponse([{ id: 27, name: 'Sales' }])
+      if (pathname === '/api/v1/chat/conversations' && options.method === 'POST') {
+        expect(JSON.parse(options.body)).toEqual({ project_id: 3, dataset_id: 27, file_id: 40 })
+        return jsonResponse(scopedConversation, 201)
+      }
+      if (pathname === '/api/v1/chat/conversations/12/messages' && options.method === 'POST') {
+        expect(JSON.parse(options.body).file_id).toBe(40)
+        return jsonResponse({
+          conversation: scopedConversation,
+          user_message: { id: 22, sequence: 1, role: 'user', content: 'How many rows?' },
+          assistant_message: { id: 23, sequence: 2, role: 'assistant', content: 'Verified: 100 rows.' },
+        })
+      }
+      return originalFetch(input, options)
+    })
+    globalThis.fetch = requests
+    function MyDataChat() {
+      const [id, setId] = useState(null)
+      return <ConversationWorkspace datasetContext={datasetContext} selectedConversationId={id}
+        onConversationCreated={(item) => setId(item.id)} />
+    }
+    render(<MyDataChat />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Your message' }), { target: { value: 'How many rows?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(await screen.findByText('Verified: 100 rows.')).toBeTruthy()
+    expect(requests.mock.calls.some(([url]) => /\/conversations\/12\?/.test(String(url)))).toBe(false)
+  })
+
+  it('does not restore a conversation from a different dataset in embedded chat', async () => {
+    globalThis.fetch.mockImplementation(async (input) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === '/api/v1/chat/conversations/12') {
+        return jsonResponse({ ...conversation, project_id: 3, dataset_id: 99, messages: [] })
+      }
+      if (pathname === '/api/v1/projects') return jsonResponse([{ id: 3, name: 'Sales project' }])
+      if (pathname === '/api/v1/projects/3/datasets') return jsonResponse([{ id: 27, name: 'Sales' }])
+      return jsonResponse({ operations: [], status: 'healthy' })
+    })
+    render(<ConversationWorkspace selectedConversationId={12}
+      datasetContext={{ projectId: '3', datasetId: '27', name: 'Sales' }} />)
+    expect(await screen.findByText('This conversation belongs to a different dataset.')).toBeTruthy()
+    expect(screen.getByText('Analyzing Sales')).toBeTruthy()
+  })
+
+  it('does not duplicate project and dataset loads in embedded My Data chat', async () => {
+    const requests = vi.fn(async (input) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname === '/api/v1/chat/provider-status') {
+        return jsonResponse({ provider: 'none', status: 'not_configured', model: null })
+      }
+      if (pathname === '/api/v1/chat/analytics/capabilities') {
+        return jsonResponse({ operations: [], plan_limits: null })
+      }
+      if (pathname === '/api/v1/chat/conversations/12') {
+        return jsonResponse({ ...conversation, project_id: 3, dataset_id: 27, messages: [] })
+      }
+      return jsonResponse([])
+    })
+    globalThis.fetch = requests
+    render(<ConversationWorkspace selectedConversationId={12}
+      datasetContext={{ projectId: '3', datasetId: '27', name: 'Sales', suggestions: [] }} />)
+    await screen.findByText('Analyzing Sales')
+    await waitFor(() => {
+      expect(requests.mock.calls.some(([url]) => String(url).includes('/api/v1/projects'))).toBe(false)
+    })
+  })
   it('shows an explicit workflow deadline failure', () => {
     expect(assistantMessageText({ content: 'The workflow deadline expired.', metadata: {
       execution_status: 'failed', error_code: 'workflow_deadline_exceeded',
@@ -187,7 +283,7 @@ describe('conversation workspace', () => {
   })
 
   it('uploads a source from the plus menu and opens Visualization for verified EDA', async () => {
-    const scope = { ...conversation, project_id: 31, dataset_id: 42 }
+    const scope = { ...conversation, project_id: 31, dataset_id: 42, selected_file_id: 7, selected_file_version: 2 }
     const defaultFetch = globalThis.fetch.getMockImplementation()
     const steps = []
     globalThis.fetch.mockImplementation((input, options = {}) => {
@@ -214,11 +310,12 @@ describe('conversation workspace', () => {
       }
       if (pathname === '/api/v1/chat/conversations' && options.method === 'POST') {
         steps.push('conversation')
-        expect(JSON.parse(options.body)).toEqual({ project_id: 31, dataset_id: 42 })
+        expect(JSON.parse(options.body)).toEqual({ project_id: 31, dataset_id: 42, file_id: 7 })
         return jsonResponse(scope, 201)
       }
       if (pathname === '/api/v1/chat/conversations/12/messages') {
         steps.push('prompt')
+        expect(JSON.parse(options.body)).toMatchObject({ file_id: 7, source_version: 2 })
         return jsonResponse({
           conversation: scope,
           user_message: { id: 21, role: 'user', content: 'Run univariate EDA on amount' },
@@ -406,6 +503,48 @@ describe('conversation workspace', () => {
     expect(submitted).toHaveLength(2)
     expect(submitted[1]).toEqual(submitted[0])
     expect(sessionStorage.getItem(`insightos-chat-submission:${conversation.id}`)).toBeNull()
+  })
+
+  it('opens the same workspace for a persisted dashboard and deduplicates replay', async () => {
+    const defaultFetch = globalThis.fetch.getMockImplementation()
+    let submissions = 0
+    let revisionRequest
+    globalThis.fetch.mockImplementation(async (input, options = {}) => {
+      const response = await defaultFetch(input, options)
+      const { pathname } = new URL(String(input), window.location.origin)
+      if (pathname !== `/api/v1/chat/conversations/${conversation.id}/messages`
+        || options.method !== 'POST') return response
+      submissions += 1
+      const payload = JSON.parse(options.body)
+      revisionRequest = payload.dashboard_revision ?? revisionRequest
+      const turn = await response.json()
+      turn.user_message.content = 'Build a dashboard'
+      turn.assistant_message.content = 'Dashboard saved.'
+      turn.assistant_message.metadata.structured_results = [{
+        tool: 'automatic_dashboard', status: 'succeeded', summary: 'Saved dashboard',
+        data: { dashboard_id: 'a'.repeat(32), dashboard_revision: revisionRequest ? 2 : 1,
+          charts: [{ title: 'Sales', type: 'bar', data: [] }] },
+      }]
+      return jsonResponse(turn)
+    })
+    render(<ConversationWorkspace initialConversationId={conversation.id} />)
+    const input = await screen.findByLabelText('Your message')
+    for (let index = 0; index < 2; index += 1) {
+      fireEvent.change(input, { target: { value: 'Build a dashboard' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      await waitFor(() => {
+        expect(submissions).toBe(index + 1)
+        expect(input.value).toBe('')
+      })
+    }
+    expect(screen.getByLabelText('Visualization Canvas')).toBeTruthy()
+    expect(screen.getAllByText('Dashboard saved.')).toHaveLength(1)
+    fireEvent.click(screen.getByLabelText('Revise active dashboard'))
+    fireEvent.change(input, { target: { value: 'Change the sales chart' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(revisionRequest).toEqual({
+      dashboard_id: 'a'.repeat(32), expected_revision: 1,
+    }))
   })
 
   it('loads a conversation selected from History', async () => {

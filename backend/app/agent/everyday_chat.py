@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from app.agent.config import (
@@ -18,11 +19,12 @@ from app.agent.contracts import (
 from app.agent.model_router import AgentModelRouter
 from app.agent.providers import EverydayChatProvider, ModelProvider
 from app.agent.runtime import _bounded_history
+from app.agent.dataset_measurements import DATA_QUESTION
 
 
 _DATA_ACTION = re.compile(
     r"\b(?:analy[sz]e|calculate|compute|find|detect|generate|build|create|"
-    r"make|run|execute|inspect|profile|summari[sz]e|interpret|explain|"
+    r"make|run|execute|perform|inspect|profile|summari[sz]e|interpret|explain|"
     r"compare|forecast|visuali[sz]e|plot|chart|check|clean|normalize|remove|drop|fill|impute|trim)\b",
     re.IGNORECASE,
 )
@@ -39,7 +41,20 @@ _AMBIGUOUS_DATA_ACTION = re.compile(
 )
 _DATASET_QUESTION = re.compile(
     r"\b(?:what\s+patterns|which\s+columns|outliers?|what\s+is\s+driving|"
-    r"what\s+questions\s+can\s+I\s+answer|clean\s+it|normalize\s+it)\b",
+    r"what\s+questions\s+can\s+I\s+answer|(?:explain|describe)\s+(?:each|every)\s+column|"
+    r"analy[sz]e\s+trends|clean\s+it|normalize\s+it)\b",
+    re.IGNORECASE,
+)
+_DATASET_SUMMARY_ACTION = re.compile(
+    r"\b(?:summari[sz]e|overview|key\s+points?|bullet\s+points?|highlights?|takeaways?)\b",
+    re.IGNORECASE,
+)
+_SHORT_CONFIRMATION = re.compile(
+    r"^\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|please(?:\s+do)?|"
+    r"do\s+it|continue|proceed|confirm)"
+    r"(?:\s*,?\s+(?:please|do\s+it|go\s+ahead|continue|proceed|"
+    r"summari[sz]e|analy[sz]e|profile|inspect|check|run)"
+    r"(?:\s+(?:it|this|that|the\s+dataset|the\s+data|the\s+file))?)?\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
 _PROGRAMMING_SCOPE = re.compile(
@@ -70,6 +85,30 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _has_recent_data_workflow(history: list[dict[str, Any]]) -> bool:
+    for item in reversed(history[-6:]):
+        if item.get("role") != "assistant":
+            continue
+        meta = item.get("metadata")
+        if not isinstance(meta, dict):
+            continue
+        orch = meta.get("request_orchestration")
+        if isinstance(orch, dict) and (
+            orch.get("route") in {"data_intelligence", "cleaning", "dashboard"}
+            or orch.get("stage") == "waiting_for_clarification"
+        ):
+            return True
+        structured = meta.get("structured_results")
+        if isinstance(structured, list) and any(
+            isinstance(entry, dict) and entry.get("type") == "pending_clarification"
+            for entry in structured
+        ):
+            return True
+        if meta.get("tool_activities"):
+            return True
+    return False
+
+
 def is_everyday_chat_request(
     content: str,
     history: list[dict[str, Any]],
@@ -82,7 +121,13 @@ def is_everyday_chat_request(
         return False
     if re.fullmatch(r"confirm cleaning plan\s+\d+\s+[a-f0-9]{64}[.!?]?", content.strip(), re.IGNORECASE):
         return False
-    if dataset_id is not None and _DATASET_QUESTION.search(content) and not _PROGRAMMING_SCOPE.search(content):
+    is_programming = bool(_PROGRAMMING_SCOPE.search(content))
+    if DATA_QUESTION.search(content) and (dataset_id is not None or _DATA_SCOPE.search(content)):
+        return False
+    if dataset_id is not None and not is_programming:
+        if _DATASET_QUESTION.search(content) or _DATASET_SUMMARY_ACTION.search(content):
+            return False
+    if _has_recent_data_workflow(history) and _SHORT_CONFIRMATION.match(content):
         return False
     has_data_evidence = any(
         item.get("role") == "assistant"
@@ -170,6 +215,28 @@ def execute_everyday_chat(
         )
         completion = router.complete("everyday_chat", request)
         response = completion.response
+        if (
+            response.message.tool_calls
+            or not response.message.content.strip()
+            or response.finish_reason.lower() in {"length", "max_tokens"}
+        ):
+            repair_request = replace(
+                request,
+                messages=(
+                    *request.messages,
+                    response.message,
+                    ProviderMessage(
+                        role="user",
+                        content=(
+                            "The previous response was incomplete or invalid. "
+                            "Answer normally in one concise, complete response. "
+                            "Do not claim tool execution or repeat the invalid response."
+                        ),
+                    ),
+                ),
+            )
+            completion = router.complete("everyday_chat", repair_request)
+            response = completion.response
         if response.message.tool_calls or not response.message.content.strip():
             raise ProviderError(
                 "provider_response_invalid",

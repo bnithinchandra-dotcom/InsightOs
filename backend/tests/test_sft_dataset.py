@@ -64,6 +64,27 @@ class SftDatasetValidationTests(unittest.TestCase):
             any("leaks across" in error for error in raised.exception.errors)
         )
 
+    def test_published_eda_result_declaration_remains_strict(self):
+        source = DATASET_PATH.with_name("insightos-agent-sft-v2.jsonl")
+        rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+        record = next(row for row in rows if any(
+            tool["function"]["name"] == "get_eda_result" for tool in row["tools"]
+        ))
+        tool = next(tool["function"] for tool in record["tools"] if tool["function"]["name"] == "get_eda_result")
+        call = next(
+            call["function"] for message in record["messages"] for call in message.get("tool_calls", [])
+            if call["function"]["name"] == "get_eda_result"
+        )
+        with self.subTest("undeclared optional argument"):
+            call["arguments"]["detail_column"] = "segment"
+            with self.assertRaisesRegex(DatasetValidationError, "outside declared schema"):
+                validate_dataset(self._write_examples(rows))
+            del call["arguments"]["detail_column"]
+        with self.subTest("changed identifier type"):
+            tool["parameters"]["properties"]["analysis_id"]["type"] = "string"
+            with self.assertRaisesRegex(DatasetValidationError, "does not match the registry"):
+                validate_dataset(self._write_examples(rows))
+
     def test_training_requires_human_approval(self):
         with self.assertRaises(DatasetValidationError) as raised:
             validate_dataset(require_approved=True)

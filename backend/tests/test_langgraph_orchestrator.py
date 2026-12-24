@@ -556,8 +556,8 @@ def test_interrupted_presentation_resumes_without_replaying_engine(monkeypatch):
     assert [name for name, _ in calls].count("presentation") == 1
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, valid):
+@pytest.mark.parametrize("valid,invalid_interpretation", [(True, False), (False, False), (True, True)])
+def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, valid, invalid_interpretation):
     from app.agent.specialist_agents import AnalyticsInterpretation
     from app.provenance import build_provenance
 
@@ -578,6 +578,7 @@ def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, 
     result = {
         "status": "completed", "analysis_type": "univariate",
         "source": {**source, "artifact_sha256": artifact},
+        "configuration": {"percentiles": [90]},
         "configuration_sha256": config,
         "columns": [{"name": "amount", "statistics": {"percentiles_linear": {"90.0": 4.6}}}],
         "provenance": provenance if valid else {**provenance, "operation_id": "f" * 64},
@@ -590,6 +591,11 @@ def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, 
         calls.append(("interpretation", evidence))
         assert evidence.result["columns"][0]["statistics"]["percentiles_linear"] == {"90.0": 4.6}
         assert references[0]["id"] == 7
+        if invalid_interpretation:
+            return AnalyticsInterpretation(
+                contract_version=1, finding_ids=[0], findings=[{"value": 999}],
+                evidence_references=references,
+            ), "analytics-model"
         return AnalyticsInterpretation(
             contract_version=1, finding_ids=[], findings=[], evidence_references=references,
         ), "analytics-model"
@@ -601,6 +607,10 @@ def test_eda_interpretation_receives_only_verified_engine_evidence(monkeypatch, 
     output = _invoke(build_specialist_graph(services=_services(registry)), state)
     assert registry.engine_calls == 1
     assert ("analytics_interpretation" in output) is valid
+    if invalid_interpretation:
+        assert output["analytics_interpretation_fallback"] is True
+        assert output["analytics_interpretation"]["findings"][0]["value"] == 4.6
+        assert output["execution_status"] == "partial"
     assert [name for name, _ in calls] == [
         "data_intelligence", "analytics_decision", *(["interpretation"] if valid else []), "presentation",
     ]
@@ -878,12 +888,29 @@ def test_live_p90_relevance_probe(monkeypatch):
     assert interpreted.findings[0]["value"] == 4.6
 
 
+def test_presentation_specialist_failure_preserves_deterministic_engine_result(monkeypatch):
+    calls = _mock_specialists(monkeypatch, fail_at="presentation")
+    registry = FakeRegistry()
+    monkeypatch.setattr(
+        graph_module,
+        "validate_claim_envelope",
+        lambda *args, **kwargs: ("", [], True),
+    )
+
+    result = _invoke(build_specialist_graph(services=_services(registry)))
+
+    assert result["execution_status"] == "partial"
+    assert result["presentation_result"]["visualization_planning_status"] == "fallback"
+    assert result["presentation_result"]["evidence_references"] == ENGINE_REFERENCES
+    assert registry.engine_calls == 1
+    assert "presentation" in [name for name, _ in calls]
+
+
 @pytest.mark.parametrize(
     ("fail_at", "expected_error"),
     [
         ("data_intelligence", "data_intelligence_failed"),
         ("analytics_decision", "analytics_failed"),
-        ("presentation", "presentation_failed"),
     ],
 )
 def test_specialist_failures_stop_downstream_stages(monkeypatch, fail_at, expected_error):

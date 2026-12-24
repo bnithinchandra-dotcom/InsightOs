@@ -69,6 +69,17 @@ class Conversation(Base):
         nullable=True,
         index=True,
     )
+    selected_file_id: Mapped[int | None] = mapped_column(
+        ForeignKey("dataset_files.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    selected_file_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
+        default=1,
+    )
     processing_started_at: Mapped[datetime | None] = mapped_column(
         DateTime,
         nullable=True,
