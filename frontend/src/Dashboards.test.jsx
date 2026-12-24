@@ -267,6 +267,14 @@ describe('dashboards', () => {
     expect(api.getDashboardQuota).toHaveBeenCalled()
   })
 
+  it('shows available generations when the API omits a quota window', async () => {
+    api.getDashboardQuota.mockResolvedValue({ remaining: 4, limit: 5, cooldown_hours: 3 })
+    render(<Dashboards />)
+
+    expect(await screen.findByText('4 of 5 dashboard generations available.')).toBeTruthy()
+    expect(screen.queryByText(/rolling -day/)).toBeNull()
+  })
+
   it('opens source tables and applies a chat edit to the selected dashboard', async () => {
     const saved = {
       ...dashboard,

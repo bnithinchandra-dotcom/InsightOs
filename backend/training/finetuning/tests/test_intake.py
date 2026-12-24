@@ -146,7 +146,12 @@ def test_duplicate_source_bundle_is_rejected(tmp_path):
 def test_source_symlink_is_rejected(tmp_path):
     source = write_csv(tmp_path, "real.csv")
     link = tmp_path / "linked.csv"
-    link.symlink_to(source)
+    try:
+        link.symlink_to(source)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege is unavailable")
+        raise
     with pytest.raises(ValueError, match="symbolic link"):
         inspect_source(link)
 

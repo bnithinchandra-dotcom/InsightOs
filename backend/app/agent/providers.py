@@ -15,7 +15,7 @@ import httpx2
 from anyio import CancelScope, fail_after
 
 from app.agent.config import AgentSettings
-from app.agent.model_lifecycle import wait_for_owned_worker
+from app.agent.model_lifecycle import provider_io_deadline, wait_for_owned_worker
 from app.agent.contracts import (
     ModelIdentity,
     ModelRequest,
@@ -534,22 +534,6 @@ class _HttpProvider:
                 "The selected model provider does not support the requested structured-output feature.",
             )
 
-    @staticmethod
-    def _error_response_text(response: Any) -> str:
-        body = bytearray()
-        for chunk in response.iter_bytes():
-            remaining = 4096 - len(body)
-            if remaining <= 0:
-                break
-            body.extend(chunk[:remaining])
-        try:
-            parsed = json.loads(body)
-        except (json.JSONDecodeError, ValueError):
-            return body.decode("utf-8", errors="replace")
-        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-            return parsed["error"]
-        return ""
-
     def _request(
         self,
         method: str,
@@ -559,20 +543,76 @@ class _HttpProvider:
         *,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        timeout = timeout_seconds if timeout_seconds is not None else self.settings.timeout_seconds
+        deadline = time.monotonic() + timeout
+        inherited_deadline = provider_io_deadline.get()
+        if inherited_deadline is not None:
+            deadline = min(deadline, inherited_deadline)
+        # Close the HTTP task in this loop. Closing the loop also avoids waiting
+        # for an OS DNS worker that may finish after its await was cancelled.
+        loop = asyncio.new_event_loop()
         try:
-            with httpx2.Client(
-                timeout=(
-                    timeout_seconds
-                    if timeout_seconds is not None
-                    else self.settings.timeout_seconds
-                ),
-                transport=self.transport,
-                follow_redirects=False,
+            return loop.run_until_complete(self._request_until(method, url, headers, payload, deadline=deadline))
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                loop.close()
+
+    def _post(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            url,
+            headers,
+            payload,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def _post_for_request(
+        self,
+        request: ModelRequest,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        return self._post(
+            url,
+            payload,
+            headers,
+            timeout_seconds=request.timeout_seconds,
+        )
+
+    def _get(self, url: str, headers: dict[str, str]) -> dict[str, Any]:
+        return self._request("GET", url, headers)
+
+    async def _request_until(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any] | None = None,
+        *,
+        deadline: float,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining), httpx2.AsyncClient(
+                timeout=None, transport=self.transport, follow_redirects=False,
             ) as client:
                 request_options: dict[str, Any] = {"headers": headers}
                 if payload is not None:
                     request_options["json"] = payload
-                with client.stream(method, url, **request_options) as response:
+                async with client.stream(method, url, **request_options) as response:
                     if response.status_code == 429:
                         raise ProviderError(
                             "provider_rate_limited",
@@ -594,7 +634,7 @@ class _HttpProvider:
                             "The configured Ollama model is unavailable.",
                         )
                     if response.status_code >= 500:
-                        error_text = self._error_response_text(response)
+                        error_text = await self._async_error_response_text(response)
                         if (
                             self.settings.provider == "ollama"
                             and _RESOURCE_FAILURE_PATTERN.search(error_text)
@@ -622,13 +662,22 @@ class _HttpProvider:
                             "The configured model provider rejected the request.",
                         )
                     body = bytearray()
-                    for chunk in response.iter_bytes():
+                    async for chunk in response.aiter_bytes():
                         if len(body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
                             raise ProviderError(
                                 "provider_response_too_large",
                                 "The configured model returned a response that exceeded the safe size limit.",
                             )
                         body.extend(chunk)
+        except TimeoutError:
+            raise ProviderError(
+                "provider_timeout",
+                "The configured model request exceeded its wall-clock deadline.",
+                telemetry=RequestTelemetry(
+                    provider_io_duration_ms=(time.monotonic() - started) * 1000,
+                    cancellation_duration_ms=max(0.0, time.monotonic() - deadline) * 1000,
+                ),
+            ) from None
         except (httpx2.ConnectTimeout, httpx2.PoolTimeout):
             raise ProviderError(
                 "provider_unavailable",
@@ -667,39 +716,24 @@ class _HttpProvider:
             )
         return payload_result
 
-    def _post(
-        self,
-        url: str,
-        payload: dict[str, Any],
-        headers: dict[str, str],
-        *,
-        timeout_seconds: float | None = None,
-    ) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            url,
-            headers,
-            payload,
-            timeout_seconds=timeout_seconds,
-        )
-
-    def _post_for_request(
-        self,
-        request: ModelRequest,
-        url: str,
-        payload: dict[str, Any],
-        headers: dict[str, str],
-    ) -> dict[str, Any]:
-        return self._post(
-            url,
-            payload,
-            headers,
-            timeout_seconds=request.timeout_seconds,
-        )
-
-    def _get(self, url: str, headers: dict[str, str]) -> dict[str, Any]:
-        return self._request("GET", url, headers)
-
+    async def _async_error_response_text(self, response: Any) -> str:
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            remaining = 4096 - len(body)
+            if remaining <= 0:
+                break
+            body.extend(chunk[:remaining])
+        try:
+            parsed = json.loads(
+                body,
+                object_pairs_hook=_unique_json_members,
+                parse_constant=_reject_nonstandard_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError):
+            return body.decode("utf-8", errors="replace")
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            return parsed["error"]
+        return ""
 
 class OllamaProvider(_HttpProvider):
     capabilities = ProviderCapabilities(
@@ -709,6 +743,12 @@ class OllamaProvider(_HttpProvider):
         streaming="unsupported",
         local_inference="supported",
     )
+
+    def _keep_alive_option(self) -> dict[str, int]:
+        keep_alive = getattr(self.settings, "ollama_keep_alive_seconds", None)
+        if keep_alive is None:
+            keep_alive = 300
+        return {"keep_alive": keep_alive if keep_alive >= 0 else 0}
 
     def check_health(self) -> ProviderHealth:
         if not self.settings.model:
@@ -866,6 +906,10 @@ class OllamaProvider(_HttpProvider):
             else configured_num_ctx
         )
         options = {"num_predict": request.max_output_tokens}
+        if request.response_format is not None:
+            options["temperature"] = 0.0
+            options["top_p"] = 1.0
+            options["top_k"] = 1
         if isinstance(num_ctx, int) and num_ctx > 0:
             options["num_ctx"] = num_ctx
         thinking_option = (
@@ -881,7 +925,7 @@ class OllamaProvider(_HttpProvider):
             "tools": list(request.tools),
             "stream": True,
             "options": options,
-            "keep_alive": 0,
+            **self._keep_alive_option(),
             **thinking_option,
         }
         timeout = (
@@ -999,25 +1043,6 @@ class OllamaProvider(_HttpProvider):
                 if cancellation is not None and primary_error is None:
                     raise cancellation
 
-    async def _async_error_response_text(self, response: Any) -> str:
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            remaining = 4096 - len(body)
-            if remaining <= 0:
-                break
-            body.extend(chunk[:remaining])
-        try:
-            parsed = json.loads(
-                body,
-                object_pairs_hook=_unique_json_members,
-                parse_constant=_reject_nonstandard_json_constant,
-            )
-        except (json.JSONDecodeError, ValueError):
-            return body.decode("utf-8", errors="replace")
-        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-            return parsed["error"]
-        return ""
-
     def complete(self, request: ModelRequest) -> ModelResponse:
         self._validate_request_capabilities(request)
         if not isinstance(request.model, str) or not request.model.strip():
@@ -1044,9 +1069,13 @@ class OllamaProvider(_HttpProvider):
             else configured_num_ctx
         )
         options = {"num_predict": request.max_output_tokens}
+        if request.response_format is not None:
+            options["temperature"] = 0.0
+            options["top_p"] = 1.0
+            options["top_k"] = 1
         if isinstance(num_ctx, int) and num_ctx > 0:
             options["num_ctx"] = num_ctx
-        keep_alive_option = {"keep_alive": 0}
+        keep_alive_option = self._keep_alive_option()
         start = time.perf_counter()
         payload = self._post(
             f"{self.settings.base_url}/api/chat",
@@ -1155,6 +1184,11 @@ class OllamaProvider(_HttpProvider):
                 prompt_eval_duration_ms=prompt_eval_duration_ms,
                 generation_duration_ms=generation_duration_ms,
                 request_duration_ms=request_duration_ms,
+                provider_io_duration_ms=request_duration_ms,
+                prompt_tokens_per_second=(
+                    usage.input_tokens * 1000 / prompt_eval_duration_ms
+                    if usage.input_tokens is not None and prompt_eval_duration_ms else None
+                ),
                 tokens_per_second=tokens_per_second,
                 tool_calls=len(message.tool_calls),
                 finish_reason=str(payload.get("done_reason") or "stop"),
@@ -1170,4 +1204,16 @@ def create_provider(settings: AgentSettings, *, transport=None) -> ModelProvider
     raise ProviderError(
         "provider_not_configured",
         "No model provider is configured. Configure Ollama to use the assistant.",
+    )
+
+
+class EverydayChatProvider(OllamaProvider):
+    """Ollama-backed chat provider with streaming enabled for everyday requests."""
+
+    capabilities = ProviderCapabilities(
+        text_generation="supported",
+        tool_calling="supported",
+        structured_output="supported",
+        streaming="supported",
+        local_inference="supported",
     )

@@ -251,6 +251,65 @@ class EDAServiceTests(unittest.TestCase):
         )
         return result, source
 
+    def test_dataset_overview_adapts_to_verified_schemas(self):
+        from datetime import date
+
+        from app.agent.dataset_summary import render_dataset_summary
+
+        for measure, secondary, segment, time_column in (
+            ("Sales", "Quantity", "Region", "Order Date"),
+            ("Math Score", "Attendance", "Grade", "Exam Date"),
+            ("Revenue", "Expenses", "Account", "Posting Date"),
+            ("Salary", "Tenure", "Department", "Hire Date"),
+        ):
+            with self.subTest(measure=measure):
+                table = pa.table({
+                    measure: [10, 20, 30, 40, 1000, 10, None],
+                    secondary: [1, 2, 3, 4, 100, 1, None],
+                    segment: ["A", "A", "B", " b ", "B", "A", "A"],
+                    time_column: [date(2025, 1, 1)] * 2 + [date(2025, 2, 1)] * 3 + [date(2025, 1, 1)] * 2,
+                })
+                result, source = self.run_eda(table, table.column_names, dataset_overview=True)
+                payload = result.as_dict()
+                overview = payload["dataset_overview"]
+                self.assertEqual(result.status, "completed")
+                self.assertEqual(result.configuration["dataset_overview"], True)
+                self.assertEqual(result.provenance["verification"]["status"], "verified")
+                self.assertEqual(overview["duplicate_row_count"], 1)
+                self.assertAlmostEqual(overview["numeric_relationships"][0]["pearson"], 1.0)
+                self.assertEqual(overview["numeric_relationships"][0]["count"], 6)
+                self.assertEqual(overview["monthly_coverage"][0]["peak"], ["2025-01", 4])
+                self.assertEqual(overview["group_means"][0]["groups"][0]["count"], 3)
+                self.assertAlmostEqual(overview["group_means"][0]["groups"][0]["mean"], 40 / 3)
+                self.assertEqual(payload["columns"][0]["statistics"]["outlier_count"], 1)
+                self.assertEqual(payload["columns"][0]["null_count"], 1)
+                self.assertIn(["B", " b "], payload["columns"][2]["statistics"]["label_variants"])
+                self.assertEqual(payload["columns"][0]["statistics"].get("total"),
+                                 1110 if measure in {"Sales", "Revenue"} else None)
+                text, partial = render_dataset_summary({"result": payload}, {
+                    "filename": "example.parquet", "tables": source["normalization_result"]["tables"],
+                })
+                self.assertFalse(partial)
+                self.assertIn("7 rows analyzed", text)
+                self.assertIn(f"Mean {measure} by {segment}", text)
+                self.assertIn("Exact duplicate rows: 1", text)
+                self.assertIn("1 missing values", text)
+                self.assertIn("1 values outside", text)
+
+    def test_dataset_overview_omits_inapplicable_sections(self):
+        from app.agent.dataset_summary import render_dataset_summary
+
+        table = pa.table({"Color": ["red", "red", "blue", None]})
+        result, source = self.run_eda(table, table.column_names, dataset_overview=True)
+        text, partial = render_dataset_summary({"result": result.as_dict()}, {
+            "filename": "labels.parquet", "tables": source["normalization_result"]["tables"],
+        })
+        self.assertFalse(partial)
+        self.assertIn("red (2, 66.7%)", text)
+        self.assertNotIn("Numerical analysis", text)
+        self.assertNotIn("Relationships", text)
+        self.assertNotIn("Monthly activity", text)
+
     def test_bivariate_numeric_numeric_summary_has_expected_statistics(self):
         table = pa.table({"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 4.0, 6.0, 8.0]})
         result, _ = self.run_eda(table, ["x", "y"], analysis_type="bivariate")

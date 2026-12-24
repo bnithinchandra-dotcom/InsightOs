@@ -2673,7 +2673,8 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 
 .dashboard-report > .muted {
   margin: 13px 0 0;
-  font-size: 10px;
+  max-width: 80ch;
+  font-size: 13px;
   line-height: 1.6;
 }
 
@@ -2683,7 +2684,14 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 
 .dashboard-report-section > h3 {
   margin: 0;
-  font-size: 14px;
+  padding-block-end: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font: 600 18px/1.25 var(--font-heading);
+}
+
+.adaptive-artifact,
+.dashboard-report {
+  container: dashboard-report / inline-size;
 }
 
 .dashboard-section-chart-grid {
@@ -2700,7 +2708,7 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 
 .dashboard-section-chart-grid.has-saved-layout {
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-auto-rows: 40px;
+  grid-auto-rows: minmax(40px, auto);
 }
 
 .dashboard-section-chart-grid.has-saved-layout > div:not(.dashboard-chart-placement) {
@@ -2711,6 +2719,18 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 .dashboard-section-chart-grid .dashboard-chart-card {
   height: auto;
   min-height: 250px;
+}
+
+@container dashboard-report (max-width: 620px) {
+  .dashboard-section-chart-grid.has-saved-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: auto;
+  }
+
+  /* Saved coordinates describe the desktop canvas. Stack in source order in a narrow pane. */
+  .dashboard-section-chart-grid.has-saved-layout > div {
+    grid-area: auto !important;
+  }
 }
 
 .dashboard-kpi-grid {
@@ -2818,6 +2838,46 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
   font-size: 9px;
 }
 
+.dashboard-plot-card {
+  padding: clamp(14px, 2vw, 22px);
+  border-radius: 10px;
+  background: var(--dashboard-card-bg, var(--bg-surface));
+  color: var(--text-primary);
+}
+
+.dashboard-plot-heading {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.dashboard-plot-type {
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.dashboard-plot-heading h3 {
+  font: 600 18px/1.2 var(--font-heading);
+  letter-spacing: -0.025em;
+}
+
+.dashboard-plot-heading p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.dashboard-plot-card .dashboard-chart-legend li {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .dashboard-chart-svg {
   display: block;
   width: 100%;
@@ -2833,6 +2893,17 @@ html[data-theme="light"] .ov-stage.is-featured .ov-stage-link {
 .dashboard-chart-svg text {
   fill: var(--text-secondary);
   font-size: 9px;
+}
+
+.dashboard-plot-card .dashboard-chart-svg text {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+@container dashboard-report (max-width: 620px) {
+  .dashboard-section-chart-grid .dashboard-plot-card {
+    min-height: 0;
+  }
 }
 
 .dashboard-donut-total {

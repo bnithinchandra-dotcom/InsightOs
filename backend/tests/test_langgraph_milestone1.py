@@ -1,5 +1,7 @@
 import asyncio
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.agent import checkpointer
@@ -143,6 +145,49 @@ def test_request_graph_rejects_empty_requests():
 
     assert result["execution_status"] == "blocked"
     assert result["error_code"] == "missing_user_request"
+
+
+def test_request_graph_routes_everyday_chat_without_entering_data_workflow():
+    calls = []
+
+    graph = build_request_orchestration_graph(
+        route_classifier=lambda *_args, **_kwargs: True,
+        everyday_chat_executor=lambda state: (
+            calls.append(("everyday_chat", state["user_request"]))
+            or SimpleNamespace(status="completed", error_code=None)
+        ),
+        data_intelligence_executor=lambda _state: calls.append(("data", None)),
+    )
+    result = graph.invoke(
+        {"user_request": "Explain a Python dictionary.", "everyday_enabled": True}
+    )
+
+    assert result["route"] == "everyday_chat"
+    assert result["execution_status"] == "completed"
+    assert calls == [("everyday_chat", "Explain a Python dictionary.")]
+
+
+def test_request_graph_routes_data_intelligence_to_existing_executor():
+    calls = []
+
+    graph = build_request_orchestration_graph(
+        route_classifier=lambda *_args, **_kwargs: False,
+        everyday_chat_executor=lambda _state: calls.append("everyday_chat"),
+        data_intelligence_executor=lambda state: (
+            calls.append(("data", state["user_request"]))
+            or SimpleNamespace(status="completed", error_code=None)
+        ),
+    )
+    result = graph.invoke(
+        {
+            "user_request": "Find missing values in the dataset.",
+            "everyday_enabled": True,
+        }
+    )
+
+    assert result["route"] == "data_intelligence"
+    assert result["execution_status"] == "completed"
+    assert calls == [("data", "Find missing values in the dataset.")]
 
 
 def test_request_graph_propagates_checkpoint_identity_to_specialist_graph():

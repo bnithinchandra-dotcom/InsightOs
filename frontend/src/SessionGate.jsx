@@ -184,7 +184,7 @@ export default function SessionGate({ children }) {
 
         <div className="session-brand-top">
           <div className="session-wordmark">
-            <span className="session-wordmark-badge" aria-hidden="true">✦</span>
+            <span className="session-wordmark-badge insight-mark" aria-hidden="true" />
             <span>InsightOS</span>
           </div>
           <div className="session-live-pill" aria-hidden="true">

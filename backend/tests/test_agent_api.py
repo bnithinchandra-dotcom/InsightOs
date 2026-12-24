@@ -14,7 +14,7 @@ from app import main
 from app.agent import account_budget
 from app.agent import api as chat_api
 from app.agent import dashboard_quota
-from app.agent.config import AgentSettings
+from app.agent.config import AgentSettings, EverydayChatSettings
 from app.agent.contracts import (
     AgentOutcome,
     ModelIdentity,
@@ -119,6 +119,94 @@ class ConversationApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_conversation_source_selection_is_persisted_and_authorized(self):
+        with self.session_factory() as session:
+            original = DatasetFile(
+                dataset_id=self.dataset_id,
+                filename="original.csv",
+                storage_key="raw/original.csv",
+                file_size_bytes=100,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="original-source",
+            )
+            derived = DatasetFile(
+                dataset_id=self.dataset_id,
+                filename="cleaned.parquet",
+                storage_key="derived/cleaned.parquet",
+                file_size_bytes=90,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="derived-source",
+            )
+            session.add_all([original, derived])
+            session.commit()
+            original_id, derived_id = original.id, derived.id
+
+        conversation = self._create_conversation({
+            "project_id": self.project_id,
+            "dataset_id": self.dataset_id,
+            "file_id": original_id,
+        })
+        self.assertEqual(conversation["selected_file_id"], original_id)
+        self.assertEqual(conversation["selected_file_version"], 2)
+
+        updated = self.client.put(
+            f"/api/v1/chat/conversations/{conversation['id']}/source",
+            json={"file_id": derived_id, "expected_version": 2},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["selected_file_id"], derived_id)
+        self.assertEqual(updated.json()["selected_file_version"], 3)
+
+        restored = self.client.get(
+            f"/api/v1/chat/conversations/{conversation['id']}",
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["selected_file_id"], derived_id)
+
+        endpoint = f"/api/v1/chat/conversations/{conversation['id']}/source"
+        self.assertEqual(self.client.put(endpoint, json={"file_id": 99999}).status_code, 404)
+        with self.session_factory.begin() as session:
+            session.get(DatasetFile, derived_id).normalization_status = "Failed"
+        unavailable = self.client.get(endpoint)
+        self.assertEqual(unavailable.json()["status"], "unavailable")
+        self.assertIsNone(unavailable.json()["selected_file_id"])
+        self.assertEqual(self.client.put(endpoint, json={"file_id": derived_id}).status_code, 409)
+        self.assertEqual(self.client.get(f"/api/v1/chat/conversations/{conversation['id']}").json()["selected_file_id"], None)
+
+    def test_conversation_source_rejects_wrong_dataset_file(self):
+        with self.session_factory() as session:
+            other_dataset = Dataset(
+                name="Other dataset",
+                project_id=self.project_id,
+                status="Ready",
+            )
+            session.add(other_dataset)
+            session.flush()
+            other_file = DatasetFile(
+                dataset_id=other_dataset.id,
+                filename="other.csv",
+                storage_key="raw/other.csv",
+                file_size_bytes=100,
+                status="Ready",
+                normalization_status="Ready",
+                idempotency_key="other-source",
+            )
+            session.add(other_file)
+            session.commit()
+            other_file_id = other_file.id
+
+        conversation = self._create_conversation({
+            "project_id": self.project_id,
+            "dataset_id": self.dataset_id,
+        })
+        response = self.client.put(
+            f"/api/v1/chat/conversations/{conversation['id']}/source",
+            json={"file_id": other_file_id},
+        )
+        self.assertIn(response.status_code, {404, 409})
+
     def test_initial_greeting_persists_without_provider_or_dataset_execution(self):
         for prompt, expected in (
             ("Hi", "Hi! How can I help?"),
@@ -154,6 +242,110 @@ class ConversationApiTests(unittest.TestCase):
                     ).order_by(ConversationMessage.sequence).all()
                     self.assertEqual([(message.sequence, message.content) for message in messages],
                                      [(1, prompt), (2, expected)])
+
+    def test_request_id_replays_persisted_response_without_reexecution(self):
+        conversation = self._create_conversation()
+        outcome = AgentOutcome("completed", "Verified reply", (), (), (), UsageMetadata())
+        endpoint = f"/api/v1/chat/conversations/{conversation['id']}/messages"
+        payload = {"content": "Explain recursion", "request_id": "submission_12345"}
+        with patch.object(chat_api, "execute_agent_request", return_value=outcome) as execute:
+            first = self.client.post(endpoint, json=payload)
+            replay = self.client.post(endpoint, json=payload)
+            conflict = self.client.post(endpoint, json={**payload, "content": "Different request"})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(first.json(), replay.json())
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(conflict.status_code, 409)
+        with self.session_factory() as session:
+            self.assertEqual(session.query(ConversationMessage).count(), 2)
+            self.assertEqual(session.query(WorkflowExecution).count(), 1)
+
+    def test_request_id_replay_checks_conversation_ownership(self):
+        conversation = self._create_conversation()
+        outcome = AgentOutcome("completed", "Private reply", (), (), (), UsageMetadata())
+        endpoint = f"/api/v1/chat/conversations/{conversation['id']}/messages"
+        payload = {"content": "Explain recursion", "request_id": "submission_private"}
+        with patch.object(chat_api, "execute_agent_request", return_value=outcome):
+            self.assertEqual(self.client.post(endpoint, json=payload).status_code, 200)
+        with self.session_factory() as session:
+            other = User(email="replay-other@example.invalid")
+            session.add(other)
+            session.commit()
+            other_id = other.id
+        with authenticate_as(main.app, SimpleNamespace(id=other_id)):
+            self.assertEqual(self.client.post(endpoint, json=payload).status_code, 404)
+
+    def test_everyday_chat_uses_existing_conversation_flow_with_uploaded_dataset(self):
+        conversation = self._create_conversation({"dataset_id": self.dataset_id})
+        everyday_settings = EverydayChatSettings(
+            enabled=True,
+            provider="ollama",
+            base_url="http://127.0.0.1:11434",
+            model="qwen3:1.7b",
+            timeout_seconds=30,
+            max_output_tokens=512,
+            context_tokens=8192,
+            keep_alive_seconds=180,
+        )
+        responses = [
+            AgentOutcome("completed", "Hello from everyday chat.", (), (), (), UsageMetadata()),
+            AgentOutcome("completed", "Recursion is a function calling itself.", (), (), (), UsageMetadata()),
+        ]
+        with (
+            patch.object(chat_api, "get_everyday_chat_settings", return_value=everyday_settings),
+            patch.object(chat_api, "execute_everyday_chat", side_effect=responses) as everyday_chat,
+            patch.object(chat_api, "execute_agent_request", side_effect=AssertionError("analytics model called")),
+            patch.object(chat_api, "clean_chat_dataset", side_effect=AssertionError("dataset tool called")),
+            patch.object(chat_api, "automatic_chat_dashboard", side_effect=AssertionError("dashboard tool called")),
+        ):
+            greeting = self.client.post(
+                f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                json={"content": "Hello!"},
+            )
+            general = self.client.post(
+                f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                json={"content": "Explain recursion in Python."},
+            )
+
+        self.assertEqual(greeting.status_code, 200, greeting.text)
+        self.assertEqual(general.status_code, 200, general.text)
+        self.assertEqual(everyday_chat.call_count, 2)
+        self.assertEqual(
+            everyday_chat.call_args.kwargs["history"][-1]["content"],
+            responses[0].assistant_text,
+        )
+        self.assertEqual(everyday_chat.call_args.kwargs["account_owner_id"], self.user_id)
+        self.assertEqual(general.json()["assistant_message"]["content"], responses[1].assistant_text)
+
+    def test_dataset_request_stays_on_langgraph_when_everyday_chat_is_enabled(self):
+        conversation = self._create_conversation({"dataset_id": self.dataset_id})
+        everyday_settings = EverydayChatSettings(
+            enabled=True,
+            provider="ollama",
+            base_url="http://127.0.0.1:11434",
+            model="qwen3:1.7b",
+            timeout_seconds=30,
+            max_output_tokens=512,
+            context_tokens=8192,
+            keep_alive_seconds=180,
+        )
+        with (
+            patch.object(chat_api, "get_everyday_chat_settings", return_value=everyday_settings),
+            patch.object(
+                chat_api,
+                "execute_agent_request",
+                return_value=AgentOutcome("blocked", "Select a file first.", (), (), (), UsageMetadata()),
+            ) as analytics,
+            patch.object(chat_api, "execute_everyday_chat", side_effect=AssertionError("chat model called")),
+        ):
+            response = self.client.post(
+                f"/api/v1/chat/conversations/{conversation['id']}/messages",
+                json={"content": "Find missing values."},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(analytics.call_args.kwargs["context"]["dataset_id"], self.dataset_id)
 
     def test_greeting_with_an_analytical_question_uses_the_normal_route(self):
         prompts = (

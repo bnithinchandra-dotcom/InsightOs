@@ -1,0 +1,20 @@
+# Desktop migration risks
+
+Likelihood is qualitative for the unimplemented desktop design. Impact measures effect on data, isolation or release availability.
+
+| Risk and repository evidence | Likelihood / impact | Mitigation and validation |
+|---|---|---|
+| Fresh backend install fails. `backend/requirements.txt` line 17 is syntactically invalid. | High / High | D1 split and pin reproducibly. Fresh x64 resolution and clean launch. |
+| App-origin cookies fail or local HTTP bypasses user intent. `auth.py`, `SessionGate.jsx` and `api.js` use browser cookie semantics. | High / Critical | Scoped native bridge, per-launch capability and pinned TLS, preserved DB session identity. Verify real packaged WebView2 and hostile-origin/local-client tests. |
+| Ingestion or recovery race after switching DB. `main.py` uses PostgreSQL advisory locks, row locks and `PostgresSaver`. | High / Critical if changed | Keep private PostgreSQL for first release. Require concurrent and crash/recovery parity before SQLite consideration. |
+| Native packaging loses imports, DLLs, resources or migration files. `requirements.txt`, `backend/Dockerfile`, `app/migrations`. | High / High | Freeze directory package on Windows, collect native dependencies, sign and test actual hardware/VM. Fallback app-local CPython package. |
+| Database and object divergence. `normalization.py`, upload and artifact code verify stat and digest. | Medium / Critical | Journaling/reconciliation, same-volume atomic publish, coordinated backup and restore rehearsal. Test disk-full and forced crash for each storage action. |
+| Unsafe local path or user sharing bypasses SaaS-style ownership. `authorization.py` currently authorizes via API. | Medium / Critical | Restricted OS ACL, canonical containment and reparse-point defenses, scoped native file handles and no generic file bridge. Test under a second Windows account and with nested foreign IDs. |
+| Running Ollama conflicts or shared external clients bypass serialization. `model_router.py` process-local lock. | High / High | Prefer owned runtime; verify identity and capabilities if reusing. Reserve private port, never stop external instances, distinguish app/endpoint-wide concurrency. |
+| Shared-memory iGPU, low RAM, low disk or unvalidated models. Benchmark guards are scoped to benchmark. | High / High | Per-workload gates, qualify exact versions/tags and expose truthful limits. Measure commit, paging, RAM and storage under simultaneous app workloads. |
+| Vendor package redistribution or stale source-code pin. `infrastructure/docker/minio.Dockerfile` fetches upstream source; model registry names do not grant rights. | Medium / High | Review exact binary, dependencies and model licenses. Keep SBOM and notices, use vendor distribution when allowed, require approval before release. [MinIO source license](https://github.com/minio/minio/blob/master/LICENSE), [Ollama source license](https://github.com/ollama/ollama/blob/main/LICENSE). |
+| Windows Defender, SmartScreen, enterprise policy or unsupported WebView2 prevents install. No current signed desktop artifact. | Medium / High | Timestamp signatures, test vendor payloads, standard-user clean Windows VMs and enterprise controls. Define Windows 10 qualification against build and servicing status before advertising it. |
+| Interrupted migration, upgrade or uninstall loses user data. Existing schema has live sessions and workflow checkpoints. | Medium / Critical | Separate binaries and data, provision migration lock and verified backups. Fault-inject during upgrade and verify account, schema, checksum and model preservation. |
+| App logs reveal credentials or dataset contents. Current code includes runtime diagnoses and model telemetry. | Medium / High | Redact auth secrets, cookies, private paths and prompt/data by default. Audit diagnostics under failure and support export. |
+
+**BLOCKED** until D1 approves a private transport proof, D4 confirms object parity, D5 clears native runtime distribution, and D8 signs off on supported Windows builds and controlled performance.

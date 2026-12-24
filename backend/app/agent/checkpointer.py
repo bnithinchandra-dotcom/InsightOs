@@ -103,7 +103,7 @@ def initialize_postgres_checkpoint_saver(
                 conninfo=resolved,
                 min_size=1,
                 max_size=10,
-                timeout=10,
+                timeout=310,
                 kwargs={
                     "autocommit": True,
                     "prepare_threshold": 0,

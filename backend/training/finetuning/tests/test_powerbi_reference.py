@@ -77,7 +77,12 @@ def test_inventory_rejects_source_symlink(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     source = tmp_path / "source"
-    source.symlink_to(outside, target_is_directory=True)
+    try:
+        source.symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege is unavailable")
+        raise
     with pytest.raises(ValueError, match="real directory"):
         source_inventory(source)
 
@@ -87,7 +92,12 @@ def test_inventory_records_nested_symlink_without_following(tmp_path):
     source.mkdir()
     outside = tmp_path / "outside.pbix"
     write_layout_pbix(outside)
-    (source / "linked.pbix").symlink_to(outside)
+    try:
+        (source / "linked.pbix").symlink_to(outside)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege is unavailable")
+        raise
     inventory = source_inventory(source)
     record = inventory["records"][0]
     assert record["intake_status"] == "rejected_symlink"

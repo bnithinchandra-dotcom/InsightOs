@@ -42,7 +42,7 @@ the [system architecture](docs/architecture/system-design.md).
   Phase 4 Schema Architect workflow, plus owner-scoped dashboard definitions
   with explicit refresh.
 - **Assistant (bounded workflow integration; model-specific behavior unverified):**
-  persisted conversations, bounded Ollama/OpenAI-compatible provider adapters,
+  persisted conversations, bounded Ollama provider adapters,
   deterministic profile inspection, typed discovery/retrieval tools, and
   explicitly requested normalization, quality-analysis, and EDA engine tools.
   It also exposes deterministic multi-dataset analysis and evidence-report
@@ -202,20 +202,22 @@ is a short navigation document. Operation contracts remain in:
 
 ## Assistant configuration
 
-The assistant is disabled by default (`INSIGHTOS_LLM_PROVIDER=none`). To use
-the local Qwen model, set `INSIGHTOS_LLM_PROVIDER=ollama`,
+The analytics/specialist assistant is disabled by default
+(`INSIGHTOS_LLM_PROVIDER=none`). General conversation can be enabled
+independently with `EVERYDAY_CHAT_ENABLED=true`,
+`EVERYDAY_CHAT_PROVIDER=ollama`, and `EVERYDAY_CHAT_MODEL=qwen3:1.7b`. This
+dedicated route uses no analytics tools and does not fall back to a specialist
+model if Qwen3 1.7B is unavailable. Its context, output, timeout, and Ollama
+keep-alive limits are separate from specialist settings.
+
+To enable the existing analytics/specialist workflow, set
+`INSIGHTOS_LLM_PROVIDER=ollama`,
 `OLLAMA_MODEL=qwen3:4b-instruct`, and an `OLLAMA_BASE_URL` reachable by the
 backend. The Ollama provider needs no API key and does not fall back to a
 remote service. When the backend runs in Docker on Windows, use
 `http://host.docker.internal:11434` instead of `localhost`; when it runs on
 the host, use `http://127.0.0.1:11434`. The `.env.example` model tag is a
 convenience only; the provider remains disabled until explicitly selected.
-Alternatively, configure
-`INSIGHTOS_LLM_PROVIDER=openai_compatible` with the server-side base URL, model,
-and API key for a local or self-hosted compatible service. The generic
-compatible adapter rejects OpenAI-hosted domains; it can send configured
-prompts and tool results to other explicitly configured endpoints, so do not
-enable it with data unless that transfer is acceptable. The provider-status
 endpoint checks whether the configured runtime lists the selected model; this
 does not verify generation quality. Model capabilities remain `unverified`
 until tested with the selected model. Unsupported adapter features fail

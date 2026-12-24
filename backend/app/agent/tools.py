@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -14,11 +14,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    FiniteFloat,
     StrictBool,
     StrictInt,
     StrictStr,
     ValidationError,
+    model_validator,
 )
+from app.eda import MAX_EDA_PERCENTILES
 
 from app.agent.config import MAX_TOOL_OUTPUT_BYTES
 from app.agent.contracts import ToolExecutionError, ToolResult
@@ -61,9 +64,22 @@ class InspectionArguments(FileArguments):
 
 
 class EDAExecutionArguments(FileArguments):
-    analysis_type: Literal["univariate", "bivariate", "multivariate"]
+    analysis_type: Literal["univariate", "bivariate", "multivariate", "anomaly_detection"]
     table_index: StrictInt = Field(default=0, ge=0)
     selected_columns: list[StrictStr] = Field(min_length=1, max_length=16)
+    percentiles: list[Annotated[FiniteFloat, Field(ge=0, le=100)]] | None = Field(
+        default=None, max_length=MAX_EDA_PERCENTILES
+    )
+
+    @model_validator(mode="after")
+    def validate_eda_options(self) -> EDAExecutionArguments:
+        if self.percentiles is not None and (
+            self.percentiles != sorted(set(self.percentiles))
+        ):
+            raise ValueError("Percentiles must be sorted, unique numbers from 0 to 100.")
+        if self.analysis_type == "anomaly_detection" and len(self.selected_columns) != 1:
+            raise ValueError("Anomaly detection requires exactly one selected column.")
+        return self
 
 
 class MonthlyForecastArguments(FileArguments):
@@ -76,6 +92,7 @@ class MonthlyForecastArguments(FileArguments):
 
 class EDAAnalysisArguments(FileArguments):
     analysis_id: StrictInt = Field(gt=0)
+    detail_column: StrictStr | None = Field(default=None, min_length=1, max_length=255)
 
 
 class SchemaAnalysisIdArguments(DatasetArguments):
@@ -615,7 +632,7 @@ def _get_inspection_handoff(arguments: dict[str, Any], *, owner: Principal) -> T
 
 def _get_eda(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
     main = _main()
-    return _call_api_tool(
+    retrieved = _call_api_tool(
         main.get_dataset_file_eda_analysis,
         arguments["dataset_id"],
         arguments["file_id"],
@@ -623,6 +640,26 @@ def _get_eda(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
         name="get_eda_result",
         owner=owner,
     )
+    column = arguments.get("detail_column")
+    if column is None or retrieved.status != "succeeded":
+        return retrieved
+    data = retrieved.data
+    result = data.get("result") if isinstance(data, dict) else None
+    provenance = result.get("provenance") if isinstance(result, dict) else None
+    verification = provenance.get("verification") if isinstance(provenance, dict) else None
+    if not isinstance(verification, dict) or verification.get("status") != "verified":
+        return ToolResult("failed", "Verified EDA detail is unavailable.", error_code="eda_detail_unverified")
+    source = result.get("source")
+    if not isinstance(source, dict) or any(
+        source.get(key) != arguments[key] for key in ("dataset_id", "file_id")
+    ):
+        return ToolResult("failed", "The saved analysis source did not match the request.", error_code="eda_detail_unverified")
+    columns = result.get("columns")
+    if not isinstance(columns, list) or not any(
+        item.get("name") == column for item in columns if isinstance(item, dict)
+    ):
+        return ToolResult("failed", "The requested column has no saved EDA statistics.", error_code="eda_detail_unavailable")
+    return replace(retrieved, data={**data, "detail_column": column})
 
 
 def _authorized_engine_file(
@@ -797,7 +834,7 @@ def _run_quality_analysis(arguments: dict[str, Any], *, owner: Principal) -> Too
     ), inspection)
 
 
-def _run_eda_analysis(arguments: dict[str, Any], *, owner: Principal) -> ToolResult:
+def _run_eda_analysis(arguments: dict[str, Any], *, owner: Principal, dataset_overview: bool = False) -> ToolResult:
     main = _main()
     inspection = _authorized_engine_file(
         main,
@@ -813,6 +850,10 @@ def _run_eda_analysis(arguments: dict[str, Any], *, owner: Principal) -> ToolRes
         "table_index": arguments["table_index"],
         "selected_columns": arguments["selected_columns"],
     }
+    if arguments.get("percentiles") is not None:
+        request["percentiles"] = arguments["percentiles"]
+    if dataset_overview:
+        request["dataset_overview"] = True
     result = _call_api_tool(
         main.analyze_dataset_file_eda,
         arguments["dataset_id"],
@@ -1196,7 +1237,7 @@ TOOL_DEFINITIONS = (
     ToolDefinition(
         "get_eda_result",
         "Retrieving analysis results",
-        "Retrieve a saved exploratory data analysis result.",
+        "Retrieve a saved exploratory data analysis result. Optionally request detailed saved statistics for one analyzed column with detail_column.",
         EDAAnalysisArguments,
         _get_eda,
     ),
@@ -1221,7 +1262,7 @@ TOOL_DEFINITIONS = (
     ToolDefinition(
         "run_eda_analysis",
         "Running exploratory data analysis",
-        "Run the existing deterministic univariate, bivariate, or multivariate EDA engine on explicitly selected columns of a normalized file.",
+        "Run deterministic EDA on selected columns of a normalized file. Use percentiles such as [90] for P90. Anomaly detection requires one column.",
         EDAExecutionArguments,
         _run_eda_analysis,
         engine_operation=True,
@@ -1266,6 +1307,16 @@ TOOL_DEFINITIONS = (
 )
 
 
+_GROUP_COMPARISON_INTENT = re.compile(
+    r"\b(?:compare|comparison|differences?)\b.{0,100}\b(?:region(?:s|al)?|groups?|categories|segments?|departments?)\b",
+    re.IGNORECASE,
+)
+
+
+def group_comparison_requested(message: str) -> bool:
+    return bool(_GROUP_COMPARISON_INTENT.search(message))
+
+
 _ENGINE_INTENT_PATTERNS = {
     "normalize_file": re.compile(
         r"\b(?:normalize|normalise)\b|"
@@ -1278,9 +1329,9 @@ _ENGINE_INTENT_PATTERNS = {
         re.IGNORECASE,
     ),
     "run_eda_analysis": re.compile(
-        r"\b(?:run|perform|execute|calculate|compute|analy[sz]e)\b.{0,50}"
+        r"\b(?:run|perform|execute|calculate|compute|analy[sz]e|detect)\b.{0,50}"
         r"\b(?:eda|exploratory(?:\s+data\s+analysis)?|distribution|statistics|"
-        r"histogram|correlation)\b",
+        r"histogram|correlation|percentiles?|p\d{1,3}|iqr|anomal(?:y|ies))\b",
         re.IGNORECASE,
     ),
     "run_monthly_forecast": re.compile(
@@ -1385,9 +1436,15 @@ def _engine_intent_allowed(tool_name: str, context: dict[str, Any] | None) -> bo
         or context.get("_engine_operation_executed") is True
     ):
         return False
+    if tool_name == "run_eda_analysis" and context.get("_verified_summary_source") == (
+        context["dataset_id"], context.get("file_id")
+    ) and type(context.get("file_id")) is int:
+        return True
     message = context.get("user_message")
     pattern = _ENGINE_INTENT_PATTERNS.get(tool_name)
-    return isinstance(message, str) and pattern is not None and bool(pattern.search(message))
+    return isinstance(message, str) and pattern is not None and (
+        bool(pattern.search(message)) or (tool_name == "run_eda_analysis" and group_comparison_requested(message))
+    )
 
 
 class ToolRegistry:
@@ -1449,7 +1506,7 @@ class ToolRegistry:
         if not isinstance(raw_arguments, dict):
             raise TypeError("Tool arguments must be a JSON object.")
         arguments = definition.arguments_model.model_validate(raw_arguments)
-        return arguments.model_dump(mode="json")
+        return arguments.model_dump(mode="json", exclude_none=isinstance(arguments, EDAAnalysisArguments))
 
     def is_engine_operation(self, name: str) -> bool:
         definition = self._definitions.get(name)
@@ -1748,7 +1805,12 @@ class ToolRegistry:
                     owner = _tool_owner(request_context)
                     if owner is None:
                         return ToolResult(status="failed", summary="Authentication is required.", error_code="authentication_required")
-                    result = definition.execute(tool_arguments, owner=owner)
+                    if name == "run_eda_analysis" and tool_arguments["analysis_type"] == "univariate" and request_context.get("_verified_summary_source") == (
+                        tool_arguments["dataset_id"], tool_arguments["file_id"]
+                    ):
+                        result = definition.execute(tool_arguments, owner=owner, dataset_overview=True)
+                    else:
+                        result = definition.execute(tool_arguments, owner=owner)
                 else:
                     result = definition.execute(tool_arguments)
             except ToolExecutionError as error:

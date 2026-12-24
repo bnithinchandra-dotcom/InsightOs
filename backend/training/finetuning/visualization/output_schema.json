@@ -1,24 +1,408 @@
 {
-  "$schema":"https://json-schema.org/draft/2020-12/schema",
-  "$id":"https://insightos.local/schemas/visualization-spec-v1.json",
-  "type":"object",
-  "additionalProperties":false,
-  "required":["schema_version","visualization_id","purpose","data_mappings","aggregation","formatting","legend","tooltip","layout","accessibility","rationale"],
-  "properties":{
-    "schema_version":{"const":1},
-    "visualization_id":{"type":"string","minLength":1},
-    "purpose":{"type":"string","minLength":1,"maxLength":200},
-    "data_mappings":{"type":"object","minProperties":0,"additionalProperties":{"oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"items":{"type":"string"}},{"type":"object","required":["fields"],"properties":{"fields":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"aggregation":{"type":"string","enum":["count","sum","avg","min","max","distinct_count","none"]}},"additionalProperties":false}]}},
-    "axis":{"type":"object","properties":{"x":{"type":"string"},"y":{"type":"string"},"x_title":{"type":"string"},"y_title":{"type":"string"}},"additionalProperties":false},
-    "series":{"type":"object","properties":{"field":{"type":"string"},"stacked":{"type":"boolean"},"normalized":{"type":"boolean"}},"additionalProperties":false},
-    "configuration":{"type":"object","additionalProperties":{"oneOf":[{"type":["string","number","integer","boolean"]},{"type":"null"}]}},
-    "aggregation":{"type":"object","required":["references"],"properties":{"references":{"type":"array","items":{"type":"object","required":["field","operation"],"properties":{"field":{"type":"string"},"operation":{"type":"string","enum":["count","sum","avg","min","max","distinct_count","none"]}},"additionalProperties":false}}},"additionalProperties":false},
-    "formatting":{"type":"object","properties":{"number_format":{"type":["string","null"]},"date_format":{"type":["string","null"]},"decimal_places":{"type":"integer","minimum":0},"currency":{"type":["string","null"]},"prefix":{"type":["string","null"]},"suffix":{"type":["string","null"]}},"additionalProperties":false},
-    "legend":{"type":"object","required":["visible"],"properties":{"visible":{"type":"boolean"},"position":{"type":"string","enum":["top","bottom","left","right","none"]}},"additionalProperties":false},
-    "tooltip":{"type":"object","required":["enabled","fields"],"properties":{"enabled":{"type":"boolean"},"fields":{"type":"array","items":{"type":"string"}},"show_aggregation":{"type":"boolean"}},"additionalProperties":false},
-    "layout":{"type":"object","required":["width","height"],"properties":{"width":{"type":["integer","string"],"minimum":1},"height":{"type":["integer","string"],"minimum":1},"title":{"type":["string","null"]},"subtitle":{"type":["string","null"]}},"additionalProperties":false},
-    "accessibility":{"type":"object","required":["text_alternative","color_mode","keyboard_interaction"],"properties":{"text_alternative":{"type":"string","minLength":1},"color_mode":{"type":"string","enum":["color_only","color_with_pattern","color_with_labels"]},"keyboard_interaction":{"type":"boolean"}},"additionalProperties":false},
-    "rationale":{"type":"string","minLength":10,"maxLength":1000},
-    "fallback":{"type":"boolean","default":false}
-  }
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://insightos.local/schemas/dashboard-visualization-plan-v1.json",
+  "$defs": {
+    "visualization_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "visualization_id",
+        "purpose",
+        "data_mappings",
+        "aggregation",
+        "formatting",
+        "legend",
+        "tooltip",
+        "layout",
+        "accessibility",
+        "rationale"
+      ],
+      "properties": {
+        "schema_version": {"const": 1},
+        "visualization_id": {"type": "string", "minLength": 1},
+        "purpose": {"type": "string", "minLength": 1, "maxLength": 200},
+        "data_mappings": {
+          "type": "object",
+          "minProperties": 0,
+          "additionalProperties": {
+            "oneOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              {
+                "type": "object",
+                "required": ["fields"],
+                "properties": {
+                  "fields": {
+                    "oneOf": [
+                      {"type": "string"},
+                      {"type": "array", "items": {"type": "string"}}
+                    ]
+                  },
+                  "aggregation": {
+                    "type": "string",
+                    "enum": ["count", "sum", "avg", "min", "max", "distinct_count", "none"]
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "axis": {
+          "type": "object",
+          "properties": {
+            "x": {"type": "string"},
+            "y": {"type": "string"},
+            "x_title": {"type": "string"},
+            "y_title": {"type": "string"}
+          },
+          "additionalProperties": false
+        },
+        "series": {
+          "type": "object",
+          "properties": {
+            "field": {"type": "string"},
+            "stacked": {"type": "boolean"},
+            "normalized": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "configuration": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {"type": ["string", "number", "integer", "boolean"]},
+              {"type": "null"}
+            ]
+          }
+        },
+        "aggregation": {
+          "type": "object",
+          "required": ["references"],
+          "properties": {
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["field", "operation"],
+                "properties": {
+                  "field": {"type": "string"},
+                  "operation": {
+                    "type": "string",
+                    "enum": ["count", "sum", "avg", "min", "max", "distinct_count", "none"]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "formatting": {
+          "type": "object",
+          "properties": {
+            "number_format": {"type": ["string", "null"]},
+            "date_format": {"type": ["string", "null"]},
+            "decimal_places": {"type": "integer", "minimum": 0},
+            "currency": {"type": ["string", "null"]},
+            "prefix": {"type": ["string", "null"]},
+            "suffix": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false
+        },
+        "legend": {
+          "type": "object",
+          "required": ["visible"],
+          "properties": {
+            "visible": {"type": "boolean"},
+            "position": {"type": "string", "enum": ["top", "bottom", "left", "right", "none"]}
+          },
+          "additionalProperties": false
+        },
+        "tooltip": {
+          "type": "object",
+          "required": ["enabled", "fields"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "fields": {"type": "array", "items": {"type": "string"}},
+            "show_aggregation": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "layout": {
+          "type": "object",
+          "required": ["width", "height"],
+          "properties": {
+            "width": {"type": ["integer", "string"], "minimum": 1},
+            "height": {"type": ["integer", "string"], "minimum": 1},
+            "title": {"type": ["string", "null"], "maxLength": 120},
+            "subtitle": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false
+        },
+        "accessibility": {
+          "type": "object",
+          "required": ["text_alternative", "color_mode", "keyboard_interaction"],
+          "properties": {
+            "text_alternative": {"type": "string", "minLength": 1},
+            "color_mode": {
+              "type": "string",
+              "enum": ["color_only", "color_with_pattern", "color_with_labels"]
+            },
+            "keyboard_interaction": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "rationale": {"type": "string", "minLength": 10, "maxLength": 1000},
+        "fallback": {"type": "boolean", "default": false}
+      }
+    },
+    "layout_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chart_index", "x", "y", "width", "height"],
+      "properties": {
+        "chart_index": {"type": "integer", "minimum": 0, "maximum": 7},
+        "x": {"type": "integer", "minimum": 0, "maximum": 11},
+        "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "width": {"type": "integer", "minimum": 1, "maximum": 12},
+        "height": {"type": "integer", "minimum": 1, "maximum": 30}
+      }
+    },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component_id", "result_reference", "specification"],
+      "properties": {
+        "component_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+        "result_reference": {"type": "string", "minLength": 1, "maxLength": 96},
+        "specification": {"$ref": "#/$defs/visualization_spec"}
+      }
+    },
+    "unsupported_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason_code", "message"],
+      "properties": {
+        "requested_visualization_id": {"type": "string", "maxLength": 64},
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "unsupported_visualization",
+            "insufficient_verified_data",
+            "ambiguous_field_mapping",
+            "renderer_unavailable",
+            "analytics_recalculation_required"
+          ]
+        },
+        "message": {"type": "string", "minLength": 1, "maxLength": 240}
+      }
+    },
+    "edit_operation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_id", "visualization_id"],
+          "properties": {
+            "operation": {"const": "set_chart_type"},
+            "component_id": {"type": "string"},
+            "visualization_id": {"type": "string"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_id", "data_mappings"],
+          "properties": {
+            "operation": {"const": "set_field_mappings"},
+            "component_id": {"type": "string"},
+            "data_mappings": {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  {"type": "string", "minLength": 1},
+                  {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_id"],
+          "properties": {
+            "operation": {"const": "set_chart_text"},
+            "component_id": {"type": "string"},
+            "title": {"type": "string", "minLength": 1, "maxLength": 120},
+            "labels": {
+              "type": "object",
+              "maxProperties": 8,
+              "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 80}
+            }
+          },
+          "anyOf": [
+            {"required": ["title"]},
+            {"required": ["labels"]}
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_id", "x", "y", "width", "height"],
+          "properties": {
+            "operation": {"const": "set_layout"},
+            "component_id": {"type": "string"},
+            "x": {"type": "integer", "minimum": 0, "maximum": 11},
+            "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "width": {"type": "integer", "minimum": 1, "maximum": 12},
+            "height": {"type": "integer", "minimum": 1, "maximum": 30}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component"],
+          "properties": {
+            "operation": {"const": "add_component"},
+            "component": {"$ref": "#/$defs/component"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_id"],
+          "properties": {
+            "operation": {"const": "remove_component"},
+            "component_id": {"type": "string"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "source_component_id", "component_id"],
+          "properties": {
+            "operation": {"const": "duplicate_component"},
+            "source_component_id": {"type": "string"},
+            "component_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "component_ids"],
+          "properties": {
+            "operation": {"const": "reorder_components"},
+            "component_ids": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {"type": "string"}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "metric_references"],
+          "properties": {
+            "operation": {"const": "select_kpis"},
+            "metric_references": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["operation", "settings"],
+          "properties": {
+            "operation": {"const": "update_presentation"},
+            "settings": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": false,
+              "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 120},
+                "chart_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                "background_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                "label_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                "muted_label_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_name",
+    "contract_version",
+    "mode",
+    "components",
+    "layout",
+    "unsupported_requests",
+    "edit_proposals"
+  ],
+  "properties": {
+    "contract_name": {"const": "insightos.dashboard_visualization_plan"},
+    "contract_version": {"const": 1},
+    "mode": {"enum": ["generate", "edit"]},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 800},
+    "base_revision": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "components": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/component"}
+    },
+    "layout": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/layout_item"}
+    },
+    "unsupported_requests": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/unsupported_request"}
+    },
+    "edit_proposals": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {"$ref": "#/$defs/edit_operation"}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"mode": {"const": "generate"}}, "required": ["mode"]},
+      "then": {
+        "required": ["base_revision"],
+        "properties": {
+          "components": {"minItems": 1},
+          "edit_proposals": {"maxItems": 0},
+          "base_revision": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"mode": {"const": "edit"}}, "required": ["mode"]},
+      "then": {
+        "required": ["base_revision"],
+        "properties": {
+          "components": {"maxItems": 0},
+          "layout": {"maxItems": 0},
+          "edit_proposals": {"minItems": 1},
+          "base_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+        }
+      }
+    }
+  ]
 }

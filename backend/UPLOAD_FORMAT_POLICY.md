@@ -66,7 +66,8 @@ an exact Python heap measurement; JSON files above the resulting source-byte
 limit are rejected with `resource_limit`.
 
 CSV and TSV use UTF-8 (an optional UTF-8 BOM is accepted), with the first record
-as the header and strict row widths. Their physical type is text; values are
+as the header and strict row widths. Trailing blank lines are ignored. Blank
+lines inside the data are rejected. Their physical type is text; values are
 not coerced. A well-formed XML document or recognized binary signature is
 rejected as mismatched delimited content; ordinary single-column text remains
 valid. JSON supports an array of objects, a flat object with scalar values, or

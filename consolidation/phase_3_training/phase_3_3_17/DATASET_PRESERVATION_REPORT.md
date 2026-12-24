@@ -1,0 +1,11 @@
+# Preservation
+
+All original dataset bytes remain unchanged: 330 records, splits 270/30/30. SOURCE_HASHES.json freezes raw row hashes, exact target-string hashes, IDs, split/line membership, parent selectors, model config, provenance references and approval flags. Dataset manifest SHA-256: fab3f985629d4735a4281e934db91112a75dd6414bcb7bc356affc2a4bb66519. Config SHA-256: 9a487ea8aab74e582e37cfe54570e64d6058ec303270e4e1c2aa7925b4bd85a8.
+
+Package file/split/lineage/schema/mask/tokenizer/quality hashes were verified before and after. No record, prompt, target, split or provenance was added, changed, dropped, reassigned or approved. New quarantine dispositions are separate metadata; original quarantine.jsonl and manifests were not altered. 4B/0.6B alternatives were not used as audit/training datasets; searching archive metadata did not approve them.
+
+Historical Phase 3.3.15/3.3.16 seals were verified before reliance. Their reports, notebook/support source and submitted Kaggle evidence remain unchanged. The newer saved notebook resolves kaggle-input-8b and matches the pinned manifest. KAGGLE_EXECUTION_AUDIT.json verifies source differs from generated support only in the root string, plus an already-satisfied bitsandbytes installation cell and empty cell. No remote Kaggle filesystem or referenced gpu_forward.json was independently accessed.
+
+Frozen source inventory: 372 files. Two unrelated files (backend/app/agent/automatic_dashboard.py and backend/tests/test_automatic_dashboard.py) changed during the audit; SOURCE_DRIFT_REPORT.json records old/current hashes. This audit did not write them or overwrite the original baseline. The other 370 sources, including dataset/model/notebook and all contract/routing sources used for conclusions, are verified strictly. The two drifts are not claimed unchanged, and no conclusions about that changing dashboard implementation are made.
+
+Qwen/Qwen3-8B revision b968826d9c46dd6066d109eabc6255188de91218, Orchestrator, NF4/double-quant FP16 and LoRA 16/32 remain unchanged. Learning rate, warmup, epochs, sequence length, batch, accumulation, optimizer/scheduler, masking and tokenizer configuration were not changed. No training objects or checkpoints were created.

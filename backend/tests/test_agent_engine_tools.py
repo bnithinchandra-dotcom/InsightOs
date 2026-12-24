@@ -1035,7 +1035,8 @@ class DatasetEngineToolTests(unittest.TestCase):
                     self.assertTrue(
                         any(
                             item["tool"] == "agent3_insights_visualization"
-                            and item["status"] == "failed"
+                            and item["status"] == "partial"
+                            and item["data"]["visualization_planning_status"] == "fallback"
                             for item in outcome.structured_results
                         )
                     )
@@ -1047,7 +1048,7 @@ class DatasetEngineToolTests(unittest.TestCase):
                     self.assertEqual(trace["data"]["outcome"], "partial")
                     self.assertEqual(
                         trace["data"]["stages"][-1]["status"],
-                        "failed",
+                        "partial",
                     )
 
     def test_normalization_tool_runs_only_after_explicit_user_request(self):

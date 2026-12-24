@@ -170,6 +170,9 @@ def _validate_example(
                 errors.append(f"{message_prefix}: invalid or unregistered tool call")
                 continue
             call_ids[call_id] = name
+            if name == "get_eda_result" and arguments.keys() - available_tools[name]:
+                errors.append(f"{message_prefix}: invalid arguments for {name} (outside declared schema)")
+                continue
             try:
                 tool_models[name].model_validate(arguments)
             except ValidationError as error:
@@ -191,11 +194,11 @@ def _validate_tool_schemas(
     prefix: str,
     tool_schemas: dict[str, dict[str, Any]],
     errors: list[str],
-) -> set[str]:
+) -> dict[str, set[str]]:
     if not isinstance(tools, list):
         errors.append(f"{prefix}: tools must be a list")
-        return set()
-    available: set[str] = set()
+        return {}
+    available: dict[str, set[str]] = {}
     for tool in tools:
         function = tool.get("function") if isinstance(tool, dict) else None
         name = function.get("name") if isinstance(function, dict) else None
@@ -212,10 +215,82 @@ def _validate_tool_schemas(
             continue
         if name in available:
             errors.append(f"{prefix}: duplicates tool schema {name}")
-        if _without_titles(tool) != _without_titles(tool_schemas[name]):
+        declared = _published_schema_compat(name, tool)
+        registered = _published_schema_compat(name, tool_schemas[name])
+        if declared != registered and not (
+            name == "get_eda_result" and _is_published_eda_result_schema(declared, registered)
+        ):
             errors.append(f"{prefix}: tool schema {name} does not match the registry")
-        available.add(name)
+            continue
+        available[name] = set(declared["function"]["parameters"]["properties"])
     return available
+
+
+def _is_published_eda_result_schema(declared: dict[str, Any], registered: dict[str, Any]) -> bool:
+    """Recognize the exact pre-detail contract while it remains a valid runtime subset."""
+    description = "Retrieve a saved exploratory data analysis result."
+    ids = ["dataset_id", "file_id", "analysis_id"]
+    parameters = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ids,
+        "properties": {name: {"type": "integer", "exclusiveMinimum": 0} for name in ids},
+    }
+    historical = {
+        "type": "function",
+        "function": {"name": "get_eda_result", "description": description, "parameters": parameters},
+    }
+    current = {
+        "type": "function",
+        "function": {
+            "name": "get_eda_result",
+            "description": description + " Optionally request detailed saved statistics for one analyzed column with detail_column.",
+            "parameters": {
+                **parameters,
+                "properties": {
+                    **parameters["properties"],
+                    "detail_column": {
+                        "anyOf": [{"type": "string", "minLength": 1, "maxLength": 255}, {"type": "null"}],
+                        "default": None,
+                    },
+                },
+            },
+        },
+    }
+    return declared == historical and registered == current
+
+
+def _published_schema_compat(name: str, value: dict[str, Any]) -> dict[str, Any]:
+    """Allow published EDA examples to describe the pre-percentile runtime."""
+    normalized = _without_titles(value)
+    if name != "run_eda_analysis" or not isinstance(normalized, dict):
+        return normalized
+    function = normalized.get("function")
+    if isinstance(function, dict):
+        function = dict(function)
+        function.pop("description", None)
+        normalized = dict(normalized)
+        normalized["function"] = function
+    parameters = function.get("parameters") if isinstance(function, dict) else None
+    if not isinstance(parameters, dict):
+        return normalized
+    properties = parameters.get("properties")
+    if isinstance(properties, dict):
+        properties = dict(properties)
+        properties.pop("percentiles", None)
+        parameters = dict(parameters)
+        parameters["properties"] = properties
+        analysis = properties.get("analysis_type")
+        if isinstance(analysis, dict) and isinstance(analysis.get("enum"), list):
+            analysis = dict(analysis)
+            analysis["enum"] = [item for item in analysis["enum"] if item != "anomaly_detection"]
+            properties["analysis_type"] = analysis
+            parameters["properties"] = properties
+        function = dict(function)
+        function["parameters"] = parameters
+        normalized = dict(normalized)
+        normalized["function"] = function
+    return normalized
 
 
 def _without_titles(value: Any) -> Any:

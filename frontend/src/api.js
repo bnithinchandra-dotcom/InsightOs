@@ -17,6 +17,22 @@ export function getCleaningComparison(datasetId, sourceFileId, executionId, sign
   ).then((value) => expectObject(value, 'cleaning comparison'))
 }
 
+export function createCleaningPreview(datasetId, fileId, body, signal) {
+  return request(`/api/v1/datasets/${datasetId}/files/${fileId}/cleaning-plans`, { method: 'POST', body, signal })
+    .then((value) => expectObject(value, 'cleaning preview'))
+}
+
+export function confirmCleaningPreview(datasetId, fileId, planId, body, signal) {
+  return request(`/api/v1/datasets/${datasetId}/files/${fileId}/cleaning-plans/${planId}/confirm`, {
+    method: 'POST', body, signal,
+  }).then((value) => expectObject(value, 'cleaning result'))
+}
+
+export function getDatasetTransformations(datasetId, fileId, signal) {
+  return get(`/api/v1/datasets/${datasetId}/files/${fileId}/preprocess?status=Completed`, signal)
+    .then((value) => expectArray(value.items, 'saved transformations'))
+}
+
 async function request(path, { signal, method = 'GET', body } = {}) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     method,
@@ -157,6 +173,25 @@ export function createDatasetEda(datasetId, fileId, payload, signal) {
   }).then((value) => expectObject(value, 'EDA analysis'))
 }
 
+export async function getLatestCompletedDatasetEda(datasetId, fileId, signal) {
+  const path = `/api/v1/datasets/${datasetId}/files/${fileId}/eda`
+  for (let offset = 0; ; offset += 50) {
+    const history = expectObject(
+      await get(`${path}?analysis_type=univariate&table_index=0&limit=50&offset=${offset}`, signal),
+      'EDA history',
+    )
+    const items = expectArray(history.items, 'EDA history items')
+    const saved = items.find(({ status }) => status === 'Completed' || status === 'PartiallyCompleted')
+    if (saved) return saved
+    if (items.length < 50 || offset + items.length >= history.total) return null
+  }
+}
+
+export function getDatasetEda(datasetId, fileId, analysisId, signal) {
+  return get(`/api/v1/datasets/${datasetId}/files/${fileId}/eda/${analysisId}`, signal)
+    .then((value) => expectObject(value, 'EDA analysis'))
+}
+
 export function getMlTaskSuitability(datasetId, fileId, tableIndex = 0, signal) {
   return request('/api/v1/analytics/ml/suitability', {
     signal,
@@ -280,6 +315,22 @@ export function getConversation(conversationId, { limit = 100, offset = 0, signa
     .then((value) => expectObject(value, 'conversation'))
 }
 
+export function getConversationSource(conversationId, signal) {
+  return get(`/api/v1/chat/conversations/${conversationId}/source`, signal)
+    .then((value) => expectObject(value, 'conversation source'))
+}
+
+export function updateConversationSource(conversationId, fileId, expectedVersion, signal) {
+  return request(`/api/v1/chat/conversations/${conversationId}/source`, {
+    signal,
+    method: 'PUT',
+    body: {
+      file_id: fileId,
+      ...(expectedVersion ? { expected_version: expectedVersion } : {}),
+    },
+  }).then((value) => expectObject(value, 'conversation source'))
+}
+
 export function createConversation(payload = {}, signal) {
   return request('/api/v1/chat/conversations', {
     signal,
@@ -288,11 +339,20 @@ export function createConversation(payload = {}, signal) {
   }).then((value) => expectObject(value, 'conversation'))
 }
 
-export function sendConversationMessage(conversationId, content, signal) {
+export function getChatRequestStatus(conversationId, requestId, signal) {
+  return request(`/api/v1/chat/conversations/${conversationId}/requests/${encodeURIComponent(requestId)}/status`, {
+    signal,
+  })
+}
+
+export function sendConversationMessage(conversationId, content, signal, requestId, dashboardRevision, fileId, sourceVersion) {
   return request(`/api/v1/chat/conversations/${conversationId}/messages`, {
     signal,
     method: 'POST',
-    body: { content },
+    body: { content, ...(requestId ? { request_id: requestId } : {}),
+      ...(dashboardRevision ? { dashboard_revision: dashboardRevision } : {}),
+      ...(fileId ? { file_id: fileId } : {}),
+      ...(sourceVersion ? { source_version: sourceVersion } : {}) },
   }).then((value) => expectObject(value, 'chat response'))
 }
 

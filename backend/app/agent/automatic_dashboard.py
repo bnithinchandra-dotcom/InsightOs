@@ -9,10 +9,22 @@ from decimal import Decimal, InvalidOperation
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.agent.contracts import AgentOutcome, UsageMetadata
+from app.agent.contracts import AgentOutcome, ProviderError, UsageMetadata
+from app.agent.dataset_measurements import measure, resolve_field
+from app.agent.visualization_contract import build_visualization_candidates
 from app.auth import Principal
+from app.agent.visualization_planner import (
+    create_dashboard_planner_router,
+    plan_dashboard_visualizations,
+    visualization_planner_enabled,
+)
 
 _DASHBOARD_REQUEST = re.compile(r"\b(?:build|create|generate|make|design|show)\b.{0,140}\bdashboard\b", re.I)
+_REQUESTED_TITLE = re.compile(r'\bdashboard\s+(?:titled|named|called)\s+(?:"([^"]+)"|“([^”]+)”|(.+?)(?=\s+(?:from|using|with|for)\s|[.!?](?=\s|$)|\n|$))', re.I)
+_GROUPED_CHART = re.compile(
+    r"\b(horizontal bar|bar) chart of (total|sum of|average|mean of)\s+(.+?)\s+by\s+(.+?)"
+    r"(?=\s+and\s+(?:a\s+)?(?:horizontal bar|bar) chart|[.!;,\n]|$)", re.I,
+)
 _AMOUNT_COLUMNS = ("fee_paid", "fees_paid", "amount_paid", "fee", "fees", "price", "amount")
 _PAID = {"captured", "paid", "succeeded", "successful", "success", "settled", "completed"}
 _AMBIGUOUS = {"", "unknown", "missing"}
@@ -186,6 +198,132 @@ def _payment_report(table, fields):
     )
     if invalid:
         summary += f" {invalid} included rows were skipped because the amount was missing or invalid."
+    return metrics, charts, summary
+
+
+def _commerce_report(table, fields):
+    required = (
+        "total_price",
+        "quantity",
+        "customer_id",
+        "order_date",
+        "category",
+        "region",
+        "product_name",
+        "shipping_status",
+    )
+    if any(field not in fields for field in required):
+        return None
+
+    customer_column = fields["customer_id"]
+    product_column = fields["product_name"]
+    selected = list(dict.fromkeys(
+        fields[key]
+        for key in (*required, "customer_id", "product_name")
+        if key in fields
+    ))
+    revenue = Decimal(0)
+    units = Decimal(0)
+    valid_orders = 0
+    customers = set()
+    revenue_by_month = Counter()
+    revenue_by_category = Counter()
+    revenue_by_region = Counter()
+    quantity_by_product = Counter()
+    shipping_statuses = Counter()
+    order_values = []
+
+    for batch in table.select(selected).to_batches(max_chunksize=4096):
+        for row in batch.to_pylist():
+            amount = _numeric_value(row[fields["total_price"]])
+            quantity = _numeric_value(row[fields["quantity"]])
+            if amount is not None:
+                valid_orders += 1
+                revenue += amount
+                order_values.append(amount)
+                month = _month(row[fields["order_date"]], None)
+                if month:
+                    revenue_by_month[month] += amount
+                category = str(row[fields["category"]] or "").strip()[:60] or "Unknown"
+                region = str(row[fields["region"]] or "").strip()[:60] or "Unknown"
+                revenue_by_category[category] += amount
+                revenue_by_region[region] += amount
+            if quantity is not None:
+                units += quantity
+                if product_column is not None:
+                    product = str(row[product_column] or "").strip()[:80] or "Unknown"
+                    quantity_by_product[product] += quantity
+            if customer_column is not None:
+                customer = str(row[customer_column] or "").strip()
+                if customer and customer.casefold() not in _AMBIGUOUS:
+                    customers.add(customer)
+            status = str(row[fields["shipping_status"]] or "").strip()[:60] or "Unknown"
+            shipping_statuses[status] += 1
+
+    if not valid_orders:
+        return None
+
+    row_count = table.num_rows
+    metrics = [
+        {"label": "Total revenue", "value": float(revenue)},
+        {"label": "Orders", "value": row_count},
+        {"label": "Unique customers", "value": len(customers)},
+        {"label": "Units sold", "value": float(units)},
+        {"label": "Average order value", "value": float(revenue / valid_orders)},
+    ]
+    charts = [
+        _chart(
+            "Monthly revenue",
+            fields["order_date"],
+            "Revenue",
+            sorted(revenue_by_month.items()),
+            chart_type="line",
+        ),
+        _chart(
+            "Revenue by category",
+            fields["category"],
+            "Revenue",
+            sorted(revenue_by_category.items(), key=lambda item: (-item[1], item[0])),
+            chart_type="horizontal_bar",
+        ),
+        _chart(
+            "Shipping status distribution",
+            fields["shipping_status"],
+            "Orders",
+            sorted(shipping_statuses.items(), key=lambda item: (-item[1], item[0])),
+            chart_type="donut",
+        ),
+    ]
+    charts.append(_chart(
+        "Units sold by product",
+        product_column,
+        "Units sold",
+        sorted(quantity_by_product.items(), key=lambda item: (-item[1], item[0])),
+        chart_type="bar",
+    ))
+
+    low, high = min(order_values), max(order_values)
+    bin_count = min(8, max(2, int(len(order_values) ** 0.5))) if low != high else 1
+    width = (high - low) / bin_count if bin_count > 1 else Decimal(1)
+    counts = [0] * bin_count
+    for value in order_values:
+        index = min(bin_count - 1, int((value - low) / width)) if bin_count > 1 else 0
+        counts[index] += 1
+    charts.append(_chart(
+        "Order value distribution",
+        fields["total_price"],
+        "Orders",
+        [
+            (f"{low + index * width:.2f}–{low + (index + 1) * width:.2f}", count)
+            for index, count in enumerate(counts)
+        ],
+        chart_type="histogram",
+    ))
+
+    summary = (
+        f"Analyzed {row_count} orders with {valid_orders} valid total-price values. "
+        "Revenue is the sum of Total Price; average order value uses orders with a valid total price."
+    )
     return metrics, charts, summary
 
 
@@ -474,10 +612,13 @@ def build_dashboard_report(source):
     table = source.table
     fields = {re.sub(r"[^a-z0-9]+", "_", field.strip().lower()).strip("_"): field for field in table.column_names}
     payment = _payment_report(table, fields)
-    if payment is None:
-        metrics, charts, summary = _generic_report(table, fields)
-    else:
+    commerce = _commerce_report(table, fields) if payment is None else None
+    if payment is not None:
         metrics, charts, summary = payment
+    elif commerce is not None:
+        metrics, charts, summary = commerce
+    else:
+        metrics, charts, summary = _generic_report(table, fields)
     return {
         "metrics": metrics, "charts": charts, "summary": summary,
         "provenance": {
@@ -487,13 +628,102 @@ def build_dashboard_report(source):
     }
 
 
+def _dashboard_field_types(table) -> dict[str, str]:
+    import pyarrow as pa
+
+    field_types: dict[str, str] = {}
+    for field in table.schema:
+        data_type = field.type
+        if pa.types.is_dictionary(data_type):
+            data_type = data_type.value_type
+        if pa.types.is_boolean(data_type):
+            field_types[field.name] = "boolean"
+        elif pa.types.is_integer(data_type):
+            field_types[field.name] = "integer"
+        elif pa.types.is_floating(data_type) or pa.types.is_decimal(data_type):
+            field_types[field.name] = "number"
+        elif pa.types.is_date(data_type):
+            field_types[field.name] = "date"
+        elif pa.types.is_timestamp(data_type):
+            field_types[field.name] = "datetime"
+        elif pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+            field_types[field.name] = "string"
+    return field_types
+
+
 def is_dashboard_generation_request(content: str, dataset_id: int | None) -> bool:
     return dataset_id is not None and _DASHBOARD_REQUEST.search(content) is not None
 
 
+def apply_dashboard_instructions(report, question, table):
+    title_match = _REQUESTED_TITLE.search(question)
+    title = next((value.strip() for value in title_match.groups() if value), None) if title_match else None
+    if title is not None and (len(title) > 255 or not title or any(ord(c) < 32 for c in title)):
+        raise ValueError("The requested dashboard title must contain 1 to 255 printable characters.")
+    chart_matches = list(_GROUPED_CHART.finditer(question))
+    chart_mentions = re.findall(r"\b(?:bar|line|pie|donut|scatter|area|histogram) charts?\b", question, re.I)
+    if chart_mentions and len(chart_mentions) != len(chart_matches):
+        raise ValueError("Specify each supported chart as a bar chart of total or average measure by dimension.")
+    if re.search(r"\b(?:filter(?:ed)?|excluding|where|format(?:ting)?|axis label|only include)\b", question, re.I):
+        raise ValueError("This dashboard workflow does not support the requested filters or formatting instructions.")
+    requested_metrics = re.search(r"\bshow\s+((?:total|average)\s+[^.\n]+?)(?=\s+with\s|[.!?]|$)", question, re.I)
+    if requested_metrics:
+        for requested in re.split(r"\s+and\s+|,\s*", requested_metrics[1].rstrip(" ,"), flags=re.I):
+            operation, separator, name = requested.strip().partition(" ")
+            if not separator or operation.lower() not in {"total", "average"}:
+                raise ValueError("Each dashboard metric must specify a total or average and an existing column.")
+            field = resolve_field(table, name)
+            label = field if field.lower().startswith(f"{operation.lower()} ") else f"{operation.title()} {field}"
+            value = measure(table, field, "sum" if operation.lower() == "total" else "average")[None]
+            if not any(item["label"] == label for item in report["metrics"]):
+                report["metrics"].append({"label": label, "value": float(value)})
+    if not chart_matches:
+        return title
+    charts = []
+    for kind, requested_aggregation, requested_measure, requested_dimension in (m.groups() for m in chart_matches):
+        dimension = resolve_field(table, requested_dimension)
+        field = resolve_field(table, requested_measure)
+        operation = "average" if requested_aggregation.lower().startswith(("average", "mean")) else "sum"
+        prefix = "Average" if operation == "average" else "Total"
+        label = field if field.lower().startswith(f"{prefix.lower()} ") else f"{prefix} {field}"
+        values = measure(table, field, operation, dimension)
+        if len(values) > 50:
+            raise ValueError(f'Column "{dimension}" has too many groups for this dashboard chart.')
+        pairs = [(str(key) if key is not None else "(Missing)", value) for key, value in values.items()]
+        chart = _chart(f"{label} by {dimension}", dimension, label,
+                       sorted(pairs, key=lambda pair: (-pair[1], pair[0])),
+                       chart_type=kind.lower().replace(" ", "_"))
+        chart["aggregation"] = operation
+        chart["source_measure"] = field
+        field_types = {**_dashboard_field_types(table), label: "number"}
+        if not build_visualization_candidates([chart], field_types):
+            raise ValueError(f'The requested chart "{chart["title"]}" is not valid for the selected table.')
+        charts.append(chart)
+    report["charts"] = charts
+    report["explicit_chart_instructions"] = True
+    return title
+
+
+def apply_dashboard_planning(report, planning):
+    if not report.get("explicit_chart_instructions"):
+        report["charts"] = planning.charts
+        report["layout"] = planning.layout
+    report["visualization_planning"] = {
+        "status": planning.status,
+        "fallback_used": planning.status in {"fallback", "partial"},
+        "adapter_status": planning.adapter_status,
+        "model": planning.model_name,
+        "provenance": planning.provenance,
+        "component_references": planning.component_references or [],
+        "issues": planning.issues or [],
+    }
+
+
 def automatic_chat_dashboard(content: str, dataset_id: int | None, file_id: int | None, *,
-                             owner: Principal, session_factory, dashboard_id: str) -> AgentOutcome | None:
-    if not _DASHBOARD_REQUEST.search(content):
+                             owner: Principal, session_factory, dashboard_id: str,
+                             conversation_id: int | None = None, presentation_runner=None,
+                             admitted_revision: bool = False) -> AgentOutcome | None:
+    if not admitted_revision and not _DASHBOARD_REQUEST.search(content):
         return None
     if dataset_id is None or file_id is None:
         if dataset_id is None:
@@ -508,14 +738,49 @@ def automatic_chat_dashboard(content: str, dataset_id: int | None, file_id: int 
                 MultiDatasetSourceRequest(alias="selected", dataset_id=dataset_id, file_id=file_id, table_index=0),
             ], owner, cleanup)
             report = build_dashboard_report(source)
+            requested_title = apply_dashboard_instructions(report, content, source.table)
+            plan_router = None
+            planning_failure_code = None
+            planner_enabled = visualization_planner_enabled()
+            if planner_enabled and presentation_runner is None:
+                try:
+                    plan_router = create_dashboard_planner_router()
+                except ProviderError as error:
+                    planning_failure_code = error.code
+            planning = (presentation_runner or plan_dashboard_visualizations)(
+                router=plan_router,
+                objective=content,
+                workflow_id=dashboard_id,
+                conversation_id=conversation_id,
+                engine_context={
+                    "status": "succeeded",
+                    "data": {
+                        "dataset_id": dataset_id,
+                        "file_id": file_id,
+                        "source_fingerprint": source.checksum,
+                        "result_type": "automatic_dashboard",
+                        "result_identity": dashboard_id,
+                    },
+                },
+                baseline_charts=report["charts"],
+                field_types=_dashboard_field_types(source.table),
+                enabled=planner_enabled,
+                failure_code=planning_failure_code,
+            )
+            apply_dashboard_planning(report, planning)
+    except ValueError as error:
+        return AgentOutcome(status="blocked", assistant_text=str(error), activities=(),
+                            structured_results=(), warnings=(), usage=UsageMetadata(),
+                            error_code="dashboard_instructions_invalid")
     except HTTPException as error:
         text = "This file exceeds the dashboard analysis limits. Try a smaller extract." if error.status_code == 413 else "I couldn’t read a verified table from this file. Open My Data and check that the file is ready."
         return AgentOutcome(status="blocked", assistant_text=text, activities=(), structured_results=(),
                             warnings=(), usage=UsageMetadata(), error_code="dashboard_source_unavailable")
-    title = "Dataset dashboard" if report["metrics"][0]["label"] == "Rows" else "Payments dashboard"
+    title = requested_title or ("Dataset dashboard" if report["metrics"][0]["label"] == "Rows" else "Payments dashboard")
     return AgentOutcome(
-        status="completed", assistant_text=f"I created your {title.lower()}. {report['summary']}",
-        activities=(), warnings=(), usage=UsageMetadata(),
+        status="completed", assistant_text=f"I created **{title}**. {report['summary']}",
+        activities=(), warnings=planning.warnings, usage=UsageMetadata(),
         structured_results=({"tool": "automatic_dashboard", "status": "succeeded", "summary": title,
+                             "warnings": list(planning.warnings),
                              "data": {**report, "dashboard_id": dashboard_id}},),
     )

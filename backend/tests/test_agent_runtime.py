@@ -67,6 +67,16 @@ class FakeHttpResponse:
     def iter_bytes(self):
         yield self.body
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self.iter_bytes():
+            yield chunk
+
 
 class FakeHttpClient:
     def __init__(self, response, **_kwargs):
@@ -82,6 +92,12 @@ class FakeHttpClient:
     def stream(self, method, url, json=None, headers=None):
         self.request = (method, url, json, headers)
         return self.response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
 
 
 class EmptyArguments(StrictArguments):
@@ -267,7 +283,7 @@ class AgentProviderTests(unittest.TestCase):
                 "eval_count": 2,
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             response = OllamaProvider(settings()).complete(
                 ModelRequest("fixture-model", (), (), 32)
             )
@@ -285,7 +301,7 @@ class AgentProviderTests(unittest.TestCase):
                 "eval_count": 7,
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             response = OllamaProvider(settings()).complete(
                 ModelRequest("fixture-model", (), (), 32)
             )
@@ -303,7 +319,7 @@ class AgentProviderTests(unittest.TestCase):
                 "done_reason": "stop",
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             response = OllamaProvider(settings()).complete(
                 ModelRequest("fixture-model", (), (), 32)
             )
@@ -353,7 +369,7 @@ class AgentProviderTests(unittest.TestCase):
             settings=configured,
             provider=OllamaProvider(configured),
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             completion = router.complete(
                 "orchestrator",
                 ModelRequest(
@@ -388,7 +404,7 @@ class AgentProviderTests(unittest.TestCase):
         configured = settings()
         self.assertIsNone(configured.num_ctx)
 
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             OllamaProvider(configured).complete(
                 ModelRequest(
                     "qwen3:8b",
@@ -412,7 +428,7 @@ class AgentProviderTests(unittest.TestCase):
             settings=settings(model="qwen3:8b"),
             provider=OllamaProvider(settings(model="qwen3:8b")),
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with patch.dict(
                 os.environ,
                 {"INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE": "qwen3:4b"},
@@ -436,7 +452,7 @@ class AgentProviderTests(unittest.TestCase):
             settings=configured,
             provider=OllamaProvider(configured),
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with patch.dict(
                 os.environ,
                 {"INSIGHTOS_LLM_MODEL_DATA_INTELLIGENCE": ""},
@@ -457,7 +473,7 @@ class AgentProviderTests(unittest.TestCase):
             })
         )
         qwen_settings = settings(model="qwen3:0.6b")
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             OllamaProvider(qwen_settings).complete(
                 ModelRequest("qwen3:0.6b", (), (), 32)
             )
@@ -479,7 +495,7 @@ class AgentProviderTests(unittest.TestCase):
             with self.subTest(has_thinking="thinking" in payload["message"]):
                 client = FakeHttpClient(FakeHttpResponse(payload))
                 with patch(
-                    "app.agent.providers.httpx2.Client",
+                    "app.agent.providers.httpx2.AsyncClient",
                     return_value=client,
                 ), self.assertRaises(ProviderError) as raised:
                     OllamaProvider(settings()).complete(
@@ -502,7 +518,7 @@ class AgentProviderTests(unittest.TestCase):
                 "done_reason": "stop",
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             response = OllamaProvider(settings()).complete(
                 ModelRequest("fixture-model", (), (), 32)
             )
@@ -529,7 +545,7 @@ class AgentProviderTests(unittest.TestCase):
             with self.subTest(expected_code=expected_code):
                 client = FakeHttpClient(response)
                 with patch(
-                    "app.agent.providers.httpx2.Client",
+                    "app.agent.providers.httpx2.AsyncClient",
                     return_value=client,
                 ), self.assertRaises(ProviderError) as raised:
                     OllamaProvider(settings()).complete(
@@ -554,7 +570,7 @@ class AgentProviderTests(unittest.TestCase):
                 "done_reason": "tool_calls",
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             response = OllamaProvider(settings()).complete(
                 ModelRequest(
                     "fixture-model",
@@ -588,7 +604,7 @@ class AgentProviderTests(unittest.TestCase):
                 name="list_projects",
             ),
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             OllamaProvider(settings()).complete(
                 ModelRequest("fixture-model", messages, (), 32)
             )
@@ -617,7 +633,7 @@ class AgentProviderTests(unittest.TestCase):
                 "done_reason": "stop",
             })
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             OllamaProvider(settings()).complete(
                 ModelRequest(
                     "fixture-model",
@@ -630,6 +646,8 @@ class AgentProviderTests(unittest.TestCase):
         self.assertEqual(client.request[2]["format"], "json")
 
     def test_ollama_generation_uses_task_timeout(self):
+        import asyncio
+
         client = FakeHttpClient(
             FakeHttpResponse({
                 "message": {"role": "assistant", "content": "Ready."},
@@ -637,9 +655,9 @@ class AgentProviderTests(unittest.TestCase):
             })
         )
         with patch(
-            "app.agent.providers.httpx2.Client",
+            "app.agent.providers.httpx2.AsyncClient",
             return_value=client,
-        ) as client_factory:
+        ), patch("app.agent.providers.asyncio.timeout", wraps=asyncio.timeout) as deadline:
             OllamaProvider(settings()).complete(
                 ModelRequest(
                     "fixture-model",
@@ -649,7 +667,8 @@ class AgentProviderTests(unittest.TestCase):
                     timeout_seconds=7.0,
                 )
             )
-        self.assertEqual(client_factory.call_args.kwargs["timeout"], 7.0)
+        self.assertGreater(deadline.call_args.args[0], 6.5)
+        self.assertLessEqual(deadline.call_args.args[0], 7.0)
 
     def test_ollama_health_requires_configured_model_in_runtime_model_list(self):
         available_client = FakeHttpClient(
@@ -664,7 +683,7 @@ class AgentProviderTests(unittest.TestCase):
             FakeHttpResponse({"version": "0.13.0"})
         )
         with patch(
-            "app.agent.providers.httpx2.Client",
+            "app.agent.providers.httpx2.AsyncClient",
             side_effect=[available_client, version_client],
         ):
             health = OllamaProvider(settings()).check_health()
@@ -686,7 +705,7 @@ class AgentProviderTests(unittest.TestCase):
 
         missing_client = FakeHttpClient(FakeHttpResponse({"models": []}))
         with patch(
-            "app.agent.providers.httpx2.Client",
+            "app.agent.providers.httpx2.AsyncClient",
             return_value=missing_client,
         ):
             health = OllamaProvider(settings()).check_health()
@@ -701,7 +720,7 @@ class AgentProviderTests(unittest.TestCase):
             streaming="unsupported",
             local_inference="supported",
         )
-        with patch("app.agent.providers.httpx2.Client") as client:
+        with patch("app.agent.providers.httpx2.AsyncClient") as client:
             with self.assertRaises(ProviderError) as tool_error:
                 provider.complete(
                     ModelRequest("fixture-model", (), ({"function": {}},), 32)
@@ -728,7 +747,7 @@ class AgentProviderTests(unittest.TestCase):
         for exception, expected_code in failures:
             with self.subTest(expected_code=expected_code):
                 with patch(
-                    "app.agent.providers.httpx2.Client",
+                    "app.agent.providers.httpx2.AsyncClient",
                     side_effect=exception,
                 ):
                     with self.assertRaises(ProviderError) as raised:
@@ -740,7 +759,7 @@ class AgentProviderTests(unittest.TestCase):
 
     def test_provider_rejects_malformed_json_responses(self):
         client = FakeHttpClient(FakeHttpResponse(b"not JSON"))
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with self.assertRaises(ProviderError) as raised:
                 OllamaProvider(settings()).complete(
                     ModelRequest("fixture-model", (), (), 32)
@@ -751,7 +770,7 @@ class AgentProviderTests(unittest.TestCase):
         client = FakeHttpClient(
             FakeHttpResponse({"secret": "provider response"}, status_code=401)
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with self.assertRaises(ProviderError) as raised:
                 OllamaProvider(settings()).complete(
                     ModelRequest("fixture-model", (), (), 32)
@@ -764,7 +783,7 @@ class AgentProviderTests(unittest.TestCase):
         client = FakeHttpClient(
             FakeHttpResponse(b" " * (1024 * 1024 + 1))
         )
-        with patch("app.agent.providers.httpx2.Client", return_value=client):
+        with patch("app.agent.providers.httpx2.AsyncClient", return_value=client):
             with self.assertRaises(ProviderError) as raised:
                 OllamaProvider(settings()).complete(
                     ModelRequest("fixture-model", (), (), 32)
@@ -1407,6 +1426,36 @@ class AgentProviderTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, "provider_unavailable")
         self.assertEqual(outcome.error_code, "provider_not_configured")
+
+    def test_account_model_cooldown_is_reported_instead_of_generic_evidence_error(self):
+        class CooldownContext:
+            def __enter__(self):
+                raise ProviderError(
+                    "account_model_cooldown",
+                    "Your account reached 24,000 model tokens. AI generation will be "
+                    "available in about 1 minute. Data tools are still available.",
+                )
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch(
+            "app.agent.model_router.account_generation",
+            return_value=CooldownContext(),
+        ):
+            outcome = execute_agent_request(
+                user_message="What conclusion can you draw from this dataset?",
+                history=[],
+                context={"dataset_id": 7},
+                account_owner_id=1,
+                settings=settings(),
+                provider=SequenceProvider([]),
+            )
+
+        self.assertEqual(outcome.status, "provider_unavailable")
+        self.assertEqual(outcome.error_code, "account_model_cooldown")
+        self.assertIn("24,000 model tokens", outcome.assistant_text)
+        self.assertIn("Data tools are still available", outcome.assistant_text)
 
 
 def test_engine_request_runs_through_specialist_graph_once():

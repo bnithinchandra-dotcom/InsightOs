@@ -6,6 +6,7 @@ const ACCEPTED_EXTENSIONS = new Set(ACCEPTED_FILES.split(','))
 export default function ConversationComposer({
   draft,
   sending,
+  submitDisabled = false,
   onDraftChange,
   onSubmit,
   contextControls,
@@ -13,6 +14,7 @@ export default function ConversationComposer({
   sourceLabel,
   onSourceChange,
   inputRef,
+  allowFileUpload = true,
 }) {
   const fileInput = useRef(null)
   const addDataButton = useRef(null)
@@ -66,7 +68,7 @@ export default function ConversationComposer({
   function handleDrop(event) {
     event.preventDefault()
     setDragging(false)
-    chooseFile(event.dataTransfer.files?.[0])
+    if (allowFileUpload) chooseFile(event.dataTransfer.files?.[0])
   }
 
   function handleKeyDown(event) {
@@ -80,7 +82,7 @@ export default function ConversationComposer({
     <form
       className={`conversation-composer ${dragging ? 'is-dragging' : ''}`}
       onSubmit={onSubmit}
-      onDragEnter={(event) => { event.preventDefault(); setDragging(true) }}
+      onDragEnter={(event) => { event.preventDefault(); if (allowFileUpload) setDragging(true) }}
       onDragOver={(event) => event.preventDefault()}
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false)
@@ -148,7 +150,7 @@ export default function ConversationComposer({
             type="submit"
             aria-label={sending ? 'Sending message' : 'Send message'}
             title={sending ? 'Sending message' : 'Send message'}
-            disabled={!draft.trim() || sending}
+            disabled={!draft.trim() || sending || submitDisabled}
           >
             {sending ? (
               <span className="composer-send-spinner" aria-hidden="true" />
@@ -167,6 +169,7 @@ export default function ConversationComposer({
             <button type="button" className="text-button" onClick={closeSources} aria-label="Close data sources">×</button>
           </div>
           <div className="composer-source-grid">
+            {allowFileUpload && <>
             <button type="button" className="composer-source-card" onClick={() => openFilePicker('.xlsx')}>
               <span className="composer-source-icon source-excel" aria-hidden="true">X</span>
               <strong>Excel workbook</strong>
@@ -177,6 +180,7 @@ export default function ConversationComposer({
               <strong>CSV or other file</strong>
               <small>CSV, JSON, TSV, Parquet, XML</small>
             </button>
+            </>}
             {contextControls && (
               <button type="button" className="composer-source-card" aria-expanded={showDatasets}
                 onClick={() => { setShowPaste(false); setShowDatasets(!showDatasets) }}>

@@ -11,7 +11,7 @@
       "accessibility":"State the current value, units, target, and direction in text."
     },
     {
-      "id":"ranked_bar","display_name":"Ranked Bar","category":"comparison","analytical_purposes":["ranking","comparison"],
+      "id":"ranked_bar","display_name":"Ranked Bar","category":"comparison","frontend_renderer":"horizontal_bar","analytical_purposes":["ranking","comparison"],
       "encodings":{"required":["category","measure"],"optional":["color"]},
       "accepted_types":{"category":["string","category"],"measure":["integer","number"],"color":["string","category"]},
       "cardinality":{"category":{"min":2,"max":30},"measure":{"min":1,"max":1}},
@@ -20,7 +20,7 @@
       "accessibility":"Use direct labels, patterns where needed, and a textual ranking."
     },
     {
-      "id":"grouped_bar","display_name":"Grouped Bar","category":"comparison","analytical_purposes":["comparison","series_comparison"],
+      "id":"grouped_bar","display_name":"Grouped Bar","category":"comparison","frontend_renderer":"bar","analytical_purposes":["comparison","series_comparison"],
       "encodings":{"required":["category","measure","series"],"optional":["color"]},
       "accepted_types":{"category":["string","category"],"measure":["integer","number"],"series":["string","category"],"color":["string","category"]},
       "cardinality":{"category":{"min":2,"max":20},"series":{"min":2,"max":8},"measure":{"min":1,"max":1}},
@@ -29,7 +29,7 @@
       "accessibility":"Provide legend text, direct labels, and keyboard-readable values."
     },
     {
-      "id":"line_chart","display_name":"Line Chart","category":"time_series","analytical_purposes":["trend","time_series"],
+      "id":"line_chart","display_name":"Line Chart","category":"time_series","frontend_renderer":"line","analytical_purposes":["trend","time_series"],
       "encodings":{"required":["time","measure"],"optional":["series"]},
       "accepted_types":{"time":["date","datetime"],"measure":["integer","number"],"series":["string","category"]},
       "cardinality":{"time":{"min":3,"max":3650},"measure":{"min":1,"max":1},"series":{"min":1,"max":8}},
@@ -47,7 +47,7 @@
       "accessibility":"Use direct labels or a text table and describe trends."
     },
     {
-      "id":"donut_chart","display_name":"Donut Chart","category":"composition","analytical_purposes":["part_to_whole"],
+      "id":"donut_chart","display_name":"Donut Chart","category":"composition","frontend_renderer":"donut","analytical_purposes":["part_to_whole"],
       "encodings":{"required":["category","measure"],"optional":[]},
       "accepted_types":{"category":["string","category"],"measure":["integer","number"]},
       "cardinality":{"category":{"min":2,"max":6},"measure":{"min":1,"max":1}},
@@ -56,7 +56,7 @@
       "accessibility":"Include percentages and values in text; do not rely on color alone."
     },
     {
-      "id":"stacked_bar","display_name":"Stacked Bar","category":"composition","analytical_purposes":["composition","part_to_whole"],
+      "id":"stacked_bar","display_name":"Stacked Bar","category":"composition","frontend_renderer":"stacked_bar","analytical_purposes":["composition","part_to_whole"],
       "encodings":{"required":["category","measure","series"],"optional":[]},
       "accepted_types":{"category":["string","category"],"measure":["integer","number"],"series":["string","category"]},
       "cardinality":{"category":{"min":2,"max":30},"series":{"min":2,"max":12},"measure":{"min":1,"max":1}},
@@ -65,7 +65,7 @@
       "accessibility":"Use direct labels and patterns; provide series totals."
     },
     {
-      "id":"histogram","display_name":"Histogram","category":"distribution","analytical_purposes":["distribution"],
+      "id":"histogram","display_name":"Histogram","category":"distribution","frontend_renderer":"histogram","analytical_purposes":["distribution"],
       "encodings":{"required":["measure"],"optional":["bins"]},
       "accepted_types":{"measure":["integer","number"],"bins":["integer"]},
       "cardinality":{"measure":{"min":1,"max":1},"bins":{"min":3,"max":100}},
@@ -83,10 +83,11 @@
       "accessibility":"Report median, quartiles, range, sample size, and outliers."
     },
     {
-      "id":"scatter_plot","display_name":"Scatter Plot","category":"relationship","analytical_purposes":["correlation","relationship"],
+      "id":"scatter_plot","display_name":"Scatter Plot","category":"relationship","frontend_renderer":"scatter","analytical_purposes":["correlation","relationship"],
       "encodings":{"required":["x_measure","y_measure"],"optional":["color","size"]},
       "accepted_types":{"x_measure":["integer","number"],"y_measure":["integer","number"],"color":["string","category"],"size":["integer","number"]},
       "cardinality":{"x_measure":{"min":1,"max":1},"y_measure":{"min":1,"max":1},"size":{"min":0,"max":1}},
+      "data_limits":{"points":{"max":200}},
       "configuration_options":{"trend_line":{"type":"boolean","allowed_values":[true,false]},"point_size":{"type":"integer","allowed_values":[4,6,8,10,12]}},
       "limitations":["Overplotting reduces meaning at large scales"],"inappropriate_uses":["One numeric field and one category without a second numeric measure"],"fallback":"table",
       "accessibility":"Provide axes, sample count, and a textual relationship summary."
@@ -137,7 +138,7 @@
       "accessibility":"Expose row and column headers and provide text equivalents."
     },
     {
-      "id":"heatmap","display_name":"Heatmap","category":"relationship","analytical_purposes":["two_dimensional_intensity","correlation_matrix"],
+      "id":"heatmap","display_name":"Heatmap","category":"relationship","frontend_renderer":"heatmap","analytical_purposes":["two_dimensional_intensity","correlation_matrix"],
       "encodings":{"required":["x","y","measure"],"optional":[]},
       "accepted_types":{"x":["string","category","date","datetime"],"y":["string","category","date","datetime"],"measure":["integer","number"]},
       "cardinality":{"x":{"min":2,"max":50},"y":{"min":2,"max":50},"measure":{"min":1,"max":1}},

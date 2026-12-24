@@ -550,6 +550,32 @@ button.composer-source-card:focus-visible {
   font-weight: 600;
 }
 
+:is(.adaptive-artifact, .dashboard-report) .canvas-metrics > div {
+  gap: 7px;
+  padding: 14px 16px;
+  border-top: 2px solid var(--dashboard-chart-color, #2563eb);
+  border-radius: 8px;
+  background: var(--dashboard-card-bg, var(--bg-surface));
+  overflow-wrap: anywhere;
+}
+
+:is(.adaptive-artifact, .dashboard-report) .canvas-metrics dt {
+  color: var(--text-secondary);
+  font-weight: 550;
+}
+
+:is(.adaptive-artifact, .dashboard-report) .canvas-metrics dt + dd {
+  font: 600 clamp(22px, 3vw, 32px)/1.1 var(--font-heading);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+}
+
+.canvas-metrics .dashboard-kpi-comparison,
+.canvas-metrics .dashboard-kpi-progress {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .provider-dot {
   width: 7px;
   height: 7px;
@@ -2374,13 +2400,16 @@ button.composer-source-card:focus-visible {
 
 .sidebar-new-conversation {
   margin-top: 6px;
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
-.sidebar-new-conversation:hover,
+.sidebar-new-conversation:hover {
+  background: var(--accent-strong);
+}
+
 .sidebar-history-toggle:hover,
 .sidebar-history-section.is-open .sidebar-history-toggle {
   border-color: var(--accent-line);
@@ -2550,5 +2579,79 @@ button.composer-source-card:focus-visible {
 @media (max-width: 700px) {
   .sidebar.open {
     overflow-y: auto;
+  }
+}
+
+.brand strong {
+  font-family: var(--font-heading);
+  font-size: 19px;
+  letter-spacing: -0.045em;
+}
+
+.page-header {
+  padding-bottom: clamp(14px, 2vw, 24px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.page-header h1 {
+  font-size: clamp(28px, 3vw, 40px);
+  line-height: 1.08;
+}
+
+.assistant-welcome .assistant-hero,
+.assistant-welcome .assistant-example-goals {
+  width: min(100%, 660px);
+  text-align: start;
+}
+
+.assistant-welcome .assistant-hero {
+  padding-inline-start: clamp(14px, 2vw, 24px);
+  border-inline-start: 2px solid var(--accent-line);
+}
+
+.assistant-hero-mark {
+  box-shadow: none;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.assistant-hero h1 {
+  font-size: clamp(30px, 3.8vw, 50px);
+  text-wrap: balance;
+}
+
+.assistant-hero .assistant-welcome-description {
+  margin-inline: 0;
+  max-width: 54ch;
+  color: var(--text-secondary);
+}
+
+.assistant-welcome .example-goal-chip {
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-primary);
+  background: linear-gradient(125deg, var(--bg-elevated), var(--bg-surface));
+}
+
+.assistant-welcome .example-goal-chip::after {
+  content: "";
+  flex: 0 0 6px;
+  height: 6px;
+  border-block-start: 1.5px solid var(--accent-text);
+  border-inline-end: 1.5px solid var(--accent-text);
+  transform: rotate(45deg);
+}
+
+.conversation-composer[aria-label="Message the assistant"]:focus-within {
+  border-color: var(--accent-text);
+}
+
+@media (max-width: 480px) {
+  .assistant-welcome .assistant-example-goals {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .assistant-welcome .example-goal-chip {
+    font-size: 13px;
   }
 }

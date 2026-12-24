@@ -19,6 +19,7 @@ __pycache__/
 .coverage
 htmlcov/
 .venv/
+.venv*/
 venv/
 env/
 
@@ -81,3 +82,7 @@ playwright-report/
 site/
 
 # Local InsightOS runtime files
+/_preservation/
+/Insightos Datasets/
+**/.api_target/
+consolidation/*.zip

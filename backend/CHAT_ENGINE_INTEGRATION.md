@@ -177,3 +177,15 @@ checked during recovery before the specialist can use it.
   guarantees to the underlying HTTP endpoints. The chat tool path performs an
   owner-checked file lookup before dispatch, but direct API authorization and
   broader tenant isolation remain separate work.
+
+## Persistent dataset sources
+
+A dataset conversation records its selected file in `conversations.selected_file_id` and its selection version in `conversations.selected_file_version`. The existing conversation owner, project, and dataset establish the authorization scope. Migration `a8b3c2d1e4f5` adds a nullable file foreign key with `ON DELETE SET NULL` and an initial version of 1. New explicit selections start at version 2. The migration preserves conversation history and leaves older unbound conversations available for an explicit selection.
+
+- `POST /api/v1/chat/conversations` accepts `file_id` alongside the dataset for a new conversation.
+- `GET /api/v1/chat/conversations/{id}/source` returns the selected file, its version, and one of `selected`, `unselected`, `unavailable`, or `unauthorized`. Conversation detail includes the current validated file ID and version.
+- `PUT /api/v1/chat/conversations/{id}/source` accepts `file_id` and an optional `expected_version`. The dataset workspace always supplies the version. PostgreSQL serializes writes on the conversation row. A stale version returns HTTP 409 so the client can fetch the authoritative selection.
+- `POST /api/v1/chat/conversations/{id}/messages` accepts `file_id`, `source_version`, and `request_id`. For new dataset requests the server checks the supplied source against the saved choice and stores the validated file in the workflow and LangGraph checkpoint. The source-update endpoint can change the conversation selection while that workflow continues against its admitted file.
+- Replaying the same request ID and payload resolves the existing workflow before the server checks the current conversation selection. The UI retains a failed submission for explicit retry after reconnect or reload. A new operation receives a new request ID. Cleaning previews include the durable workflow ID in their fingerprint. The preview, confirmation, execution, and derived artifact use that same fingerprint.
+
+The selector reconciles with the server when opening a saved conversation, returning focus, reconnecting, and periodically while the conversation is open. A derived artifact must have a verified parent file and completed preprocessing record in the same dataset. The workspace disables entries with unresolved cleaning lineage. A legacy dataset request without a version can still use the sole eligible file if the conversation has never had an explicit selection.

@@ -26,17 +26,24 @@ from app.agent.preparation import (
 )
 from app.agent.specialist_agents import (
     AnalyticsDecision,
+    AnalyticsInterpretation,
+    AnalyticsInterpretationInput,
     DataIntelligenceResult,
     PresentationResult,
     SpecialistAgentError,
     SpecialistHandoff,
     build_specialist_handoff,
     run_analytics_decision,
+    run_analytics_interpretation,
+    operation_objective_findings,
+    validate_requested_eda_relevance,
+    operation_requested_metrics,
     run_data_intelligence,
     run_presentation,
     verified_schema_summary,
 )
 from app.agent.tools import ToolRegistry
+from app.provenance import validate_provenance
 
 logger = logging.getLogger(__name__)
 MAX_GRAPH_STATE_BYTES = 256 * 1024
@@ -69,6 +76,9 @@ class SpecialistGraphState(TypedDict, total=False):
     validation_response: str
     validation_structured_results: list[dict[str, Any]]
     validation_result: dict[str, Any]
+    analytics_interpretation: dict[str, Any]
+    analytics_interpretation_fallback: bool
+    analytics_interpretation_task_reference: str
     presentation_result: dict[str, Any]
     presentation_model: str
     presentation_task_reference: str
@@ -79,7 +89,29 @@ class SpecialistGraphState(TypedDict, total=False):
     final_response: dict[str, Any]
 
 
-RequestOrchestrationState = SpecialistGraphState
+class RequestOrchestrationState(TypedDict, total=False):
+    """Legacy ephemeral callback adapter; never accepted for durable checkpoints."""
+    workflow_id: str
+    conversation_id: int | None
+    owner_id: int
+    user_message_id: int
+    dataset_id: int | None
+    file_id: int | None
+    workflow_stage: str
+    clarification_status: Literal["none", "pending"]
+    approval_status: Literal["none", "pending"]
+    user_request: str
+    history: list[dict[str, Any]]
+    pending_clarification: dict[str, Any] | None
+    dashboard_context: str | None
+    everyday_enabled: bool
+    route: Literal["everyday_chat", "data_intelligence"]
+    execution_status: str
+    error_code: str
+    error_message: str
+    node_metadata: dict[str, dict[str, Any]]
+    final_response: dict[str, Any]
+    outcome: Any
 
 
 class _GraphInput(BaseModel):
@@ -361,6 +393,7 @@ def build_specialist_graph(
     *,
     services: SpecialistGraphServices,
     checkpointer: Any | None = None,
+    stop_before: list[str] | None = None,
 ) -> Any:
     """Build the specialist workflow using InsightOS specialists and task scheduler."""
     _ensure_checkpointer_available(checkpointer)
@@ -646,7 +679,7 @@ def build_specialist_graph(
                     analytics_outputs=state.get("prior_analytics_outputs", []),
                 )
             try:
-                preparation = preparation_future.result(timeout=30)
+                preparation = preparation_future.result(timeout=330)
             except FutureTimeoutError:
                 preparation_future.cancel()
                 raise SpecialistAgentError(
@@ -1024,6 +1057,199 @@ def build_specialist_graph(
             ),
         }
 
+    def analytics_interpretation(state: SpecialistGraphState) -> SpecialistGraphState:
+        started = time.monotonic()
+        payload = state["engine_result"]
+        task = state["engine_task_reference"]
+        data = payload.get("data")
+        available = []
+        try:
+            if (
+                payload.get("status") != "succeeded"
+                or state.get("engine_result_reference") != task
+                or not isinstance(data, dict)
+            ):
+                raise ValueError("Missing deterministic execution evidence.")
+            dataset_id, file_id = state["dataset_id"], state["source_scope"]["file_id"]
+            fingerprint = state["source_fingerprint"]
+            operation = state["operation_type"]
+            if operation == "run_eda_analysis":
+                if (
+                    type(data.get("id")) is not int
+                    or data["id"] <= 0
+                    or data.get("status") not in {"Completed", "PartiallyCompleted"}
+                ):
+                    raise ValueError("Missing persisted EDA identity.")
+                result = data["result"]
+                source = result["source"]
+                provenance = validate_provenance(result["provenance"])
+                if (
+                    result["status"] not in {"completed", "partially_completed"}
+                    or (data["dataset_id"], data["file_id"]) != (dataset_id, file_id)
+                    or (source["dataset_id"], source["file_id"]) != (dataset_id, file_id)
+                    or result["configuration_sha256"] != data["configuration_sha256"]
+                    or provenance["configuration_sha256"] != data["configuration_sha256"]
+                    or provenance["verification"]["status"] != "verified"
+                    or provenance["operation_type"] != f"eda:{result['analysis_type']}"
+                    or provenance["status"] not in {"completed", "partial"}
+                    or not source["artifact_sha256"]
+                ):
+                    raise ValueError("EDA scope or configuration changed.")
+                checksums = {
+                    (item.get("kind"), item.get("sha256"))
+                    for item in provenance["inputs"]
+                    if (item.get("dataset_id"), item.get("file_id")) == (dataset_id, file_id)
+                }
+                if not {("source", fingerprint), ("normalized_parquet", source["artifact_sha256"])} <= checksums:
+                    raise ValueError("EDA provenance does not match the authorized source.")
+                references = [
+                    {
+                        "type": "eda_analysis",
+                        "id": data["id"],
+                        "dataset_id": dataset_id,
+                        "file_id": file_id,
+                        "execution_id": task,
+                    }
+                ]
+                parameters = {"stage": "interpretation", "analysis_id": data["id"]}
+            elif operation == "run_quality_analysis":
+                report = data.get("quality_report")
+                if (
+                    data.get("status") not in {"Completed", "PartiallyCompleted"}
+                    or not isinstance(report, dict)
+                    or (data.get("dataset_id"), data.get("file_id")) != (dataset_id, file_id)
+                    or report.get("analysis", {}).get("source_sha256") != fingerprint
+                    or report.get("analysis", {}).get("analysis_key") != data.get("analysis_key")
+                    or report.get("provenance", {}).get("verification", {}).get("status") != "verified"
+                    or report.get("provenance", {}).get("operation_type") != "quality_analysis"
+                    or report.get("provenance", {}).get("status") not in {"completed", "partial"}
+                ):
+                    raise ValueError("Quality scope or provenance changed.")
+                result = report
+                references = [
+                    {
+                        "type": "quality_report",
+                        "analysis_key": data.get("analysis_key"),
+                        "dataset_id": dataset_id,
+                        "file_id": file_id,
+                        "execution_id": task,
+                    }
+                ]
+                parameters = {
+                    "stage": "interpretation",
+                    "analysis_key": data.get("analysis_key"),
+                }
+            elif operation == "run_monthly_forecast":
+                if (
+                    data.get("status") != "completed"
+                    or (data.get("dataset_id"), data.get("file_id")) != (dataset_id, file_id)
+                    or data.get("source_fingerprint") != fingerprint
+                    or not isinstance(data.get("forecast"), list)
+                    or not isinstance(data.get("evaluation"), dict)
+                ):
+                    raise ValueError("Forecast scope or result changed.")
+                result = data
+                references = [
+                    {
+                        "type": "forecast_result",
+                        "workflow_id": data.get("workflow_id"),
+                        "dataset_id": dataset_id,
+                        "file_id": file_id,
+                        "execution_id": task,
+                    }
+                ]
+                parameters = {
+                    "stage": "interpretation",
+                    "workflow_id": data.get("workflow_id"),
+                }
+            else:
+                raise ValueError("Unsupported interpretation operation.")
+            current = services.registry.prepare_engine_inspection(
+                operation, state["arguments"],
+                context={**services.request_context, "workflow_id": state["workflow_id"],
+                         "user_message": state["user_request"]},
+            )
+            if current.status != "succeeded" or not isinstance(current.data, dict) or (
+                current.data.get("dataset_id"), current.data.get("file_id"),
+                current.data.get("source_fingerprint")
+            ) != (dataset_id, file_id, fingerprint):
+                raise ValueError("EDA source is no longer current.")
+            evidence = AnalyticsInterpretationInput(
+                execution_id=task,
+                operation=operation,
+                dataset_id=dataset_id,
+                file_id=file_id,
+                source_fingerprint=fingerprint,
+                result=result,
+            )
+            validated_findings = operation_objective_findings(operation, result, state["user_request"])
+            if operation == "run_eda_analysis":
+                validate_requested_eda_relevance(state["user_request"], validated_findings)
+            available = validated_findings
+            handoff, _, task_key = _schedule_specialist(
+                services, state=state, role="analytics_modelling", operation=operation,
+                runner=lambda: run_analytics_interpretation(
+                    services.router, objective=state["user_request"], workflow_id=state["workflow_id"],
+                    conversation_id=state.get("conversation_id"), evidence=evidence, references=references,
+                ),
+                dependency_task_ids=[task],
+                input_material={"stage": "interpretation", "execution_id": task, "result": result},
+                parameters=parameters,
+                source_fingerprint=fingerprint,
+                artifact_references=references,
+            )
+            interpretation = AnalyticsInterpretation.model_validate(handoff["output"])
+            selected = interpretation.finding_ids
+            if (
+                len(set(selected)) != len(selected)
+                or (
+                    operation_requested_metrics(operation, state["user_request"])
+                    and set(selected) != set(range(len(available)))
+                )
+                or any(i < 0 or i >= len(available) for i in selected)
+                or interpretation.findings != [available[i] for i in selected]
+                or interpretation.evidence_references != references
+            ):
+                raise ValueError("Scheduled interpretation differs from the current execution evidence.")
+        except (KeyError, TypeError, ValueError, SpecialistAgentError):
+            fallback = {"node_metadata": _record_node(
+                state, node="analytics_interpretation", status="partial", started=started,
+                error_code="analytics_interpretation_unavailable",
+            )}
+            if available:
+                findings = available[:8]
+                fallback["analytics_interpretation"] = AnalyticsInterpretation(
+                    contract_version=1, finding_ids=list(range(len(findings))),
+                    findings=findings, evidence_references=references,
+                ).model_dump(mode="json")
+                fallback["analytics_interpretation_fallback"] = True
+            return fallback
+        return {
+            "analytics_interpretation": interpretation.model_dump(mode="json"),
+            "analytics_interpretation_task_reference": task_key or "",
+            "node_metadata": _record_node(
+                state, node="analytics_interpretation", status="completed", started=started,
+                task_reference=task_key,
+            ),
+        }
+
+    def after_claim_validation(state: SpecialistGraphState) -> str:
+        if state.get("validation_result", {}).get("status") != "passed":
+            return END
+        data = state.get("engine_result", {}).get("data")
+        operation = state.get("operation_type")
+        if operation == "run_eda_analysis" and isinstance(data, dict):
+            result = data.get("result")
+            if isinstance(result, dict) and "provenance" in result:
+                return "analytics_interpretation"
+        if operation == "run_quality_analysis" and isinstance(data, dict):
+            if isinstance(data.get("quality_report"), dict):
+                return "analytics_interpretation"
+        if operation == "run_monthly_forecast" and isinstance(data, dict):
+            if isinstance(data.get("forecast"), list) and isinstance(data.get("evaluation"), dict):
+                return "analytics_interpretation"
+        return "presentation_specialist"
+
     def presentation_specialist(state: SpecialistGraphState) -> SpecialistGraphState:
         started = time.monotonic()
         if services.pause_before_presentation:
@@ -1085,6 +1311,8 @@ def build_specialist_graph(
                 state["analytics_task_reference"],
                 state["engine_task_reference"],
             ]
+            if state.get("analytics_interpretation_task_reference"):
+                dependencies.append(state["analytics_interpretation_task_reference"])
             operation = state["operation_type"]
             operation_fingerprint = hashlib.sha256(
                 json.dumps(
@@ -1108,12 +1336,21 @@ def build_specialist_graph(
                     data_intelligence=data_output.model_dump(mode="json"),
                     engine_result=engine_result,
                     allowed_references=allowed_references,
+                    analytics_interpretation=state.get("analytics_interpretation"),
+                    verified_provenance={
+                        "dataset_id": state["dataset_id"],
+                        "file_id": state["source_scope"]["file_id"],
+                        "source_fingerprint": state["source_fingerprint"],
+                        "result_type": state["operation_type"],
+                        "result_identity": state["workflow_id"],
+                    },
                 ),
                 dependency_task_ids=dependencies,
                 input_material={
                     "objective": state["user_request"],
                     "data_intelligence": data_output.model_dump(mode="json"),
                     "engine_result": engine_result,
+                    "analytics_interpretation": state.get("analytics_interpretation"),
                 },
                 parameters={
                     "dataset_id": state["dataset_id"],
@@ -1136,21 +1373,31 @@ def build_specialist_graph(
             )
             presentation = PresentationResult.model_validate(handoff["output"])
         except SpecialistAgentError as error:
-            return _failure(
-                state,
-                node="presentation_specialist",
-                code=error.code,
-                message=error.message,
+            presentation = PresentationResult(
+                contract_version=1,
                 status="partial",
+                summary=(
+                    "The Presentation Specialist was unavailable; verified engine "
+                    "results and evidence are preserved below."
+                ),
+                evidence_references=allowed_references,
+                visualization_planning_status="fallback",
             )
+            model_name = "deterministic-fallback"
+            task_key = None
         except (TypeError, ValueError, ValidationError, OverflowError):
-            return _failure(
-                state,
-                node="presentation_specialist",
-                code="presentation_result_invalid",
-                message="The Presentation Specialist output failed its typed contract.",
+            presentation = PresentationResult(
+                contract_version=1,
                 status="partial",
+                summary=(
+                    "The Presentation Specialist output was invalid; verified engine "
+                    "results and evidence are preserved below."
+                ),
+                evidence_references=allowed_references,
+                visualization_planning_status="fallback",
             )
+            model_name = "deterministic-fallback"
+            task_key = None
         if presentation.status not in {"completed", "partial"}:
             return _failure(
                 state,
@@ -1159,7 +1406,9 @@ def build_specialist_graph(
                 message="The Presentation Specialist did not produce a usable presentation.",
                 status="partial",
             )
-        final_status = "completed" if presentation.status == "completed" else "partial"
+        final_status = "completed" if (
+            presentation.status == "completed" and not state.get("analytics_interpretation_fallback")
+        ) else "partial"
         result: SpecialistGraphState = {
             "presentation_result": presentation.model_dump(mode="json"),
             "presentation_model": model_name,
@@ -1194,6 +1443,7 @@ def build_specialist_graph(
     builder.add_node("execution_gate", execution_gate)
     builder.add_node("deterministic_bi_engine", deterministic_bi_engine)
     builder.add_node("claim_and_evidence_validation", claim_and_evidence_validation)
+    builder.add_node("analytics_interpretation", analytics_interpretation)
     builder.add_node("presentation_specialist", presentation_specialist)
 
     builder.add_edge(START, "validate_input")
@@ -1229,25 +1479,37 @@ def build_specialist_graph(
     )
     builder.add_conditional_edges(
         "claim_and_evidence_validation",
-        lambda state: "presentation_specialist"
-        if state.get("validation_result", {}).get("status") == "passed"
-        else END,
+        after_claim_validation,
+        ["analytics_interpretation", "presentation_specialist", END],
     )
+    builder.add_edge("analytics_interpretation", "presentation_specialist")
     builder.add_edge("presentation_specialist", END)
-    return builder.compile(checkpointer=checkpointer)
+    return builder.compile(checkpointer=checkpointer, interrupt_before=stop_before)
 
 
 def build_request_orchestration_graph(
     *,
     checkpointer: Any | None = None,
     specialist_graph: Any | None = None,
+    route_classifier: Callable[..., bool] | None = None,
+    everyday_chat_executor: Callable[[RequestOrchestrationState], Any] | None = None,
+    data_intelligence_executor: Callable[[RequestOrchestrationState], Any] | None = None,
+    outcome_validator: Callable[[RequestOrchestrationState], bool] | None = None,
+    services: Any | None = None,
 ) -> Any:
-    """Build the request graph scaffold; live request-path integration is separate."""
-    _ensure_checkpointer_available(checkpointer)
-    graph = specialist_graph
-    builder = StateGraph(SpecialistGraphState)
+    """Build the durable controller, or the legacy non-durable adapter for callers.
 
-    def validate_request(state: SpecialistGraphState) -> SpecialistGraphState:
+    Supported PostgreSQL HTTP admission supplies services; legacy callback callers
+    remain compatible while migrating off the non-durable runtime API.
+    """
+    if services is not None:
+        from app.agent.request_workflow import build_durable_request_graph
+        return build_durable_request_graph(services=services, checkpointer=checkpointer)
+    if checkpointer is not None:
+        raise ValueError("Request checkpointing requires the serializable reference-based workflow services.")
+    builder = StateGraph(RequestOrchestrationState)
+
+    def validate_request(state: RequestOrchestrationState) -> RequestOrchestrationState:
         user_request = state.get("user_request")
         if not isinstance(user_request, str) or not user_request.strip():
             return _failure(
@@ -1257,13 +1519,55 @@ def build_request_orchestration_graph(
                 message="A non-empty user request is required.",
                 status="blocked",
             )
-        return {"execution_status": "ready"}
+        return {"execution_status": "ready", "workflow_stage": "validated"}
+
+    def select_request_route(
+        state: RequestOrchestrationState,
+    ) -> RequestOrchestrationState:
+        if (
+            state.get("everyday_enabled") is True
+            and route_classifier is not None
+            and route_classifier(
+                state["user_request"],
+                state.get("history", []),
+                pending_clarification=state.get("pending_clarification"),
+                dashboard_context=state.get("dashboard_context"),
+                dataset_id=state.get("dataset_id"),
+            )
+        ):
+            return {"route": "everyday_chat", "workflow_stage": "classified"}
+        return {"route": "data_intelligence", "workflow_stage": "classified"}
+
+    def run_everyday_chat(
+        state: RequestOrchestrationState,
+    ) -> RequestOrchestrationState:
+        if everyday_chat_executor is None:
+            return _failure(
+                state,
+                node="everyday_chat",
+                code="everyday_chat_not_configured",
+                message="The request graph has no everyday chat executor configured.",
+                status="blocked",
+            )
+        outcome = everyday_chat_executor(state)
+        return {
+            "outcome": outcome,
+            "execution_status": getattr(outcome, "status", "invalid"),
+            "error_code": getattr(outcome, "error_code", None),
+        }
 
     def invoke_specialist(
-        state: SpecialistGraphState,
+        state: RequestOrchestrationState,
         config: RunnableConfig,
-    ) -> SpecialistGraphState:
-        if graph is None:
+    ) -> RequestOrchestrationState:
+        if data_intelligence_executor is not None:
+            outcome = data_intelligence_executor(state)
+            return {
+                "outcome": outcome,
+                "execution_status": getattr(outcome, "status", "invalid"),
+                "error_code": getattr(outcome, "error_code", None),
+            }
+        if specialist_graph is None:
             return _failure(
                 state,
                 node="specialist_graph",
@@ -1278,21 +1582,86 @@ def build_request_orchestration_graph(
             "recursion_limit": 10,
             "configurable": configurable,
         }
-        return graph.invoke(state, config=specialist_config)
+        return specialist_graph.invoke(state, config=specialist_config)
 
+    def validate_final_response(state: RequestOrchestrationState) -> RequestOrchestrationState:
+        status = state.get("execution_status")
+        outcome = state.get("outcome")
+        # Never interpret an absent/unknown executor status as successful execution.
+        valid_statuses = {
+            "completed", "partial", "failed", "blocked", "unsupported",
+            "provider_unavailable", "cancelled",
+        }
+        invalid = status not in valid_statuses
+        if outcome is not None:
+            invalid = invalid or getattr(outcome, "status", None) not in valid_statuses
+        if outcome_validator is not None:
+            invalid = invalid or not outcome_validator(state)
+        if invalid:
+            return _failure(
+                state, node="validate_final_response", code="request_outcome_invalid",
+                message="The request executor returned an invalid final outcome.",
+            )
+        pending = any(
+            isinstance(item, dict)
+            and item.get("type") == "pending_clarification"
+            and item.get("status") == "pending"
+            for item in getattr(outcome, "structured_results", ())
+        )
+        approval_pending = any(
+            isinstance(item, dict)
+            and item.get("tool") == "cleaning_plan"
+            and item.get("status") == "succeeded"
+            and isinstance(item.get("data"), dict)
+            and item["data"].get("status") == "Requested"
+            for item in getattr(outcome, "structured_results", ())
+        )
+        return {
+            "workflow_stage": "response_validated",
+            "clarification_status": "pending" if pending else "none",
+            "approval_status": "pending" if approval_pending else "none",
+            **({"execution_status": "blocked"} if pending or approval_pending else {}),
+        }
+
+    def terminal_stage(state: RequestOrchestrationState) -> str:
+        if state.get("clarification_status") == "pending":
+            return "await_clarification"
+        if state.get("approval_status") == "pending":
+            return "await_approval"
+        if state.get("execution_status") in {"completed", "partial"}:
+            return "complete_request"
+        return "fail_request"
+
+    builder.add_node("validate_final_response", validate_final_response)
+    builder.add_node("complete_request", lambda state: {"workflow_stage": state["execution_status"]})
+    builder.add_node("await_clarification", lambda state: {"workflow_stage": "waiting_for_clarification"})
+    builder.add_node("await_approval", lambda state: {"workflow_stage": "waiting_for_approval"})
+    builder.add_node("fail_request", lambda state: {"workflow_stage": state.get("execution_status", "failed")})
     builder.add_node("validate_request", validate_request)
+    builder.add_node("select_request_route", select_request_route)
+    builder.add_node("everyday_chat", run_everyday_chat)
     builder.add_node("specialist_graph", invoke_specialist)
-    builder.add_conditional_edges(
-        START,
-        lambda state: "validate_request",
-    )
+    builder.add_edge(START, "validate_request")
     builder.add_conditional_edges(
         "validate_request",
-        lambda state: "specialist_graph"
+        lambda state: "select_request_route"
         if state.get("execution_status") == "ready"
-        else END,
+        else "fail_request",
     )
-    builder.add_edge("specialist_graph", END)
+    builder.add_conditional_edges(
+        "select_request_route",
+        lambda state: (
+            "everyday_chat"
+            if state.get("route") == "everyday_chat"
+            else "specialist_graph"
+        ),
+    )
+    builder.add_edge("everyday_chat", "validate_final_response")
+    builder.add_edge("specialist_graph", "validate_final_response")
+    builder.add_conditional_edges("validate_final_response", terminal_stage,
+                                  ["await_clarification", "await_approval", "complete_request", "fail_request"])
+    for node in ("await_clarification", "await_approval", "complete_request", "fail_request"):
+        builder.add_edge(node, END)
     return builder.compile(checkpointer=checkpointer)
 
 

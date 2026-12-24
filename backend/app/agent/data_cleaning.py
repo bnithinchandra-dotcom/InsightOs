@@ -1,5 +1,6 @@
 """Run the supported chat cleaning policy against a conversation's data."""
 
+import hashlib
 import re
 
 from fastapi import HTTPException
@@ -501,6 +502,48 @@ def discover_cleaned_file_id(
     return None
 
 
+def cleaning_file_lineage(session, dataset_id, files):
+    """Return verified parent/execution pairs, or None for an unresolved derived file."""
+    files_by_id = {file.id: file for file in files}
+    files_by_upload = {file.idempotency_key: file for file in files if file.idempotency_key}
+    lineage = {}
+    executions = session.query(PreprocessingExecution).filter_by(
+        dataset_id=dataset_id, status="Completed",
+    ).all()
+    for execution in executions:
+        summary = execution.result_summary or {}
+        provenance = summary.get("cleaning_provenance") or {}
+        if not isinstance(provenance, dict):
+            provenance = {}
+        upload_hash = hashlib.sha256(f"client:cleaning:{execution.execution_key}".encode()).hexdigest()
+        candidates = {
+            value for value in (summary.get("cleaned_file_id"), provenance.get("cleaned_file_id"))
+            if type(value) is int and value in files_by_id
+        }
+        uploaded = files_by_upload.get(upload_hash)
+        if uploaded is not None:
+            candidates.add(uploaded.id)
+        for file_id in candidates:
+            output = files_by_id[file_id]
+            parent = files_by_id.get(execution.file_id) or session.get(DatasetFile, execution.file_id)
+            valid = (
+                file_id not in lineage
+                and summary.get("cleaned_file_id") == file_id
+                and parent is not None and parent.id != file_id and parent.dataset_id == dataset_id
+                and output.checksum is not None and output.checksum == execution.artifact_sha256
+                and (not provenance or (
+                    provenance.get("cleaned_file_id") == file_id
+                    and provenance.get("source_file_id") == parent.id
+                    and provenance.get("source_dataset_id") == dataset_id
+                    and provenance.get("source_sha256") == parent.checksum
+                    and provenance.get("output_sha256") == output.checksum
+                    and provenance.get("plan_fingerprint") == execution.execution_key
+                ))
+            )
+            lineage[file_id] = (parent.id, execution.id) if valid else None
+    return lineage
+
+
 def clean_chat_dataset_v2(
     content: str,
     dataset_id: int | None,
@@ -508,6 +551,7 @@ def clean_chat_dataset_v2(
     *,
     owner: Principal,
     conversation_id: int | None = None,
+    preview_workflow_id: str | None = None,
 ) -> AgentOutcome | None:
     message = " ".join(content.strip().split())
     confirmation = _CONFIRM_PLAN.fullmatch(message.rstrip(".!?"))
@@ -540,7 +584,7 @@ def clean_chat_dataset_v2(
         )
     if type(dataset_id) is not int or type(file_id) is not int or type(conversation_id) is not int:
         return _outcome("blocked", "Select a ready dataset file in this conversation before planning cleaning.")
-    from app.main import confirm_cleaning_plan, create_cleaning_plan
+    from app.main import confirm_cleaning_plan, _create_cleaning_plan
     if confirmation:
         try:
             result = confirm_cleaning_plan(
@@ -583,10 +627,10 @@ def clean_chat_dataset_v2(
     if issue:
         return _outcome("blocked", issue, error_code="cleaning_clarification_required")
     try:
-        plan = create_cleaning_plan(
+        plan = _create_cleaning_plan(
             dataset_id, file_id,
-                {"conversation_id": conversation_id, "table_index": table_index, "steps": steps},
-            owner=owner,
+            {"conversation_id": conversation_id, "table_index": table_index, "steps": steps},
+            owner=owner, preview_workflow_id=preview_workflow_id,
         )
     except HTTPException as error:
         detail = error.detail

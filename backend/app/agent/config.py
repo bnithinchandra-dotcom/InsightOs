@@ -40,7 +40,7 @@ class AgentSettings:
     max_model_turns: int
     max_tool_calls: int
     max_history_messages: int
-    # Ollama retention is constrained to zero for immediate post-inference unload.
+    # Ollama model residency before the configured retention timeout expires.
     ollama_keep_alive_seconds: int | None = None
     num_ctx: int | None = None
     reasoning_enabled: bool = False
@@ -49,6 +49,18 @@ class AgentSettings:
     max_provider_attempts: int = 2
     retry_initial_delay_seconds: float = 0.25
     retry_max_delay_seconds: float = 2.0
+
+
+@dataclass(frozen=True)
+class EverydayChatSettings:
+    enabled: bool
+    provider: str
+    base_url: str
+    model: str
+    timeout_seconds: float
+    max_output_tokens: int
+    context_tokens: int
+    keep_alive_seconds: int
 
 
 @dataclass(frozen=True)
@@ -71,7 +83,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=12,
         max_model_turns=3,
         max_tool_calls=3,
-        timeout_seconds=30.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
     "routing": TaskBudgetProfile(
@@ -81,7 +93,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=8,
         max_model_turns=2,
         max_tool_calls=2,
-        timeout_seconds=20.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
     "conversation": TaskBudgetProfile(
@@ -91,7 +103,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=12,
         max_model_turns=3,
         max_tool_calls=3,
-        timeout_seconds=45.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
     "analytical": TaskBudgetProfile(
@@ -101,7 +113,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=12,
         max_model_turns=4,
         max_tool_calls=5,
-        timeout_seconds=900.0,
+        timeout_seconds=1200.0,
         reasoning_allowed=False,
     ),
     "complex_reasoning": TaskBudgetProfile(
@@ -111,17 +123,17 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=16,
         max_model_turns=4,
         max_tool_calls=5,
-        timeout_seconds=60.0,
+        timeout_seconds=660.0,
         reasoning_allowed=True,
     ),
     "presentation": TaskBudgetProfile(
         name="presentation",
-        max_output_tokens=1024,
-        context_tokens=16_384,
+        max_output_tokens=4096,
+        context_tokens=32_768,
         max_history_messages=8,
         max_model_turns=2,
         max_tool_calls=2,
-        timeout_seconds=20.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
     "verification": TaskBudgetProfile(
@@ -131,7 +143,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=10,
         max_model_turns=2,
         max_tool_calls=3,
-        timeout_seconds=30.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
     "live_test": TaskBudgetProfile(
@@ -141,7 +153,7 @@ _TASK_BUDGETS: dict[TaskCategory, TaskBudgetProfile] = {
         max_history_messages=20,
         max_model_turns=4,
         max_tool_calls=5,
-        timeout_seconds=90.0,
+        timeout_seconds=660.0,
         reasoning_allowed=False,
     ),
 }
@@ -245,16 +257,16 @@ def get_agent_settings() -> AgentSettings:
             "INSIGHTOS_LLM_PROVIDER must be none or ollama.",
         )
     try:
-        timeout = float(getenv("INSIGHTOS_LLM_TIMEOUT_SECONDS", "30"))
+        timeout = float(getenv("INSIGHTOS_LLM_TIMEOUT_SECONDS", "660"))
     except ValueError:
         raise ProviderError(
             "provider_configuration_invalid",
             "INSIGHTOS_LLM_TIMEOUT_SECONDS must be a positive finite number.",
         ) from None
-    if not math.isfinite(timeout) or timeout <= 0 or timeout > 900:
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 1200:
         raise ProviderError(
             "provider_configuration_invalid",
-            "INSIGHTOS_LLM_TIMEOUT_SECONDS must be greater than 0 and at most 900.",
+            "INSIGHTOS_LLM_TIMEOUT_SECONDS must be greater than 0 and at most 1200.",
         )
 
     max_tool_calls = _positive_int(
@@ -335,7 +347,7 @@ def get_agent_settings() -> AgentSettings:
             )
 
     if provider == "ollama":
-        keep_alive_seconds = 0
+        keep_alive_seconds = 300
         _raw_keep_alive = getenv("INSIGHTOS_OLLAMA_KEEP_ALIVE", "").strip()
         if _raw_keep_alive:
             try:
@@ -345,16 +357,12 @@ def get_agent_settings() -> AgentSettings:
                     "provider_configuration_invalid",
                     "INSIGHTOS_OLLAMA_KEEP_ALIVE must be a whole number of seconds.",
                 ) from None
-            if _ka < 0:
+            if _ka < 0 or _ka > 3600:
                 raise ProviderError(
                     "provider_configuration_invalid",
-                    "INSIGHTOS_OLLAMA_KEEP_ALIVE must be zero or a positive number of seconds.",
+                    "INSIGHTOS_OLLAMA_KEEP_ALIVE must be between 0 and 3600 seconds.",
                 )
-            if _ka != 0:
-                raise ProviderError(
-                    "provider_configuration_invalid",
-                    "INSIGHTOS_OLLAMA_KEEP_ALIVE must be 0 to enforce immediate model unload.",
-                )
+            keep_alive_seconds = _ka
         return AgentSettings(
             provider=provider,
             base_url=_base_url(
@@ -394,4 +402,79 @@ def get_agent_settings() -> AgentSettings:
         max_provider_attempts=max_provider_attempts,
         retry_initial_delay_seconds=retry_initial_delay_seconds,
         retry_max_delay_seconds=retry_max_delay_seconds,
+    )
+
+
+def get_everyday_chat_settings() -> EverydayChatSettings:
+    raw_enabled = getenv("EVERYDAY_CHAT_ENABLED", "false").strip().lower()
+    if raw_enabled in {"1", "true", "yes", "on"}:
+        enabled = True
+    elif raw_enabled in {"0", "false", "no", "off"}:
+        enabled = False
+    else:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_ENABLED must be a boolean value.",
+        )
+
+    provider = getenv("EVERYDAY_CHAT_PROVIDER", "ollama").strip().lower()
+    if provider != "ollama":
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_PROVIDER must be ollama.",
+        )
+    model = getenv("EVERYDAY_CHAT_MODEL", "qwen3:1.7b").strip()
+    if not model or len(model) > 160:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_MODEL must be a non-empty model identifier no longer than 160 characters.",
+        )
+    try:
+        timeout = float(getenv("EVERYDAY_CHAT_TIMEOUT_SECONDS", "390"))
+    except ValueError:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_TIMEOUT_SECONDS must be a positive finite number.",
+        ) from None
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 1200:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_TIMEOUT_SECONDS must be greater than 0 and at most 1200.",
+        )
+    max_output_tokens = _positive_int(
+        "EVERYDAY_CHAT_MAX_OUTPUT_TOKENS",
+        1024,
+        4096,
+    )
+    context_tokens = _positive_int(
+        "EVERYDAY_CHAT_CONTEXT_TOKENS",
+        8192,
+        32768,
+    )
+    raw_keep_alive = getenv("EVERYDAY_CHAT_KEEP_ALIVE_SECONDS", "180").strip()
+    try:
+        keep_alive_seconds = int(raw_keep_alive)
+    except ValueError:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_KEEP_ALIVE_SECONDS must be a whole number between 0 and 3600.",
+        ) from None
+    if keep_alive_seconds < 0 or keep_alive_seconds > 3600:
+        raise ProviderError(
+            "provider_configuration_invalid",
+            "EVERYDAY_CHAT_KEEP_ALIVE_SECONDS must be a whole number between 0 and 3600.",
+        )
+
+    return EverydayChatSettings(
+        enabled=enabled,
+        provider=provider,
+        base_url=_base_url(
+            "OLLAMA_BASE_URL",
+            getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        ),
+        model=model,
+        timeout_seconds=timeout,
+        max_output_tokens=max_output_tokens,
+        context_tokens=context_tokens,
+        keep_alive_seconds=keep_alive_seconds,
     )

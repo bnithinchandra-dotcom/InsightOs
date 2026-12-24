@@ -1,9 +1,11 @@
 import json
+import shutil
 import unittest
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+
 
 from app.agent.contracts import ModelResponse, ProviderMessage
 from app.agent.model_router import RoutedCompletion
@@ -30,6 +32,18 @@ from scripts.benchmarks.qwen3_live_benchmark import (
     _workloads_for_model,
     _validate_workload,
 )
+
+
+@contextmanager
+def benchmark_temp_directory():
+    # Inherit the workspace ACL on Windows instead of requesting a new
+    # private ACL through tempfile's mode-0700 directory creation.
+    path = Path(__file__).resolve().parents[1] / f".benchmark-test-{uuid.uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 class Qwen3LiveBenchmarkTests(unittest.TestCase):
@@ -79,7 +93,7 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
             "pagefile": {"current_usage_mb": 100, "allocated_mb": 200},
             "availability": {"windows_metrics": True},
         }
-        with TemporaryDirectory() as tmpdir:
+        with benchmark_temp_directory() as tmpdir:
             with patch.object(qwen3_live_benchmark, "RESULTS_ROOT", Path(tmpdir)):
                 with patch.object(
                     qwen3_live_benchmark,
@@ -377,7 +391,7 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
             )
             return result
 
-        with TemporaryDirectory() as tmpdir:
+        with benchmark_temp_directory() as tmpdir:
             with patch.object(qwen3_live_benchmark, "RESULTS_ROOT", Path(tmpdir)):
                 with patch.object(
                     qwen3_live_benchmark, "capture_environment", return_value=environment
@@ -428,7 +442,7 @@ class Qwen3LiveBenchmarkTests(unittest.TestCase):
                                                     )
 
         router_kwargs = router_type.call_args.kwargs
-        self.assertEqual(router_kwargs["settings"].ollama_keep_alive_seconds, 0)
+        self.assertEqual(router_kwargs["settings"].ollama_keep_alive_seconds, 300)
         self.assertTrue(router_kwargs["manage_model_lifecycle"])
         self.assertTrue(payload["model_ready_for_inference"])
         self.assertFalse(payload["selected_model_resident_before_inference"])

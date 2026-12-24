@@ -1,0 +1,9 @@
+# Reference EDA generated source defect
+
+Failing node: `backend/training/reference_eda/tests/test_pipeline.py::test_checked_in_splits_validate_against_tool_registry_and_source`.
+
+`validate_generated_source(DEFAULT_OUTPUT_DIR)` compares all 250 checked-in `dataset_v1` examples to `build_examples()` from `training/reference_eda/corpus.py`. IDs and counts match. The first mismatch is `eda-ecommerce-gross-profit-tool`, in a serialized tool message. The stored JSON contains the original seven result fields. Current generation adds six null fields: `retryable`, `scheduler_attempts`, `scheduler_max_retries`, `scheduler_task_id`, `scheduler_workflow_id`, and `retry_identity`. The decoded business data and limitations match.
+
+The blueprint is `corpus.py`; `build_dataset.py` owns generated `dataset_v1` splits. `_serialized_tool_result` serializes `ToolResult` with `asdict`, which follows the current runtime contract. Another test, `test_tool_examples_match_registered_calls_and_serialized_result_contracts`, asserts generated messages contain all current `ToolResult` fields. The dataset_v1 split was committed in `86d6c09` on 2026-11-04. Git blame places the optional scheduler/retry fields in `bb687b7` on 2026-11-07. Thus the artifact is stale after a legitimate runtime contract addition; removing fields from generation would violate the current contract. No dataset, manifest, blueprint, test expectation, or training archive was changed.
+
+Resolution requires a separately authorized versioned artifact regeneration/review, with deterministic output hashes, training governance review, and the reference EDA validator passing afterward. The user explicitly prohibited dataset and manifest changes in this pass. Reference EDA runtime/API tests remain independent of this historical corpus mismatch.

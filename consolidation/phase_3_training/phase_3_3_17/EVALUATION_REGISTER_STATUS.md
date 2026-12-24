@@ -1,0 +1,9 @@
+# Evaluation readiness
+
+BLOCKED_MISSING_APPROVED_EVALUATION_REGISTER / EVALUATION_REGISTER_BLOCKED. Search inspected 63496 filesystem JSON files and 1542 archived JSON members across 120 ZIP traversals, including historical phase/test artifacts. All 40 apparent approved candidates were test controls, not genuine current human approvals. EVALUATION_REGISTER_AUDIT.json preserves their paths, hashes, reasons and 9 access issues. No inaccessible/ambiguous artifact was treated as approved; no generation was run.
+
+Nine historical temporary locations/archive files were inaccessible. Dependency/cache exclusions and all scan limitations are recorded. Required artifact: approved_evaluation_8b.json at a real owner-supplied location, with reviewed hash via EVALUATION_REGISTER_SHA256 and path via EVALUATION_REGISTER_OVERRIDE. No evaluation mount was invented.
+
+The unchanged Phase 3.3.16 evaluation_register.schema.json requires literal human_approved=true, nonempty review_reference, exact model key/ID/revision, dataset/config hashes and selectors for existing validation rows with exact hashes. It does not permit held-out tuning. Actual approval identity, timestamp, scope, expected target behavior and independent sign-off must be established through genuine review documentation linked to the reference and exact register hash. The strict schema itself has no reviewer/timestamp fields; inventing them would not prove approval and would violate its shape.
+
+HUMAN_REVIEW_TEMPLATE.json is deliberately non-executable: human approval false, reviewer/time/scope empty, evaluation selectors empty. It contains review IDs/hashes for existing records only, not fake evaluation examples. Historical tokenization/schema/loading success and test approval booleans are not authorization. Any later evaluation must disclose the narrow refusal/clarification scope, shared domains and absent routing/production coverage.

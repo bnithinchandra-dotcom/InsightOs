@@ -1,5 +1,6 @@
 import os
 import platform
+import shutil
 from pathlib import Path
 
 
@@ -22,8 +23,7 @@ def inspect_hardware(package_root: Path) -> dict:
     except (OSError, StopIteration, ValueError):
         ram_gib = None
     try:
-        disk = os.statvfs(package_root)
-        disk_gib = round((disk.f_blocks * disk.f_frsize) / (1024**3), 2)
+        disk_gib = round(shutil.disk_usage(package_root).total / (1024**3), 2)
     except OSError:
         disk_gib = None
     cores = os.cpu_count()
@@ -32,6 +32,6 @@ def inspect_hardware(package_root: Path) -> dict:
         "memory": {"ram_gib": ram_gib},
         "disk": {"total_gib": disk_gib},
         "gpu": {"cuda_available": False, "xpu_available": False},
-        "wsl2": "microsoft" in Path("/proc/version").read_text().lower(),
+        "wsl2": Path("/proc/version").exists() and "microsoft" in Path("/proc/version").read_text().lower(),
         "state": "cpu_development_ready",
     }

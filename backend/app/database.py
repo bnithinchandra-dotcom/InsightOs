@@ -31,7 +31,7 @@ DATABASE_URL = get_database_url()
 
 engine_options = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
-    engine_options["connect_args"] = {"check_same_thread": False, "timeout": 30}
+    engine_options["connect_args"] = {"check_same_thread": False, "timeout": 330}
 
 engine = create_engine(DATABASE_URL, **engine_options)
 
@@ -40,7 +40,7 @@ if engine.dialect.name == "sqlite":
     def _configure_sqlite_connection(connection, _record):
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA busy_timeout=330000")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.close()
 

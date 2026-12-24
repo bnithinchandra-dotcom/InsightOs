@@ -36,7 +36,11 @@ _INSPECTION_TERMS = {
     "types": re.compile(r"\b(types?|schema|data\s+types?)\b", re.IGNORECASE),
     "duplicates": re.compile(r"\bduplicates?|duplicate\s+rows?\b", re.IGNORECASE),
 }
-_DATASET_OVERVIEW = re.compile(r"(?:describe|summari[sz]e) (?:my|this|the) dataset[.!?]?", re.IGNORECASE)
+_DATASET_OVERVIEW = re.compile(
+    r"(?:describe|summari[sz]e)(?:\s+about)?\s+"
+    r"(?:(?:my|this|the|given|selected)\s+)?(?:dataset|data|file)[.!?]?",
+    re.IGNORECASE,
+)
 _USER_SUPPLIED_PROFILE_COUNTS = re.compile(
     r"(?=.*\bprofile\b)(?=.*\b\d+\s+rows?\b)(?=.*\b\d+\s+columns?\b)",
     re.IGNORECASE | re.DOTALL,
@@ -72,6 +76,7 @@ _COLUMN_STOP_WORDS = {
     "this",
     "that",
     "the",
+    "given",
     "dataset",
     "file",
     "table",
@@ -576,7 +581,7 @@ def _target_column(message: str) -> str | None:
 
 def _inspection_intent(message: str) -> _InspectionIntent | None:
     if _DATASET_OVERVIEW.fullmatch(message.strip()):
-        return _InspectionIntent(("rows", "columns"))
+        return _InspectionIntent(("rows", "columns", "types", "missing"))
     facts = tuple(
         name
         for name, pattern in _INSPECTION_TERMS.items()
@@ -1736,6 +1741,11 @@ def execute_orchestrated_inspection(
         else _inspection_intent(user_message)
     )
     if intent is None:
+        return None
+    if _DATASET_OVERVIEW.fullmatch(user_message.strip()) and (
+        not isinstance(context, dict)
+        or (context.get("dataset_id") is None and context.get("file_id") is None)
+    ):
         return None
     if (
         not intent.unsupported

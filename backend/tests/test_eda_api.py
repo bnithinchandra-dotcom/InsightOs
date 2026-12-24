@@ -369,6 +369,42 @@ class EDAApiTests(unittest.TestCase):
         self.assertEqual(get_res.json()["id"], analysis_id)
         self.assertEqual(get_res.json()["result"]["columns"][0]["name"], "a")
 
+    def test_agent_tool_forwards_p90_and_executes_correlations(self):
+        from app.agent.tools import ToolRegistry
+
+        file_id = self._setup_normalized_file()
+        scope = {"dataset_id": self.dataset_id, "file_id": file_id}
+        context = {**scope, "owner_user_id": 1, "user_message": "Calculate P90 and correlation."}
+        registry = ToolRegistry()
+
+        def execute(**options):
+            _, result, _ = registry.execute("run_eda_analysis", {**scope, **options}, context=dict(context))
+            self.assertEqual(result.status, "succeeded", result.summary)
+            return result.data["result"]
+
+        univariate = execute(analysis_type="univariate", selected_columns=["a"], percentiles=[90])
+        stats = univariate["columns"][0]["statistics"]
+        self.assertAlmostEqual(stats["percentiles_linear"]["90.0"], 3.7)
+        self.assertAlmostEqual(stats["box_plot"]["iqr_linear"], 1.5)
+        pair = execute(analysis_type="bivariate", selected_columns=["a", "b"])["pair_results"][0]
+        self.assertAlmostEqual(pair["statistics"]["spearman_rank_correlation"], 1.0)
+        self.assertAlmostEqual(pair["statistics"]["pearson_correlation"], 0.9997960016298644)
+
+    def test_agent_eda_configuration_bounds(self):
+        from pydantic import ValidationError
+        from app.agent.tools import EDAExecutionArguments
+
+        scope = {"dataset_id": 1, "file_id": 2}
+        args = {**scope, "analysis_type": "univariate", "selected_columns": ["a"]}
+        self.assertIsNone(EDAExecutionArguments.model_validate(args).percentiles)
+        for invalid in ([90, 10], [90, 90], [101], [-1], ["90"], [True], [float("nan")], list(range(17))):
+            with self.subTest(percentiles=invalid), self.assertRaises(ValidationError):
+                EDAExecutionArguments.model_validate({**args, "percentiles": invalid})
+        anomaly = {**args, "analysis_type": "anomaly_detection"}
+        EDAExecutionArguments.model_validate(anomaly)
+        with self.assertRaises(ValidationError):
+            EDAExecutionArguments.model_validate({**anomaly, "selected_columns": ["a", "b"]})
+
     def test_bivariate_eda_success(self):
         file_id = self._setup_normalized_file()
 

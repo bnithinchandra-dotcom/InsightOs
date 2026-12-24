@@ -1,16 +1,83 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import select
 import threading
 import time
 import unittest
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from app.agent.config import AgentSettings
 from app.agent.contracts import ModelRequest, ModelResponse, ProviderError, ProviderMessage
 from app.agent.model_lifecycle import ModelLifecycleManager
 from app.agent.model_router import AgentModelRouter
 from app.agent.providers import OllamaProvider
+
+
+def test_ollama_attempt_cancels_socket_and_bounds_failure_cleanup():
+    disconnected = {path: threading.Event() for path in ("/api/chat", "/api/generate")}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"models": [{"name": "qwen3:8b"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"{")
+            # Keep the request progressing faster than an inactivity timeout.
+            # A total deadline still must close the actual socket.
+            for _ in range(60):
+                readable, _, _ = select.select([self.connection], [], [], 0.05)
+                try:
+                    closed = readable and self.connection.recv(1) == b""
+                    if not closed:
+                        self.wfile.write(b" ")
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                    # The peer can terminate with a reset or abort instead
+                    # of an orderly EOF, including between select and write.
+                    closed = True
+                if closed:
+                    disconnected[self.path].set()
+                    return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            settings = replace(_settings(), base_url=f"http://127.0.0.1:{server.server_port}",
+                               timeout_seconds=0.6, max_provider_attempts=1)
+            provider = OllamaProvider(settings)
+            manager = ModelLifecycleManager(provider, cleanup_timeout_seconds=0.4)
+            router = AgentModelRouter(settings=settings, provider=provider, model_lifecycle=manager)
+            with unittest.TestCase().assertRaises(ProviderError) as raised:
+                router.complete("orchestrator", ModelRequest(
+                    "qwen3:8b", (ProviderMessage(role="user", content="fixture"),), (), 32,
+                ))
+            error = raised.exception
+            assert error.code == "provider_timeout"
+            assert error.telemetry.retries == 0
+            assert error.telemetry.provider_io_duration_ms > 0
+            assert error.telemetry.cancellation_duration_ms is not None
+            assert error.telemetry.cleanup_error == "provider_timeout"
+            assert 0 < error.telemetry.cleanup_duration_ms < 1000
+            assert error.telemetry.router_duration_ms < 2000
+            assert all(event.wait(1) for event in disconnected.values())
+            assert manager.active_model == "qwen3:8b"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def _settings() -> AgentSettings:
@@ -57,6 +124,73 @@ class FakeLifecycleProvider:
 
 
 class ModelLifecycleTests(unittest.TestCase):
+    def test_router_timeout_telemetry_includes_forced_model_release(self):
+        timeout_seconds = 0.04
+        unload_delay_seconds = 0.05
+        provider = FakeLifecycleProvider()
+        attempts = []
+        timings = {}
+
+        def timeout_complete(request: ModelRequest) -> ModelResponse:
+            attempts.append(request)
+            provider.loaded.add(request.model)
+            provider.generation_active = True
+            started = time.perf_counter()
+            try:
+                time.sleep(request.timeout_seconds)
+                raise ProviderError("provider_timeout", "Controlled request timeout.")
+            finally:
+                timings["provider_ms"] = (time.perf_counter() - started) * 1000
+                provider.generation_active = False
+
+        def delayed_unload(model: str) -> None:
+            started = time.perf_counter()
+            time.sleep(unload_delay_seconds)
+            timings["unload_ms"] = (time.perf_counter() - started) * 1000
+            provider.events.append(("unload", model))
+            provider.loaded.discard(model)
+
+        provider.complete = timeout_complete
+        provider.unload_model = delayed_unload
+        settings = replace(
+            _settings(),
+            timeout_seconds=timeout_seconds,
+            max_provider_attempts=1,
+            ollama_keep_alive_seconds=300,
+        )
+        telemetry = []
+        router = AgentModelRouter(
+            settings=settings,
+            provider=provider,
+            manage_model_lifecycle=True,
+            telemetry_callback=telemetry.append,
+        )
+        request = ModelRequest(
+            model="qwen3:8b",
+            messages=(ProviderMessage(role="user", content="bounded test"),),
+            tools=(),
+            max_output_tokens=16,
+            task_category="routing",
+        )
+
+        with self.assertRaises(ProviderError) as raised:
+            router.complete("orchestrator", request)
+
+        self.assertEqual(raised.exception.code, "provider_timeout")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(telemetry), 1)
+        self.assertEqual(telemetry[0].failure_reason, "provider_timeout")
+        self.assertGreater(
+            telemetry[0].request_duration_ms,
+            timings["provider_ms"] + timings["unload_ms"] - 10,
+        )
+        self.assertEqual(provider.loaded, set())
+        self.assertEqual(router.model_lifecycle.snapshot().state, "failed")
+
+        provider.complete = FakeLifecycleProvider.complete.__get__(provider, FakeLifecycleProvider)
+        subsequent = router.complete("orchestrator", request)
+        self.assertEqual(subsequent.response.message.content, "ok")
+
     def test_activation_release_and_reconciliation_follow_ollama_residency(self):
         provider = FakeLifecycleProvider()
         manager = ModelLifecycleManager(provider)
@@ -102,6 +236,19 @@ class ModelLifecycleTests(unittest.TestCase):
         self.assertTrue(released.is_set())
         self.assertNotIn("qwen3:8b", provider.loaded)
 
+    def test_failed_generation_releases_even_when_successful_requests_keep_alive(self):
+        provider = FakeLifecycleProvider()
+        manager = ModelLifecycleManager(provider)
+
+        with self.assertRaisesRegex(RuntimeError, "generation failed"):
+            with manager.generation_lease("qwen3:8b", release_after=False):
+                provider.loaded.add("qwen3:8b")
+                raise RuntimeError("generation failed")
+
+        self.assertEqual(provider.events, [("unload", "qwen3:8b")])
+        self.assertNotIn("qwen3:8b", provider.loaded)
+        self.assertEqual(manager.snapshot().state, "failed")
+
     def test_manual_preloading_is_rejected(self):
         provider = FakeLifecycleProvider()
         manager = ModelLifecycleManager(provider)
@@ -117,7 +264,11 @@ class ModelLifecycleTests(unittest.TestCase):
 
     def test_router_holds_generation_lease_and_switches_models_serially(self):
         provider = FakeLifecycleProvider()
-        settings = replace(_settings(), max_output_tokens=1024)
+        settings = replace(
+            _settings(),
+            max_output_tokens=1024,
+            ollama_keep_alive_seconds=0,
+        )
         router = AgentModelRouter(
             settings=settings,
             provider=provider,

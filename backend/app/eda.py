@@ -3,9 +3,11 @@ import json
 import math
 import re
 import tempfile
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Literal
 
@@ -113,6 +115,7 @@ class EDAConfiguration:
     max_pairs: int = 32
     max_features: int = 16
     anomaly_threshold: float = DEFAULT_ROBUST_Z_THRESHOLD
+    dataset_overview: bool = False
 
     def __post_init__(self) -> None:
         _validate_configuration(self)
@@ -131,6 +134,7 @@ class EDAConfiguration:
             "max_pairs": self.max_pairs,
             "max_features": self.max_features,
             "anomaly_threshold": self.anomaly_threshold,
+            **({"dataset_overview": True} if self.dataset_overview else {}),
         }
 
 
@@ -218,6 +222,7 @@ class EDAResult:
     multivariate_summary: dict[str, Any] = field(default_factory=dict)
     anomaly_summary: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, Any] = field(default_factory=dict)
+    dataset_overview: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -248,6 +253,7 @@ class EDAResult:
             "multivariate_summary": self.multivariate_summary,
             "anomaly_summary": self.anomaly_summary,
             "provenance": self.provenance,
+            **({"dataset_overview": self.dataset_overview} if self.dataset_overview else {}),
         }
 
 
@@ -283,6 +289,10 @@ class _ColumnAccumulator:
 
 
 def _validate_configuration(configuration: EDAConfiguration) -> None:
+    if type(configuration.dataset_overview) is not bool or (
+        configuration.dataset_overview and configuration.analysis_type != "univariate"
+    ):
+        raise EDAError("invalid_configuration", "Dataset overview requires univariate EDA.")
     if (
         isinstance(configuration.schema_version, bool)
         or configuration.schema_version != EDA_RESULT_SCHEMA_VERSION
@@ -445,6 +455,7 @@ def eda_configuration_from_dict(value: dict) -> EDAConfiguration:
         "max_pairs",
         "max_features",
         "anomaly_threshold",
+        "dataset_overview",
     }
     if set(value) - allowed:
         raise EDAError("invalid_configuration", "EDA configuration has unsupported fields.")
@@ -824,6 +835,7 @@ def _numeric_statistics(
         "percentiles_linear": percentiles,
         "histogram": histogram,
         "box_plot": box_plot,
+        **({"outlier_count": count - len(inside_whiskers)} if configuration.dataset_overview else {}),
         "precision": "IEEE-754 binary64",
     }, warnings
 
@@ -1573,6 +1585,56 @@ def _arrow_kind(data_type: pa.DataType) -> str:
 
 def _make_accumulator(field_value: pa.Field) -> _ColumnAccumulator:
     return _ColumnAccumulator(field=field_value)
+
+
+def _overview_evidence(fields, profile, table_index, *, supplementary_available):
+    """Use aligned values from the verified scan for bounded exploratory comparisons."""
+    evidence = {"supplementary_available": supplementary_available}
+    if profile is not None:
+        table = profile["tables"][table_index]
+        count = table.get("duplicate_row_count")
+        if table.get("duplicate_row_count_exact") is True and type(count) is int and 0 <= count <= table["row_count"]:
+            evidence["duplicate_row_count"] = count
+    numeric = {}
+    for name, (kind, values) in fields.items():
+        if kind != "numeric":
+            continue
+        numeric[name] = [_json_number(float(value)) if value is not None else None for value in values]
+    relationships = []
+    for (left, x), (right, y) in combinations(numeric.items(), 2):
+        result = _numeric_pair_summary(x, y, left, right)
+        if result["valid_observations"] >= 3 and result["pearson_correlation"] is not None:
+            relationships.append({"left": left, "right": right, "pearson": result["pearson_correlation"],
+                                  "count": result["valid_observations"]})
+    evidence["numeric_relationships"] = sorted(relationships, key=lambda pair: -abs(pair["pearson"]))[:3]
+    groups = []
+    periods = []
+    for name, (kind, values) in fields.items():
+        if kind in {"date", "timestamp"}:
+            counts = Counter(value.strftime("%Y-%m") for value in values if value is not None)
+            if counts:
+                periods.append({"column": name, "first": list(min(counts.items())), "last": list(max(counts.items())),
+                                "peak": list(sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0])})
+        if kind not in {"categorical", "boolean"}:
+            continue
+        categories = {value for value in values if value is not None and value != ""}
+        if not 2 <= len(categories) <= 20:
+            continue
+        if any(isinstance(category, str) and len(category) > _MAX_DISPLAY_VALUE_LENGTH for category in categories):
+            continue
+        for measure, observations in list(numeric.items())[:3]:
+            members = defaultdict(list)
+            for category, value in zip(values, observations):
+                if category in categories and value is not None:
+                    members[category].append(value)
+            summaries = [{"value": category, "count": len(items), "mean": _safe_mean(items)}
+                         for category, items in members.items()]
+            if len(summaries) >= 2:
+                groups.append({"category": name, "measure": measure,
+                    "groups": sorted(summaries, key=lambda item: (-item["count"], str(item["value"])))[:4]})
+    evidence["monthly_coverage"] = periods
+    evidence["group_means"] = groups
+    return evidence
 
 
 def _validate_scan_size(parquet: pq.ParquetFile, selected_columns: list[str]) -> None:
@@ -2344,6 +2406,16 @@ def _analyze_local_parquet(
         )
         scanned_rows = 0
         compact_values = None
+        overview_fields = {}
+        overview_available = configuration.dataset_overview and table["row_count"] <= 50_000
+        if overview_available and not compact_numeric:
+            limits = {"numeric": 5, "categorical": 2, "boolean": 2, "date": 1, "timestamp": 1}
+            for index in supported_positions:
+                name = configuration.selected_columns[index]
+                kind = kinds[index]
+                if limits[kind] and not re.search(r"(?:\b|_)(?:id|identifier|code)(?:\b|_)", name, re.I):
+                    overview_fields[name] = (kind, [])
+                    limits[kind] -= 1
         if compact_numeric:
             name = configuration.selected_columns[0]
             _validate_scan_size(parquet, [name])
@@ -2382,6 +2454,9 @@ def _analyze_local_parquet(
                     kind = kinds[selected_position]
                     array = batch.column(supported_positions.index(selected_position))
                     values = _materialize_values(array, decoded_value_budget)
+                    name = configuration.selected_columns[selected_position]
+                    if name in overview_fields:
+                        overview_fields[name][1].extend(values)
                     for value in values:
                         _observe_value(
                             accumulator,
@@ -2448,6 +2523,12 @@ def _analyze_local_parquet(
                 )
                 warnings.extend(numeric_warnings)
                 statistics["non_finite_count"] = accumulator.non_finite_count
+                if configuration.dataset_overview and statistics.get("mean") is not None and re.fullmatch(
+                    r"(?:(?:total|net|gross)\s+)?(?:revenue|expenses?|sales(?: amount)?|order amount|"
+                    r"quantity|units sold|units ordered)(?:\s+[a-z]{3})?",
+                    re.sub(r"[_-]+", " ", name).strip(), re.IGNORECASE,
+                ):
+                    statistics["total"] = _scaled_product(statistics["mean"], statistics["finite_count"])
                 if accumulator.non_finite_count:
                     warnings.append("NaN and infinity values are excluded from numeric statistics and counted separately.")
             elif kind in {"categorical", "boolean"}:
@@ -2489,6 +2570,12 @@ def _analyze_local_parquet(
                     warnings.append(
                         "Distinct categories exceeded the bounded tracking budget or contained values longer than the display limit; distinct count is unavailable."
                     )
+                if configuration.dataset_overview and not accumulator.categories_truncated and kind == "categorical":
+                    labels = defaultdict(list)
+                    for value, _count in ordered_categories:
+                        if isinstance(value, str) and value.strip():
+                            labels[value.strip().casefold()].append(value)
+                    statistics["label_variants"] = [items[:4] for items in labels.values() if len(items) > 1][:3]
             elif kind in {"date", "timestamp"}:
                 minimum = accumulator.minimum
                 maximum = accumulator.maximum
@@ -2565,6 +2652,10 @@ def _analyze_local_parquet(
             sampling=None,
             columns=tuple(column_results),
             warnings=tuple(global_warnings),
+            dataset_overview=_overview_evidence(
+                overview_fields, profile_result if compatible_profile else None,
+                configuration.table_index, supplementary_available=overview_available,
+            ) if configuration.dataset_overview else {},
             provenance=_eda_provenance(
                 dataset_id=dataset_id,
                 file_id=file_id,

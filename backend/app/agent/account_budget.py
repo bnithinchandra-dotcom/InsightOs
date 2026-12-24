@@ -24,7 +24,7 @@ def _now() -> datetime:
 def bound_stream_db_waits(session) -> None:
     if session.get_bind().dialect.name == "postgresql":
         session.execute(text("SET LOCAL lock_timeout = '5s'"))
-        session.execute(text("SET LOCAL statement_timeout = '15s'"))
+        session.execute(text("SET LOCAL statement_timeout = '315s'"))
 
 
 def _admit_account(user: User | None, now: datetime) -> None:

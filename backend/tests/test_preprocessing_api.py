@@ -308,6 +308,57 @@ class PreprocessingApiTests(unittest.TestCase):
             ["ALPHA", "BETA", "GAMMA", "DELTA"],
         )
 
+    def test_scoped_cleaning_preview_has_fresh_identity_and_preserves_duplicate_removal_lineage(self):
+        from app.auth import Principal
+        from app.agent.data_cleaning import clean_chat_dataset
+
+        csv = b"id,category,value\n1,A,10\n2,B,20\n2,B,20\n3,C,30\n"
+        files_url = f"/api/v1/datasets/{self.dataset_id}/files"
+        upload = self.client.post(files_url, files={"file": ("duplicates.csv", csv, "text/csv")})
+        self.assertEqual(upload.status_code, 201, upload.text)
+        file_id = upload.json()["file"]["id"]
+        normalized = self.client.post(f"{files_url}/{file_id}/normalize")
+        self.assertEqual(normalized.status_code, 200, normalized.text)
+        with self.session_factory.begin() as session:
+            conversation = Conversation(title="Duplicate fixture", owner_user_id=self.user_id,
+                                        project_id=self.project_id, dataset_id=self.dataset_id)
+            session.add(conversation)
+            session.flush()
+            conversation_id = conversation.id
+            checksum = session.get(DatasetFile, file_id).checksum
+
+        def preview(workflow_id):
+            with patch("app.agent.data_cleaning.SessionLocal", self.session_factory):
+                outcome = clean_chat_dataset(
+                    "Preview cleaning to remove exact duplicate rows.", self.dataset_id, file_id,
+                    owner=Principal(self.user_id), conversation_id=conversation_id,
+                    preview_workflow_id=workflow_id,
+                )
+            self.assertEqual(outcome.status, "completed", outcome.assistant_text)
+            return outcome.structured_results[0]["data"]
+
+        first = preview("a" * 32)
+        self.assertEqual(preview("a" * 32)["id"], first["id"])
+        fresh = preview("b" * 32)
+        self.assertNotEqual(fresh["id"], first["id"])
+        self.assertEqual((fresh["preview"]["rows_before"], fresh["preview"]["rows_after"]), (4, 3))
+        self.assertEqual(fresh["preview"]["columns_after"], 3)
+        confirm_url = f"/api/v1/datasets/{self.dataset_id}/files/{file_id}/cleaning-plans/{fresh['id']}/confirm"
+        confirmation = {"conversation_id": conversation_id, "plan_fingerprint": fresh["plan_fingerprint"]}
+        response = self.client.post(confirm_url, json=confirmation)
+        self.assertEqual(response.status_code, 200, response.text)
+        cleaned_id = response.json()["cleaned_file_id"]
+        self.assertEqual(self.client.post(confirm_url, json=confirmation).json()["cleaned_file_id"], cleaned_id)
+        with self.session_factory() as session:
+            source = session.get(DatasetFile, file_id)
+            execution = session.get(PreprocessingExecution, fresh["id"])
+            self.assertEqual(source.checksum, checksum)
+            self.assertEqual(self.storage.objects[("insightos-raw", source.storage_key)]["content"], csv)
+            self.assertEqual(execution.plan["preview_workflow_id"], "b" * 32)
+            self.assertEqual(execution.artifact_rows, 3)
+            self.assertEqual(execution.result_summary["cleaning_provenance"]["source_file_id"], file_id)
+            self.assertEqual(execution.result_summary["cleaning_provenance"]["cleaned_file_id"], cleaned_id)
+
     def test_cleaning_confirmation_registers_idempotent_artifact(self):
         file_id = self._setup_normalized_file()
         with self.session_factory() as session:

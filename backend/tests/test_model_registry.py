@@ -61,13 +61,14 @@ class TestRegistrySingleton:
     def test_default_model_id_returns_qwen3_8b(self):
         assert REGISTRY.default_model_id() == "qwen3:8b"
 
-    def test_all_entries_returns_all_four_models(self):
+    def test_all_entries_returns_all_five_models(self):
         ids = {e.model_id for e in REGISTRY.all_entries()}
         assert ids == {
             "qwen3:8b",
             "qwen3:4b-instruct",
             "qwen3:4b",
             "qwen3:0.6b",
+            "qwen3:1.7b",
         }
 
     def test_validated_entries_returns_only_qwen3_8b(self):
@@ -75,11 +76,18 @@ class TestRegistrySingleton:
         assert len(validated) == 1
         assert validated[0].model_id == "qwen3:8b"
 
-    def test_qwen3_8b_eligible_for_all_roles(self):
-        """Default model must pass require_eligible for every defined role."""
+    def test_qwen3_8b_eligible_for_all_specialist_roles(self):
+        """Default model remains eligible for the existing specialist roles."""
         for role in ("orchestrator", "data_intelligence", "analytics_modelling", "insights_visualization"):
             entry = REGISTRY.require_eligible("qwen3:8b", role)  # must not raise
             assert entry.model_id == "qwen3:8b"
+
+    def test_everyday_model_isolated_from_specialist_roles(self):
+        entry = REGISTRY.require_eligible("qwen3:1.7b", "everyday_chat")
+        assert entry.validation_status == "candidate"
+        with pytest.raises(ProviderError) as exc_info:
+            REGISTRY.require_eligible("qwen3:1.7b", "orchestrator")
+        assert exc_info.value.code == "provider_model_ineligible"
 
     def test_unregistered_model_raises_provider_error(self):
         with pytest.raises(ProviderError) as exc_info:

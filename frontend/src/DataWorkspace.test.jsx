@@ -14,6 +14,7 @@ function jsonResponse(body, status = 200) {
 
 async function openAdvancedDatasetTools() {
   render(<DataWorkspace page="datasets" />)
+  fireEvent.click(await screen.findByText('Advanced Dataset Options'))
   const advanced = await screen.findByRole('button', { name: 'Advanced dataset tools' })
   expect(screen.getByRole('heading', { name: 'Dataset library' })).toBeTruthy()
   expect(screen.queryByRole('heading', { name: 'Upload a dataset' })).toBeNull()
@@ -26,6 +27,56 @@ afterEach(() => {
 })
 
 describe('data workspace upload flow', () => {
+  it.each(['current-artifact', 'obsolete-artifact'])(
+    'reopens saved EDA read-only and checks the normalized source (%s)',
+    async (artifactSha) => {
+      const filesPath = `/api/v1/datasets/${dataset.id}/files`
+      const historyPath = `${filesPath}/39/eda`
+      const result = {
+        analysis_type: 'univariate',
+        rows_analyzed: 3,
+        source: { artifact_sha256: artifactSha },
+        columns: [{ name: 'revenue', null_count: 0 }],
+      }
+      globalThis.fetch = vi.fn(async (input) => {
+        const { pathname } = new URL(String(input), window.location.origin)
+        if (pathname === '/api/v1/workspace/profile') return jsonResponse({ configured: false })
+        if (pathname === '/api/v1/projects') return jsonResponse([project])
+        if (pathname === `/api/v1/projects/${project.id}/datasets`) return jsonResponse([dataset])
+        if (pathname === filesPath) return jsonResponse([{
+          id: 39,
+          filename: 'sales.csv',
+          status: 'Ready',
+          normalization_status: 'Ready',
+          normalization_result: { tables: [{ sha256: 'current-artifact' }] },
+          profile_result: { tables: [{ columns: [{ name: 'revenue' }] }] },
+        }])
+        if (pathname === historyPath) return jsonResponse({
+          total: 2,
+          items: [
+            { id: 9, file_id: 39, table_index: 0, status: 'Failed' },
+            { id: 8, file_id: 39, table_index: 0, status: 'Completed' },
+          ],
+        })
+        if (pathname === `${historyPath}/8`) return jsonResponse({ id: 8, result })
+        return jsonResponse({}, 404)
+      })
+
+      await openAdvancedDatasetTools()
+      if (artifactSha === 'current-artifact') {
+        expect(await screen.findByRole('heading', { name: 'EDA result' })).toBeTruthy()
+        expect(screen.getByText(/3 rows analyzed/)).toBeTruthy()
+      } else {
+        await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith(
+          `${historyPath}/8`, expect.objectContaining({ method: 'GET' }),
+        ))
+        expect(screen.queryByRole('heading', { name: 'EDA result' })).toBeNull()
+      }
+      expect(globalThis.fetch.mock.calls.filter(([url]) => String(url).includes(historyPath))
+        .every(([, options]) => options.method === 'GET')).toBe(true)
+    },
+  )
+
   it('creates a project for the signed-in workspace', async () => {
     const projects = []
     globalThis.fetch = vi.fn(async (input, options = {}) => {
@@ -755,5 +806,88 @@ describe('data workspace upload flow', () => {
         body: { workflow_id: 'b'.repeat(32) },
       },
     ])
+  })
+})
+
+describe('persisted conversation source', () => {
+  it('requires an explicit source among multiple files and persists it before chat', async () => {
+    const files = [
+      { id: 41, filename: 'original.csv', kind: 'original', status: 'Ready', normalization_status: 'Ready' },
+      { id: 42, filename: 'cleaned.csv', kind: 'derived', derived_from_file_id: 41, status: 'Ready', normalization_status: 'Ready' },
+      { id: 43, filename: 'pending.csv', status: 'Ready', normalization_status: 'Processing' },
+    ]
+    let selection
+    const requests = []
+    let releaseStaleRead
+    let staleRead
+    globalThis.fetch = vi.fn(async (input, options) => {
+      const { pathname } = new URL(String(input), window.location.origin)
+      const payload = options?.body && JSON.parse(options.body)
+      if (pathname === '/api/v1/workspace/profile') return jsonResponse({ configured: false })
+      if (pathname === '/api/v1/projects') return jsonResponse([project])
+      if (pathname === `/api/v1/projects/${project.id}/datasets`) return jsonResponse([dataset])
+      if (pathname === `/api/v1/datasets/${dataset.id}/files`) return jsonResponse(files)
+      const endpoint = '/api/v1/chat/conversations'
+      if (pathname === endpoint && options.method === 'POST') {
+        requests.push(payload)
+        selection = { selected_file_id: payload.file_id, selected_file_version: 2 }
+        return jsonResponse({ id: 16, project_id: project.id, dataset_id: dataset.id, ...selection }, 201)
+      }
+      if (pathname === endpoint + '/16') {
+        return jsonResponse({ id: 16, project_id: project.id, dataset_id: dataset.id, messages: [], ...selection })
+      }
+      if (pathname === endpoint + '/16/source') {
+        if (options.method === 'PUT') {
+          requests.push(payload)
+          selection = { selected_file_id: payload.file_id, selected_file_version: selection.selected_file_version + 1 }
+        } else if (staleRead) {
+          const snapshot = selection
+          staleRead = false
+          await new Promise((resolve) => { releaseStaleRead = resolve })
+          return jsonResponse({ ...snapshot, status: 'selected' })
+        }
+        return jsonResponse({ ...selection, status: 'selected' })
+      }
+      if (pathname === endpoint + '/16/messages') {
+        requests.push(payload)
+        return jsonResponse({
+          conversation: { id: 16, project_id: project.id, dataset_id: dataset.id, ...selection },
+          user_message: { id: 1, sequence: 1, role: 'user', content: payload.content },
+          assistant_message: { id: 2, sequence: 2, role: 'assistant', content: 'Measured.' },
+        })
+      }
+      return jsonResponse({}, 404)
+    })
+
+    const workspace = render(<DataWorkspace page="datasets" />)
+    const selector = await screen.findByRole('combobox', { name: 'Active source file' })
+    expect(selector.value).toBe('')
+    expect(screen.getByRole('option', { name: /Original.*original.csv/ }).disabled).toBe(false)
+    expect(screen.getByRole('option', { name: /Derived.*cleaned.csv.*from File 41/ })).toBeTruthy()
+    expect(screen.getByRole('option', { name: /pending.csv.*Preparing/ }).disabled).toBe(true)
+    fireEvent.change(screen.getByRole('textbox', { name: /message/i }), { target: { value: 'How many rows?' } })
+    expect(screen.getByRole('button', { name: 'Send message' }).disabled).toBe(true)
+
+    fireEvent.change(selector, { target: { value: '42' } })
+    await waitFor(() => expect(selector.value).toBe('42'))
+    expect(requests[0]).toEqual({ project_id: project.id, dataset_id: dataset.id, file_id: 42 })
+
+    staleRead = true
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(releaseStaleRead).toBeTypeOf('function'))
+    fireEvent.change(selector, { target: { value: '41' } })
+    await waitFor(() => expect(selector.value).toBe('41'))
+    releaseStaleRead()
+    expect(requests[1]).toEqual({ file_id: 41, expected_version: 2 })
+
+    workspace.unmount()
+    render(<DataWorkspace page="datasets" initialProjectId={project.id} initialDatasetId={dataset.id}
+      initialConversationId={16} />)
+    const restored = await screen.findByRole('combobox', { name: 'Active source file' })
+    await waitFor(() => expect(restored.value).toBe('41'))
+    fireEvent.change(screen.getByRole('textbox', { name: /message/i }), { target: { value: 'How many rows?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByText('Measured.')
+    expect(requests[2]).toMatchObject({ file_id: 41, source_version: 3, request_id: expect.any(String) })
   })
 })
